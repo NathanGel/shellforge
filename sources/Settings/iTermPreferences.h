@@ -95,7 +95,9 @@ typedef NS_ENUM(NSUInteger, iTermAIVendor) {
     iTermAIVendorOpenAI = 2,
     iTermAIVendorLlama = 3,
     iTermAIVendorAnthropic = 4,
-    iTermAIVendorApple = 5
+    iTermAIVendorApple = 5,
+    // Append-only: prefs store this raw value.
+    iTermAIVendorXAI NS_SWIFT_NAME(xAI) = 6
 };
 
 typedef NS_ENUM(NSUInteger, iTermAIPrompt) {
@@ -314,6 +316,7 @@ extern NSString *const kPreferenceKeyEnableProxyIcon;
 extern NSString *const kPreferenceKeyDimBackgroundWindows;
 extern NSString *const kPreferenceKeySeparateStatusBarsPerPane;
 extern NSString *const kPreferenceKeyHTMLTabTitles;
+extern NSString *const kPreferenceKeyShowTabSwitcherWhenCyclingTabs;
 extern NSString *const kPreferenceKeySideMargins;
 extern NSString *const kPreferenceKeyTopBottomMargins;
 
@@ -358,6 +361,12 @@ extern NSString *const kPreferenceKeyHotkeyAutoHides_Deprecated;  // Deprecated
 
 // Pointer
 extern NSString *const kPreferenceKeyCmdClickOpensURLs;
+extern NSString *const kPreferenceKeyQuickLookUsesBrowserEngine;  // BOOL
+extern NSString *const kPreferenceKeyQuickLookHoverMode;  // iTermQuickLookHoverMode (int)
+extern NSString *const kPreferenceKeyQuickLookHoverDelay;  // double, seconds
+extern NSString *const kPreferenceKeyQuickLookHoverAutoCloseDelay;  // double, seconds
+extern NSString *const kPreferenceKeyQuickLookHoverDomainAllowlist;  // array of strings, one domain each
+extern NSString *const kPreferenceKeyQuickLookHoverIncludesPlainTextURLs;  // BOOL: hover also previews URLs that aren't OSC 8 hyperlinks
 extern NSString *const kPreferenceKeyControlLeftClickBypassesContextMenu;
 extern NSString *const kPreferenceKeyRightClickClickBypassesContextMenu;
 extern NSString *const kPreferenceKeyOptionClickMovesCursor;

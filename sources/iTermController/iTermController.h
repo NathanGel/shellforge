@@ -73,6 +73,9 @@ extern NSString *const iTermSnippetsTagsDidChange;
 
 + (iTermController*)sharedInstance;
 + (void)releaseSharedInstance;
+// A stable number in 0..99 derived from this installation's id, used to stage
+// rollouts of software updates.
++ (NSUInteger)shard;
 
 + (void)switchToSpaceInBookmark:(NSDictionary*)aDict;
 
@@ -111,8 +114,15 @@ extern NSString *const iTermSnippetsTagsDidChange;
 - (int)allocateWindowNumber;
 
 - (void)saveWindowArrangement:(BOOL)allWindows;
-- (void)saveWindowArrangementForAllWindows:(BOOL)allWindows name:(NSString *)name saveItem:(iTermSavePanelItem *)saveItem;
-- (void)saveWindowArrangementForWindow:(PseudoTerminal *)currentTerminal name:(NSString *)name saveItem:(iTermSavePanelItem *)saveItem;
+// includingSpaces is whether the windows reopen on the desktops they are on now.
+- (void)saveWindowArrangementForAllWindows:(BOOL)allWindows
+                                      name:(NSString *)name
+                                  saveItem:(iTermSavePanelItem *)saveItem
+                           includingSpaces:(BOOL)includingSpaces;
+- (void)saveWindowArrangementForWindow:(PseudoTerminal *)currentTerminal
+                                  name:(NSString *)name
+                              saveItem:(iTermSavePanelItem *)saveItem
+                       includingSpaces:(BOOL)includingSpaces;
 
 - (void)loadWindowArrangementWithName:(NSString *)theName;
 - (BOOL)loadWindowArrangementWithName:(NSString *)theName asTabsInTerminal:(PseudoTerminal *)term;
@@ -172,10 +182,6 @@ replaceInitialDirectoryForSessionWithGUID:(NSString *)guid
 
 - (PseudoTerminal *)terminalWithTab:(PTYTab *)tab;
 - (PseudoTerminal *)terminalWithSession:(PTYSession *)session;
-
-// Set Software Update (Sparkle) user defaults keys to reflect settings in
-// iTerm2's user defaults.
-- (void)refreshSoftwareUpdateUserDefaults;
 
 - (void)addRestorableSession:(iTermRestorableSession *)session;
 // Call when a session can no longer be revived. If archivePath is nonnil the

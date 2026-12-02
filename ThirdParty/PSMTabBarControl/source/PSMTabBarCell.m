@@ -106,6 +106,11 @@ static NSRect PSMConvertAccessibilityFrameToScreen(NSView *view, NSRect frame) {
 
 - (NSRect)accessibilityFrame {
     PSMTabBarCell *cell = self.cell;
+    // The cell is nil once its tab closed. Its control view was then nil too, so no style was
+    // asked and the conversion gave NSZeroRect. The style's parameter is nonnull.
+    if (!cell) {
+        return NSZeroRect;
+    }
     NSView<PSMTabBarControlProtocol> *controlView = cell.psmTabControlView;
     return PSMConvertAccessibilityFrameToScreen(controlView, [[controlView style] closeButtonRectForTabCell:cell]);
 }
@@ -245,6 +250,37 @@ static NSRect PSMConvertAccessibilityFrameToScreen(NSView *view, NSRect frame) {
 
 - (void)dealloc {
     [_delayedStringValueTimer invalidate];
+}
+
+- (BOOL)isInTabGroup:(NSString *)groupID {
+    if (groupID.length == 0) {
+        return NO;
+    }
+    return [self.tabGroupIdentifier isEqualToString:groupID] ||
+           [self.tabGroupParentIdentifier isEqualToString:groupID];
+}
+
+- (BOOL)continuesRunOfTabGroup:(NSString *)groupID {
+    if (self.isTabGroupChip) {
+        return groupID.length > 0 && [self.tabGroupParentIdentifier isEqualToString:groupID];
+    }
+    return [self isInTabGroup:groupID];
+}
+
+- (BOOL)isCollapsedByTabGroup:(NSString *)groupID {
+    if (groupID.length > 0 && [self.tabGroupParentIdentifier isEqualToString:groupID]) {
+        return self.isTabGroupParentCollapsed;
+    }
+    return self.isCollapsedHidden;
+}
+
+- (NSArray<NSString *> *)tabGroupPath {
+    NSString *gid = self.tabGroupIdentifier;
+    if (gid.length == 0) {
+        return @[];
+    }
+    NSString *parent = self.tabGroupParentIdentifier;
+    return parent.length > 0 ? @[ parent, gid ] : @[ gid ];
 }
 
 - (NSString *)description {
@@ -527,6 +563,10 @@ static NSRect PSMConvertAccessibilityFrameToScreen(NSView *view, NSRect frame) {
     return [[[self psmTabControlView] style] desiredWidthOfTabCell:self];
 }
 
+- (BOOL)isHiddenByCollapse {
+    return self.isCollapsedHidden && (NSWidth(self.frame) <= 0 || NSHeight(self.frame) <= 0);
+}
+
 #pragma mark - Drawing
 
 - (void)drawWithFrame:(NSRect)cellFrame inView:(NSView *)controlView {
@@ -660,6 +700,21 @@ static NSRect PSMConvertAccessibilityFrameToScreen(NSView *view, NSRect frame) {
                                                        userInfo:userData];
     [view addTrackingArea:area];
     _closeButtonTrackingArea = area;
+}
+
+- (void)moveCloseButtonTrackingRectTo:(NSRect)rect
+                               inView:(NSView *)view
+                        mouseLocation:(NSPoint)mouseLocation {
+    if (!_closeButtonTrackingArea || NSEqualRects(_closeButtonTrackingArea.rect, rect)) {
+        return;
+    }
+    NSDictionary *userInfo = _closeButtonTrackingArea.userInfo;
+    [self removeCloseButtonTrackingRectFrom:view];
+    [self setCloseButtonTrackingRect:rect userData:userInfo assumeInside:NO view:view];
+    const BOOL over = NSMouseInRect(mouseLocation, rect, view.isFlipped);
+    if (over != self.closeButtonOver) {
+        self.closeButtonOver = over;
+    }
 }
 
 #pragma mark - Drag Support

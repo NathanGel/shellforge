@@ -126,6 +126,11 @@ NSString *const TERMINAL_ARRANGEMENT_PROFILE_GUID = @"Hotkey Profile GUID";
 }
 
 - (iTermProfileHotKey *)profileHotKeyForWindowController:(PseudoTerminal *)windowController {
+    if (!windowController) {
+        // A hotkey whose window does not exist yet has a nil window controller, so without
+        // this check a nil argument would match an unrelated hotkey.
+        return nil;
+    }
     for (__kindof iTermBaseHotKey *hotkey in _hotKeys) {
         if ([hotkey isKindOfClass:[iTermProfileHotKey class]]) {
             if ([[hotkey windowController] weaklyReferencedObject] == windowController ||
@@ -203,14 +208,6 @@ NSString *const TERMINAL_ARRANGEMENT_PROFILE_GUID = @"Hotkey Profile GUID";
         return [profileHotKey encodeGraphWithEncoder:subencoder];
     }];
     return YES;
-}
-
-- (BOOL)anyProfileHotkeyWindowHasInvalidState {
-    return [[[self profileHotkeyWindowsIndex] values] filteredArrayUsingBlock:^BOOL(iTermProfileHotKey *obj) {
-        const BOOL result = obj.windowController.ptyWindow.it_restorableStateInvalid;
-        obj.windowController.ptyWindow.it_restorableStateInvalid = NO;
-        return result;
-    }].count == 0;
 }
 
 - (NSArray *)restorableStates {
@@ -458,9 +455,9 @@ NSString *const TERMINAL_ARRANGEMENT_PROFILE_GUID = @"Hotkey Profile GUID";
 
 - (iTermProfileHotKey *)profileHotKeyForGUID:(NSString *)guid {
     NSArray<iTermProfileHotKey *> *profileHotKeys = [_hotKeys objectsOfClasses:@[ [iTermProfileHotKey class] ]];
-    iTermProfileHotKey *profileHotKey = [profileHotKeys objectPassingTest:^BOOL(iTermProfileHotKey *element,
-                                                                                NSUInteger index,
-                                                                                BOOL *stop) {
+    iTermProfileHotKey *profileHotKey = [profileHotKeys it_objectPassingTest:^BOOL(iTermProfileHotKey *element,
+                                                                                   NSUInteger index,
+                                                                                   BOOL *stop) {
         return [element.profile[KEY_GUID] isEqualToString:guid];
     }];
     return profileHotKey;
@@ -518,7 +515,7 @@ NSString *const TERMINAL_ARRANGEMENT_PROFILE_GUID = @"Hotkey Profile GUID";
         return NO;
     }
     if (keyWindowController != nil &&
-        [[[NSBundle bundleForClass:keyWindowController.class] bundlePath] isEqualToString:[[NSBundle bundleForClass:[SUUpdater class]] bundlePath]]) {
+        [[[NSBundle bundleForClass:keyWindowController.class] bundlePath] isEqualToString:[[NSBundle bundleForClass:[SPUStandardUpdaterController class]] bundlePath]]) {
         DLog(@"The key window's controller appears to belong to Sparkle (it is %@), so don't auto-hide.", keyWindowController);
         return NO;
     }

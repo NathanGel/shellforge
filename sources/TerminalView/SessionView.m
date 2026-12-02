@@ -25,7 +25,6 @@
 #import "iTermStatusBarSearchFieldComponent.h"
 #import "iTermStatusBarViewController.h"
 #import "iTermTheme.h"
-#import "iTermUnobtrusiveMessage.h"
 #import "NSAppearance+iTerm.h"
 #import "NSArray+iTerm.h"
 #import "NSColor+iTerm.h"
@@ -34,7 +33,6 @@
 #import "NSView+iTerm.h"
 #import "NSView+RecursiveDescription.h"
 #import "MovePaneController.h"
-#import "NSResponder+iTerm.h"
 #import "PSMMinimalTabStyle.h"
 #import "PSMTabDragAssistant.h"
 #import "PTYScrollView.h"
@@ -478,7 +476,7 @@ NSString *const SessionViewWasSelectedForInspectionNotification = @"SessionViewW
 
 - (void)finishInstallingBrowserWithInitialURL:(NSString *)initialURL
                               restorableState:(NSDictionary *)restorableState {
-    [self insertSubview:_browserViewController.view atIndex:_contentViewIndex + 1];
+    [self it_insertSubview:_browserViewController.view atIndex:_contentViewIndex + 1];
 
     // Hide terminal views when in browser mode
     [self setTerminalViewsHidden:YES];
@@ -781,7 +779,7 @@ NSString *const SessionViewWasSelectedForInspectionNotification = @"SessionViewW
     DLog(@"showFilter");
     iTermStatusBarViewController *statusBarViewController = self.delegate.sessionViewStatusBarViewController;
     if (statusBarViewController) {
-        iTermStatusBarFilterComponent *filterComponent = (iTermStatusBarFilterComponent *)[statusBarViewController.visibleComponents objectPassingTest:^BOOL(id<iTermStatusBarComponent> candidate, NSUInteger index, BOOL *stop) {
+        iTermStatusBarFilterComponent *filterComponent = (iTermStatusBarFilterComponent *)[statusBarViewController.visibleComponents it_objectPassingTest:^BOOL(id<iTermStatusBarComponent> candidate, NSUInteger index, BOOL *stop) {
             return [candidate isKindOfClass:[iTermStatusBarFilterComponent class]];
         }];
         if (!filterComponent) {
@@ -936,19 +934,33 @@ NSString *const SessionViewWasSelectedForInspectionNotification = @"SessionViewW
     _legacyView = [[iTermLegacyView alloc] init];
     _legacyView.delegate = self;
     // Image view and background color view go under it.
-    [self insertSubview:_legacyView atIndex:_contentViewIndex];
+    [self it_insertSubview:_legacyView atIndex:_contentViewIndex];
     _metalClipView.legacyView = _legacyView;
 }
 
 - (void)setHdrCursorEnabled:(BOOL)hdrCursorEnabled {
     _hdrCursorEnabled = hdrCursorEnabled;
+    [self updateHDRState];
+}
+
+- (void)setHdrTextEnabled:(BOOL)hdrTextEnabled {
+    _hdrTextEnabled = hdrTextEnabled;
+    [self updateHDRState];
+}
+
+- (BOOL)wantsHDRFramebuffer {
+    return _hdrCursorEnabled || _hdrTextEnabled;
+}
+
+- (void)updateHDRState {
     // The engager engages/releases EDR based on this. Its layer work is cheap and
-    // can update live.
-    _hdrEngager.enabled = hdrCursorEnabled;
+    // can update live. Both HDR features draw in both renderers, so either one
+    // keeps EDR engaged.
+    _hdrEngager.enabled = self.wantsHDRFramebuffer;
     // The metal view's EDR engagement is a layer property that can update live;
     // its pixel format cannot, so a format change is handled separately by
     // rebuilding the driver (PTYSession -> bounceMetal). Keep the live part synced.
-    _metalView.wantsHDR = hdrCursorEnabled;
+    _metalView.wantsHDR = self.wantsHDRFramebuffer;
 }
 
 - (void)installHDREngager {
@@ -961,18 +973,34 @@ NSString *const SessionViewWasSelectedForInspectionNotification = @"SessionViewW
     // can react live when the setting is flipped on for an existing session.
     // Keeping it also means tearing down the Metal view never drops EDR.
     _hdrEngager = [[iTermHDREngager alloc] initWithFrame:NSMakeRect(0, 0, 1, 1)];
-    _hdrEngager.enabled = _hdrCursorEnabled;
-    [self insertSubview:_hdrEngager atIndex:_contentViewIndex];
+    _hdrEngager.enabled = self.wantsHDRFramebuffer;
+    [self it_insertSubview:_hdrEngager atIndex:_contentViewIndex];
 }
 
-- (void)insertSubview:(NSView *)subview atIndex:(NSInteger)index {
-    [super insertSubview:subview atIndex:index];
+- (void)it_insertSubview:(NSView *)subview atIndex:(NSInteger)index {
+    [super it_insertSubview:subview atIndex:index];
     [self sanityCheckSubviewOrder];
 }
 
 - (void)addSubview:(NSView *)view positioned:(NSWindowOrderingMode)place relativeTo:(NSView *)otherView {
-    [super addSubview:view positioned:place relativeTo:otherView];
+    // The superclass method is declared nonnull. AppKit ignores a nil view: the subviews do
+    // not change and no -didAddSubview:, -setNeedsLayout: or -setNeedsDisplay: is sent.
+    if (view) {
+        [super addSubview:view positioned:place relativeTo:otherView];
+    }
     [self sanityCheckSubviewOrder];
+}
+
+// What -addSubview:positioned:relativeTo: does for a nil view (see above), without passing
+// it nil: only the order check.
+- (void)addSubviewAllowingNil:(NSView *)view
+                   positioned:(NSWindowOrderingMode)place
+                   relativeTo:(NSView *)otherView {
+    if (!view) {
+        [self sanityCheckSubviewOrder];
+        return;
+    }
+    [self addSubview:view positioned:place relativeTo:otherView];
 }
 
 - (void)sanityCheckSubviewOrder {
@@ -1029,10 +1057,11 @@ NSString *const SessionViewWasSelectedForInspectionNotification = @"SessionViewW
 #else
     _metalView.layer.opaque = YES;
 #endif
-    _metalView.wantsHDR = _hdrCursorEnabled;
-    if (_hdrCursorEnabled) {
-        // Make the layer fp16 so the cursor can exceed reference white. Must match
-        // the driver's framebufferPixelFormat below.
+    const BOOL wantsHDRFramebuffer = self.wantsHDRFramebuffer;
+    _metalView.wantsHDR = wantsHDRFramebuffer;
+    if (wantsHDRFramebuffer) {
+        // Make the layer fp16 so the cursor and text can exceed reference white.
+        // Must match the driver's framebufferPixelFormat below.
         [_metalView enableHDR];
     }
     // The metal view's color space is managed by iTermMTKView.preferredColorspace
@@ -1043,7 +1072,7 @@ NSString *const SessionViewWasSelectedForInspectionNotification = @"SessionViewW
     _metalClipView.metalView = _metalView;
 
     // Image view and background color view go under it.
-    [self insertSubview:_metalView atIndex:_contentViewIndex];
+    [self it_insertSubview:_metalView atIndex:_contentViewIndex];
 
     // Configure and hide the metal view. It will be shown by PTYSession after it has rendered its
     // first frame. Until then it's just a solid gray rectangle.
@@ -1056,7 +1085,7 @@ NSString *const SessionViewWasSelectedForInspectionNotification = @"SessionViewW
     // Start the metal driver going. It will receive delegate calls from iTermMTKView that kick off
     // frame rendering.
     _driver = [[iTermMetalDriver alloc] initWithDevice:_metalView.device
-                                framebufferPixelFormat:iTermMetalFramebufferPixelFormat(_hdrCursorEnabled)];
+                                framebufferPixelFormat:iTermMetalFramebufferPixelFormat(wantsHDRFramebuffer)];
     _driver.dataSource = dataSource;
     [_driver metalView:_metalView drawableSizeWillChange:_metalView.drawableSize];
     _metalView.delegate = _driver;
@@ -1181,20 +1210,19 @@ NSString *const SessionViewWasSelectedForInspectionNotification = @"SessionViewW
             return;
         }
     }
-    // The floating session note should always render above the toolbar (which
-    // hosts the peer mode switcher). Both are added via this method, so without
-    // explicit ordering their relative z-order would depend on insertion order.
-    if (aView == _toolbarView && _sessionNoteView && [self.subviews containsObject:_sessionNoteView]) {
-        [self addSubview:aView positioned:NSWindowBelow relativeTo:_sessionNoteView];
-        return;
-    }
-    if (aView == _sessionNoteView && _toolbarView && [self.subviews containsObject:_toolbarView]) {
-        [self addSubview:aView positioned:NSWindowAbove relativeTo:_toolbarView];
+    // The floating session note should always render above every other view
+    // added via this method (the toolbar, right gutter panels such as
+    // clippings, their dividers, etc.). Those may be (re-)added after the note,
+    // so without explicit ordering they would land on top of it.
+    // aView is nil when a toolbar that was already moved away is moved again. AppKit ignores
+    // a nil view in both of the calls below, which are declared nonnull.
+    if (aView != _sessionNoteView && _sessionNoteView && [self.subviews containsObject:_sessionNoteView]) {
+        [self addSubviewAllowingNil:aView positioned:NSWindowBelow relativeTo:_sessionNoteView];
         return;
     }
     if (_dropDownFindViewController.view && [self.subviews containsObject:_dropDownFindViewController.view]) {
-        [self addSubview:aView positioned:NSWindowBelow relativeTo:[_dropDownFindViewController view]];
-    } else {
+        [self addSubviewAllowingNil:aView positioned:NSWindowBelow relativeTo:[_dropDownFindViewController view]];
+    } else if (aView) {
         [super addSubview:aView];
     }
 }
@@ -2762,13 +2790,13 @@ typedef NS_OPTIONS(NSUInteger, iTermCornerFlags) {
         frame.size.width -= 1;
     }
     if (animated) {
-        [NSView animateWithDuration:5.0 / 60.0
-                         animations:^{
+        [NSView it_animateWithDuration:5.0 / 60.0
+                            animations:^{
             [[NSAnimationContext currentContext] setTimingFunction:[CAMediaTimingFunction functionWithName:@"easeOut"]];
             _searchResultsMinimap.animator.frame = frame;
             _marksMinimap.animator.frame = frame;
         }
-                         completion:nil];
+                            completion:nil];
     } else {
         _searchResultsMinimap.frame = frame;
         _marksMinimap.frame = frame;
@@ -2914,11 +2942,11 @@ typedef NS_OPTIONS(NSUInteger, iTermCornerFlags) {
     if (announcement == _currentAnnouncement) {
         NSRect rect = announcement.view.frame;
         rect.origin.y += rect.size.height;
-        [NSView animateWithDuration:0.25
-                         animations:^{
+        [NSView it_animateWithDuration:0.25
+                            animations:^{
                              [announcement.view.animator setFrame:rect];
                          }
-                         completion:^(BOOL finished) {
+                            completion:^(BOOL finished) {
                              [announcement.view removeFromSuperview];
                          }];
 
@@ -2971,13 +2999,13 @@ typedef NS_OPTIONS(NSUInteger, iTermCornerFlags) {
             [self updateMinimapFrameAnimated:YES];
             break;
         case PTYScrollerStateOverlayHidden: {
-            [NSView animateWithDuration:5.0 / 60
-                             animations:^{
+            [NSView it_animateWithDuration:5.0 / 60
+                                animations:^{
                 [[NSAnimationContext currentContext] setTimingFunction:[CAMediaTimingFunction functionWithName:@"easeOut"]];
                 _searchResultsMinimap.animator.alphaValue = 0;
                 _marksMinimap.animator.alphaValue = 0;
             }
-                             completion:nil];
+                                completion:nil];
             break;
         }
         case PTYScrollerStateOverlayVisibleWide:

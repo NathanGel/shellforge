@@ -138,19 +138,23 @@ class iTermBrowserManager: NSObject, WKURLSchemeHandler, WKScriptMessageHandler 
         Bundle(path: "/Applications/Safari.app")?.infoDictionary?["CFBundleShortVersionString"] as? String
     }()
 
+    // `profileObserver` serves the settings of this web view, such as its zoom and triggers.
+    // `sharedStateProfileObserver` and `profileMutator` are given to the browser user state,
+    // which every session of the same user shares; it keeps the ones it was created with.
     init(user: iTermBrowserUser,
          configuration: WKWebViewConfiguration?,
          sessionGuid: String,
          historyController: iTermBrowserHistoryController,
          navigationState: iTermBrowserNavigationState,
-         profileObserver: iTermProfilePreferenceObserver,
+         profileObserver: any iTermBrowserProfileObserving,
+         sharedStateProfileObserver: iTermProfilePreferenceObserver,
          profileMutator: iTermProfilePreferenceMutator,
          pointerController: PointerController) {
         self.user = user
         self.userState = iTermBrowserUserState.instance(
             for: user,
             configuration: iTermBrowserUserState.Configuration(user: user),
-            profileObserver: profileObserver,
+            profileObserver: sharedStateProfileObserver,
             profileMutator: profileMutator)
         self.sessionGuid = sessionGuid
         self.historyController = historyController
@@ -211,8 +215,7 @@ class iTermBrowserManager: NSObject, WKURLSchemeHandler, WKScriptMessageHandler 
         if !inheritedFromOpener {
             switch user {
             case .regular(id: let userID):
-                if #available(macOS 14, *) {
-                    let profileStore = WKWebsiteDataStore(forIdentifier: userID)
+                if let profileStore = iTermBrowserEngineDefaults.websiteDataStore(forUserID: userID) {
                     configuration.websiteDataStore = profileStore
                 }
             case .devNull:
@@ -220,7 +223,7 @@ class iTermBrowserManager: NSObject, WKURLSchemeHandler, WKScriptMessageHandler 
             }
 
             // Configure proxy if enabled
-            applyProxyConfiguration(to: configuration.websiteDataStore)
+            iTermBrowserEngineDefaults.applyProxyConfiguration(to: configuration.websiteDataStore)
         }
 
         var logErrors = ""
@@ -438,7 +441,7 @@ class iTermBrowserManager: NSObject, WKURLSchemeHandler, WKScriptMessageHandler 
     }
 
     private func setupWebView(configuration preferredConfiguration: WKWebViewConfiguration?,
-                              profileObserver: iTermProfilePreferenceObserver,
+                              profileObserver: any iTermBrowserProfileObserving,
                               pointerController: PointerController) {
         // Setup adblocking. This has to be done early because it's needed when applying the proxy configuration.
         setupAdblocking()
@@ -479,16 +482,7 @@ class iTermBrowserManager: NSObject, WKURLSchemeHandler, WKScriptMessageHandler 
         webView = iTermBrowserWebView(frame: .zero,
                                       configuration: configuration,
                                       pointerController: pointerController)
-        if let safariBundle = Bundle(path: "/Applications/Safari.app"),
-           let safariVersion = safariBundle.infoDictionary?["CFBundleShortVersionString"] as? String {
-            webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) " +
-            "AppleWebKit/605.1.15 (KHTML, like Gecko) " +
-            "Version/\(safariVersion) Safari/605.1.15"
-        } else {
-            webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) " +
-            "AppleWebKit/605.1.15 (KHTML, like Gecko) " +
-            "Version/16.4 Safari/605.1.15"
-        }
+        webView.customUserAgent = iTermBrowserEngineDefaults.safariUserAgent()
 
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -1108,7 +1102,7 @@ extension iTermBrowserManager {
 #if ITERM_DEBUG
                     NSFuckingLog("%@", "Javascript Console: \(logMessage)")
 #else
-                    XLog("Javascript Console: \(logMessage)")
+                    DLog("Javascript Console: \(logMessage)")
 #endif
                     let id = "#\(identifier)"
                     iTermScriptHistory.sharedInstance().addBrowserLoggingEntryIfNeeded(id)
@@ -1648,28 +1642,14 @@ extension iTermBrowserManager: WKUIDelegate {
     }
     
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
-        // Handle JavaScript alerts
-        let warning = iTermWarning()
-        warning.heading = String(localized: "BrowserManager.WebPageAlert", defaultValue: "Web Page Alert", comment: "Title for a JavaScript alert dialog")
-        warning.title = message
-        warning.actionLabels = [iTermLocalizedOK()]
-        warning.warningType = .kiTermWarningTypePersistent
-        warning.runModal()
+        iTermWebPageDialogs.showAlert(message: message)
         completionHandler()
     }
-    
+
     func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
-        // Handle JavaScript confirmations
-        let warning = iTermWarning()
-        warning.heading = String(localized: "BrowserManager.WebPageConfirmation", defaultValue: "Web Page Confirmation", comment: "Title for a JavaScript confirmation dialog")
-        warning.title = message
-        warning.actionLabels = [iTermLocalizedOK(), iTermLocalizedCancel()]
-        warning.cancelLabel = iTermLocalizedCancel()
-        warning.warningType = .kiTermWarningTypePersistent
-        let selection = warning.runModal()
-        completionHandler(selection == .kiTermWarningSelection0)
+        completionHandler(iTermWebPageDialogs.confirm(message: message))
     }
-    
+
     func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
         // Handle file input elements (e.g., <input type="file">)
         guard let window = webView.window else {
@@ -1896,26 +1876,7 @@ extension iTermBrowserManager {
     }
     
     func updateProxyConfiguration() {
-        applyProxyConfiguration(to: webView.configuration.websiteDataStore)
-    }
-
-    private func applyProxyConfiguration(to dataStore: WKWebsiteDataStore) {
-        guard #available(macOS 14.0, *) else {
-            return
-        }
-
-        if iTermAdvancedSettingsModel.browserProxyEnabled() {
-            let proxyHost = iTermAdvancedSettingsModel.browserProxyHost() ?? "127.0.0.1"
-            let proxyPort = iTermAdvancedSettingsModel.browserProxyPort()
-
-            let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(proxyHost), port: NWEndpoint.Port(integerLiteral: UInt16(proxyPort)))
-            let proxyConfig = ProxyConfiguration(httpCONNECTProxy: endpoint)
-            dataStore.proxyConfigurations = [proxyConfig]
-            RLog("Configured browser proxy: \(proxyHost):\(proxyPort)")
-        } else {
-            RLog("Proxy disabled")
-            dataStore.proxyConfigurations = []
-        }
+        iTermBrowserEngineDefaults.applyProxyConfiguration(to: webView.configuration.websiteDataStore)
     }
 }
 
@@ -2058,18 +2019,6 @@ extension iTermBrowserManager: iTermBrowserAutofillHandlerDelegate {
             }
         }
     }
-
-#if DEBUG
-    func debugAutofillFields() {
-        guard let webView = webView else { return }
-        let js = "if (window.debugAutofillFields) { window.debugAutofillFields(); }"
-        webView.safelyEvaluateJavaScript(js) { result, error in
-            if let error = error {
-                NSLog("Debug autofill fields error: \(error)")
-            }
-        }
-    }
-#endif
 
     private func updateFavicon() {
         Task {

@@ -598,9 +598,6 @@ class SearchOperation: Pausable {
                 stop = position
             } else {
                 RLog("This shouldn't happen")
-#if DEUG
-                fatalError()
-#endif
             }
         }
     }
@@ -787,7 +784,7 @@ class SearchOperation: Pausable {
         guard let updated else {
             SELog("This shouldn't happen")
             finish()
-#if DEBUG
+#if ITERM_DEBUG
             it_fatalError()
 #else
             return

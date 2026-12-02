@@ -20,7 +20,6 @@
 #import "NSMutableAttributedString+iTerm.h"
 #import "NSObject+iTerm.h"
 #import "NSPasteboard+iTerm.h"
-#import "NSResponder+iTerm.h"
 #import "NSSavePanel+iTerm.h"
 #import "NSStringITerm.h"
 #import "NSURL+iTerm.h"
@@ -76,7 +75,6 @@
 #import "iTermSecureKeyboardEntryController.h"
 #import "iTermSelection.h"
 #import "iTermSelectionScrollHelper.h"
-#import "iTermSetFindStringNotification.h"
 #import "iTermShellHistoryController.h"
 #import "iTermTextDrawingHelper.h"
 #import "iTermLocatedString.h"
@@ -421,7 +419,13 @@ const CGFloat PTYTextViewMarginClickGraceWidth = 2.0;
     [_badgeLabel release];
     [_quickLookController close];
     [_quickLookController release];
+    [_webQuickLook tearDown];
+    [_webQuickLook release];
     [_contextMenuHelper release];
+    // Stored with strong semantics by -installShellIntegration: in PTYTextView+ARC.m. Close it
+    // first, as -viewDidMoveToWindow does, so its panel does not stay on screen without it.
+    [(NSWindowController *)_shellIntegrationInstallerWindow close];
+    [_shellIntegrationInstallerWindow release];
     [_highlightedRows release];
     [_scrollAccumulator release];
     [_horizontalScrollAccumulator release];
@@ -610,7 +614,7 @@ const CGFloat PTYTextViewMarginClickGraceWidth = 2.0;
     DLog(@"resign first responder: reset numTouches to 0");
     _mouseHandler.numTouches = 0;
     [_mouseHandler didResignFirstResponder];
-    [self removeUnderline];
+    [_webQuickLook textViewResignedFirstResponder];
     [self placeFindCursorOnAutoHide];
     [_delegate textViewDidResignFirstResponder];
     DLog(@"resignFirstResponder %@", self);
@@ -624,6 +628,7 @@ const CGFloat PTYTextViewMarginClickGraceWidth = 2.0;
 - (BOOL)becomeFirstResponder {
     DLog(@"%@", [NSThread callStackSymbols]);
     [_mouseHandler didBecomeFirstResponder];
+    [_webQuickLook textViewBecameFirstResponder];
     [_delegate textViewDidBecomeFirstResponder];
     DLog(@"becomeFirstResponder %@", self);
     DLog(@"%@", [NSThread callStackSymbols]);
@@ -682,6 +687,15 @@ const CGFloat PTYTextViewMarginClickGraceWidth = 2.0;
           !!(theEvent.it_modifierFlags & NSEventModifierFlagControl));
     [_delegate textViewDidReceiveFlagsChangedEvent:theEvent];
     [self updateUnderlinedURLs:theEvent];
+    [_webQuickLook flagsChanged:theEvent];
+    if (!(theEvent.it_modifierFlags & NSEventModifierFlagCommand)) {
+        // With Cmd down, updateUnderlinedURLs takes care of the pointer. Otherwise it may
+        // return early, so update the pointer here. This makes Option (which bypasses mouse
+        // reporting) swap the reporting pointer for a plain I-beam right away.
+        if ([self updateCursor:theEvent action:nil]) {
+            [self requestDelegateRedraw];
+        }
+    }
     NSString *string = [_keyboardHandler.keyMapper keyMapperStringForPreCocoaEvent:theEvent];
     if (string) {
         [_delegate insertText:string];
@@ -770,6 +784,7 @@ const CGFloat PTYTextViewMarginClickGraceWidth = 2.0;
 }
 
 - (void)keyDown:(NSEvent *)event {
+    [_webQuickLook keyDown];
     _hasAccessibilitySelectedRange = NO;
     [_mouseHandler keyDown:event];
     [_keyboardHandler keyDown:event inputContext:self.inputContext];
@@ -1113,6 +1128,7 @@ const CGFloat PTYTextViewMarginClickGraceWidth = 2.0;
 }
 
 - (void)viewWillMoveToWindow:(NSWindow *)win {
+    [_webQuickLook viewWillMoveToWindow:win];
     if (!win && [self window]) {
         [self removeAllTrackingAreas];
     }
@@ -1207,8 +1223,10 @@ const CGFloat PTYTextViewMarginClickGraceWidth = 2.0;
     // If you change tabs while dragging you never get a mouseUp. Issue 8350.
     [_selection endLiveSelection];
     if (self.window == nil) {
+        // Only the panel goes away. The installer stays, so what it is still doing in the session
+        // (finishing a step, exiting helper shells) goes on, and the next install takes it over
+        // in -installShellIntegration:, which replaces and releases it.
         [(NSWindowController *)_shellIntegrationInstallerWindow close];
-        _shellIntegrationInstallerWindow = nil;
     }
     [super viewDidMoveToWindow];
 }
@@ -1246,6 +1264,7 @@ static NSString *iTermStringForEventPhase(NSEventPhase eventPhase) {
 }
 
 - (void)scrollWheel:(NSEvent *)event {
+    [_webQuickLook scrolled];
     DLog(@"scrollWheel: momentumPhase=%@, eventPhase=%@, _ignoreMomentumScroll=%@",
           iTermStringForEventPhase(event.momentumPhase), iTermStringForEventPhase(event.phase), @(_ignoreMomentumScroll));
     if (_ignoreMomentumScroll && event.momentumPhase == NSEventPhaseChanged && event.phase == NSEventPhaseNone) {
@@ -1261,6 +1280,7 @@ static NSString *iTermStringForEventPhase(NSEventPhase eventPhase) {
 }
 
 - (void)mouseDown:(NSEvent *)event {
+    [_webQuickLook mouseDown];
     [_selectCommandTimer invalidate];
     [_selectCommandTimer release];
     _selectCommandTimer = nil;
@@ -1299,6 +1319,10 @@ static NSString *iTermStringForEventPhase(NSEventPhase eventPhase) {
     }
     if ([self hasTerminalButtons]) {
         DLog(@"Have terminal buttons");
+        return YES;
+    }
+    if (_webQuickLook.wantsMouseMovementEvents) {
+        DLog(@"Quick Look on hover is on");
         return YES;
     }
     return [_mouseHandler wantsMouseMovementEvents] || [self hasTerminalButtons];
@@ -1370,6 +1394,7 @@ static NSString *iTermStringForEventPhase(NSEventPhase eventPhase) {
     [self updateButtonHover:event.locationInWindow pressed:!!([NSEvent pressedMouseButtons] & 1)];
     [self updateCursor:event];
     [_mouseHandler mouseMoved:event];
+    [_webQuickLook mouseMoved:event];
 }
 
 - (void)mouseDragged:(NSEvent *)event {
@@ -1382,6 +1407,7 @@ static NSString *iTermStringForEventPhase(NSEventPhase eventPhase) {
 }
 
 - (void)rightMouseDown:(NSEvent *)event {
+    [_webQuickLook mouseDown];
     [_mouseHandler rightMouseDown:event
                       superCaller:^{ [super rightMouseDown:event]; }];
 }
@@ -1396,6 +1422,7 @@ static NSString *iTermStringForEventPhase(NSEventPhase eventPhase) {
 }
 
 - (void)otherMouseDown:(NSEvent *)event {
+    [_webQuickLook mouseDown];
     [_mouseHandler otherMouseDown:event];
 }
 
@@ -1460,6 +1487,8 @@ static NSString *iTermStringForEventPhase(NSEventPhase eventPhase) {
     }
     [_delegate textViewShowHoverURL:nil
                              anchor:VT100GridWindowedRangeMake(VT100GridCoordRangeMake(-1, -1, -1, -1), -1, -1)];
+    // Leaving the view may mean the pointer left the hovered link for good.
+    [_webQuickLook mouseMoved:event];
 }
 
 - (void)mouseEntered:(NSEvent *)event {
@@ -1633,11 +1662,20 @@ static NSString *iTermStringForEventPhase(NSEventPhase eventPhase) {
 
         // Check if this should use smooth slide:
         // - cursorSmoothSlide preference is enabled
-        // - cursor type supports it (underscore or vertical bar, not block)
+        // - cursor type supports it (drawingHelper.cursorSupportsSmoothSlide)
         // - 1-cell horizontal move
+        // - not a box cursor on the legacy renderer: the legacy animator shows
+        //   a cached screenshot with the cursor hidden underneath the sliding
+        //   rectangle, so a box cursor's character-inversion would be hidden
+        //   entirely for the whole animation. The Metal renderer crossfades
+        //   the glyph color by how much of each column the box covers
+        //   instead (see applyBoxCursorTextColorTweakForRow: in
+        //   iTermMetalPerFrameState.m), so it isn't affected by this
+        //   exclusion; a box cursor still just jumps on the legacy renderer.
         const BOOL useSmoothSlide = (smoothSlideEnabled &&
                                      drawingHelper.cursorSupportsSmoothSlide &&
-                                     [self shouldSmoothSlideFrom:from to:to]);
+                                     [self shouldSmoothSlideFrom:from to:to] &&
+                                     !(isLegacyPath && drawingHelper.cursorType == CURSOR_BOX));
         if (useSmoothSlide) {
             DLog(@"Using smooth slide animation");
             if (isLegacyPath) {
@@ -2064,6 +2102,8 @@ static NSString *iTermStringForEventPhase(NSEventPhase eventPhase) {
     helper.useSmartCursorColor = _drawingHelper.useSmartCursorColor;
     helper.hdrCursorEnabled = _drawingHelper.hdrCursorEnabled;
     helper.hdrCursorBrightness = _drawingHelper.hdrCursorBrightness;
+    helper.hdrTextEnabled = _drawingHelper.hdrTextEnabled;
+    helper.hdrTextBrightness = _drawingHelper.hdrTextBrightness;
 
     if (forOffscreen) {
         // Offscreen rendering: disable all interactive features
@@ -2752,6 +2792,30 @@ static NSString *iTermStringForEventPhase(NSEventPhase eventPhase) {
     return _drawingHelper.hdrCursorBrightness;
 }
 
+- (void)setHdrTextEnabled:(BOOL)value {
+    if (_drawingHelper.hdrTextEnabled == value) {
+        return;
+    }
+    _drawingHelper.hdrTextEnabled = value;
+    [self requestDelegateRedraw];
+}
+
+- (BOOL)hdrTextEnabled {
+    return _drawingHelper.hdrTextEnabled;
+}
+
+- (void)setHdrTextBrightness:(CGFloat)value {
+    if (_drawingHelper.hdrTextBrightness == value) {
+        return;
+    }
+    _drawingHelper.hdrTextBrightness = value;
+    [self requestDelegateRedraw];
+}
+
+- (CGFloat)hdrTextBrightness {
+    return _drawingHelper.hdrTextBrightness;
+}
+
 - (void)setMinimumContrast:(double)value {
     DLog(@"Text view's min contrast for delegate %p is %f", self.delegate, value);
     _drawingHelper.minimumContrast = value;
@@ -2919,7 +2983,7 @@ static NSString *iTermStringForEventPhase(NSEventPhase eventPhase) {
             if (range.length > 0) {
                 DLog(@"Line %d is dirty", y);
                 foundDirty = YES;
-                // TODO: It would be more correct to remove all search results from this point down and reset the cursor location to the start of the first dirty line. VT100Screen.savedFindContextAbsPos can be after some of the dirty cells causing them not to be searched.
+                // TODO: It would be more correct to remove all search results from this point down and reset the cursor location to the start of the first dirty line. The tail find's start position can be after some of the dirty cells causing them not to be searched.
                 [_findOnPageHelper removeHighlightsInRange:NSMakeRange(y + totalScrollbackOverflow, 1)];
                 [_findOnPageHelper removeSearchResultsInRange:NSMakeRange(y + totalScrollbackOverflow, 1)];
                 // No per-line invalidation needed if we already requested a
@@ -3504,15 +3568,19 @@ static NSString *iTermStringForEventPhase(NSEventPhase eventPhase) {
     // See if any characters are dirty and mark them as needing to be redrawn.
     // Return if anything was found to be blinking.
     __block BOOL foundBlink = NO;
+    const BOOL contentShifted = (scrollbackOverflow > 0 || frameDidChange || syncResult.haveScrolled);
+    __block BOOL contentChanged = contentShifted;
     [self.dataSource performBlockWithSavedGrid:^(id<PTYTextViewSynchronousUpdateStateReading>  _Nullable state) {
         BOOL foundDirty = NO;
         foundBlink = [self updateDirtyRects:&foundDirty haveScrolled:syncResult.haveScrolled] || [self isCursorBlinking];
+        contentChanged = contentChanged || foundDirty;
         // Update accessibility.
         if (foundDirty) {
             [self refreshAccessibility];
         }
         [self searchForVisibleBlocks];
     }];
+    [_webQuickLook refreshedWithContentShifted:contentShifted changed:contentChanged];
     if (scrollbackOverflow > 0 || frameDidChange) {
         // Need to redraw locations of search results.
         [self.delegate textViewFindOnPageLocationsDidChange];
@@ -4002,6 +4070,21 @@ static NSString *iTermStringForEventPhase(NSEventPhase eventPhase) {
     return [extractor logicalCoordForVisualCoord:visualCoord];
 }
 
+- (VT100GridCoord)mouseReportCoordForVisualCoord:(VT100GridCoord)visualCoord {
+    // This runs for every reported mouse event, including any-event motion, so
+    // look up the line's bidi info directly instead of building an extractor
+    // and copying the line.
+    if (![iTermPreferences bidiEnabled]) {
+        return visualCoord;
+    }
+    const int firstLiveLine = [_dataSource numberOfLines] - [_dataSource height];
+    iTermBidiDisplayInfo *bidi = [_dataSource bidiInfoForLine:visualCoord.y + firstLiveLine];
+    if (!bidi) {
+        return visualCoord;
+    }
+    return VT100GridCoordMake([bidi logicalForVisual:visualCoord.x], visualCoord.y);
+}
+
 - (BOOL)moveSelectionEndpointToX:(int)x Y:(int)y locationInTextView:(NSPoint)locationInTextView {
     if (!_selection.live) {
         return NO;
@@ -4166,8 +4249,8 @@ static NSString *iTermStringForEventPhase(NSEventPhase eventPhase) {
 
     __weak __typeof(self) weakSelf = self;
     [iTermJSONPrettyPrinter promoteIfJSONWithString:copyString
-                                           callback:^{
-        [weakSelf.delegate textViewShowJSONPromotion];
+                                           callback:^BOOL{
+        return [weakSelf.delegate textViewShowJSONPromotion];
     }];
 }
 
@@ -4941,6 +5024,9 @@ static NSString *iTermStringForEventPhase(NSEventPhase eventPhase) {
         // Report the operation the bridge advertises: the program's accepted op
         // once it replies (t=m:o), or an optimistic offered op before then (so a
         // fast drop is not sprung back). See KittyDnDController.osDragOperation.
+        DLog(@"draggingEntered: routed to Kitty DnD; forwardedDragOperation=%@ liveRect=%@ location=%@",
+             @(bridge.forwardedDragOperation), NSStringFromRect([self liveRect]),
+             NSStringFromPoint([self convertPoint:sender.draggingLocation fromView:nil]));
         return bridge.forwardedDragOperation;
     }
     return [self legacyDraggingOperationForSender:sender];
@@ -5023,6 +5109,7 @@ static NSString *iTermStringForEventPhase(NSEventPhase eventPhase) {
             [self.delegate textViewDidUpdateDropTargetVisibility];
             [self requestDelegateRedraw];
         }
+        DLog(@"draggingUpdated: forwardedDragOperation=%@", @(bridge.forwardedDragOperation));
         return bridge.forwardedDragOperation;
     }
     NSPoint windowDropPoint = [sender draggingLocation];
@@ -5327,6 +5414,9 @@ static NSString *iTermStringForEventPhase(NSEventPhase eventPhase) {
     // Option press or a program toggling accept cannot divert it to legacy paste.
     iTermKittyDnDBridge *kittyBridge = [self latchedKittyDragBridge];
     _kittyDragRoutedForCurrentDrag = NO;  // the drag is over; clear the latch
+    DLog(@"performDragOperation: kittyBridge=%@ forwardedDragOperation=%@ sourceMask=%@ modifierFlags=%@",
+         kittyBridge, @(kittyBridge.forwardedDragOperation), @(sender.draggingSourceOperationMask),
+         @([NSEvent modifierFlags]));
     // Honor the Option escape hatch at drop time (macOS resolves drag modifiers
     // continuously, and the release note promises "hold Option while dropping"):
     // tell the program the drag left, then fall through to the legacy path.
@@ -6307,6 +6397,7 @@ extendResultsAcrossSoftBoundaries:(BOOL)extendResultsAcrossSoftBoundaries {
 - (void)applicationDidResignActive:(NSNotification *)notification {
     DLog(@"applicationDidResignActive: reset _numTouches to 0");
     _mouseHandler.numTouches = 0;
+    [_webQuickLook deactivated];
 }
 
 - (void)redrawTerminalsNotification:(NSNotification *)notification {
@@ -7101,7 +7192,7 @@ extendResultsAcrossSoftBoundaries:(BOOL)extendResultsAcrossSoftBoundaries {
 
 - (iTermTerminalMarkButton *)cachedTerminalButtonForMark:(id<VT100ScreenMarkReading>)mark
                                                  ofClass:(Class)desiredClass {
-    return [iTermTerminalMarkButton castFrom:[_buttons objectPassingTest:^BOOL(iTermTerminalButton *genericButton, NSUInteger index, BOOL *stop) {
+    return [iTermTerminalMarkButton castFrom:[_buttons it_objectPassingTest:^BOOL(iTermTerminalButton *genericButton, NSUInteger index, BOOL *stop) {
         iTermTerminalMarkButton *button = [iTermTerminalMarkButton castFrom:genericButton];
         if (!button) {
             return NO;
@@ -7546,15 +7637,6 @@ static NSString *iTermStringFromRange(NSRange range) {
 - (int)accessibilityHelperNumberOfLines {
     return MIN([iTermAdvancedSettingsModel numberOfLinesForAccessibility],
                [_dataSource numberOfLines]);
-}
-
-#pragma mark - NSPopoverDelegate
-
-- (void)popoverDidClose:(NSNotification *)notification {
-    NSPopover *popover = notification.object;
-    iTermWebViewWrapperViewController *viewController = (iTermWebViewWrapperViewController *)popover.contentViewController;
-    [viewController terminateWebView];
-
 }
 
 #pragma mark - iTermKeyboardHandlerDelegate
@@ -8292,6 +8374,11 @@ static NSString *iTermStringFromRange(NSRange range) {
     coord.x = MAX(0, coord.x);
     coord.y = MAX(0, coord.y);
     return coord;
+}
+
+- (VT100GridCoord)mouseHandler:(PTYMouseHandler *)handler
+    reportableCoordForVisualCoord:(VT100GridCoord)visualCoord {
+    return [self mouseReportCoordForVisualCoord:visualCoord];
 }
 
 - (NSPoint)mouseHandlerReportablePointForPointInView:(NSPoint)point {

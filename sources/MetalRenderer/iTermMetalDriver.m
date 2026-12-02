@@ -55,7 +55,42 @@
 @end
 
 
-@implementation iTermMetalCursorInfo
+@implementation iTermMetalCursorInfo {
+    vector_float4 _normalTextColors[iTermBoxCursorMaxColumns];
+}
+
+- (const vector_float4 *)normalTextColors {
+    return _normalTextColors;
+}
+
+- (void)recordNormalTextColor:(vector_float4)color forColumn:(int)x {
+    if (_normalTextColorsCount == 0) {
+        _normalTextColorsFirstColumn = x;
+    }
+    if (_normalTextColorsCount >= iTermBoxCursorMaxColumns ||
+        x != _normalTextColorsFirstColumn + _normalTextColorsCount) {
+        ITConservativeBetaAssert(NO, @"Unexpected column %d after %d columns starting at %d",
+                     x, _normalTextColorsCount, _normalTextColorsFirstColumn);
+        return;
+    }
+    _normalTextColors[_normalTextColorsCount++] = color;
+}
+
+- (void)enumerateBoxCoverageInRowOfWidth:(int)width
+                                   block:(void (^ NS_NOESCAPE)(int x, CGFloat coverage))block {
+    const CGFloat boxLeft = _coord.x + _columnOffset;
+    const CGFloat boxRight = boxLeft + (_doubleWidth ? 2 : 1);
+    const int firstColumn = MAX(0, (int)floor(boxLeft));
+    const int lastColumn = MIN(width - 1, (int)ceil(boxRight) - 1);
+    for (int x = firstColumn; x <= lastColumn; x++) {
+        const CGFloat coverage = MIN(1, MAX(0, MIN(boxRight, x + 1) - MAX(boxLeft, x)));
+        if (coverage <= 0.001) {
+            continue;
+        }
+        block(x, coverage);
+    }
+}
+
 @end
 
 @implementation iTermMetalIMEInfo
@@ -158,6 +193,12 @@ typedef struct {
 
     // The command Queue from which we'll obtain command buffers
     id<MTLCommandQueue> _commandQueue;
+
+    // Resources bound by the most recently committed frame. Guarded by @synchronized(self).
+    // Written on the private queue, read on the main thread by -keepResourcesWarmInMetalView:.
+    NSArray<id<MTLResource>> *_keepWarmResources;
+    // A 1x1 render target for keep-warm passes. Main thread only.
+    id<MTLTexture> _keepWarmTexture;
     iTermMetalDriverMainThreadState _mainThreadState;
 
 #if ENABLE_PRIVATE_QUEUE
@@ -372,7 +413,58 @@ panelReservationPoints:(CGFloat)panelReservationPoints {
 
 #pragma mark - iTermMetalViewDelegate
 
-- (void)metalView:(nonnull iTermMetalView *)view drawableSizeWillChange:(CGSize)size {
+// Main thread. Submits a command buffer that declares use of every resource the last frame bound
+// but draws nothing, so macOS doesn't unwire them while idle. Returns NO if there is nothing to keep
+// warm yet, in which case the caller should fall back to a real redraw.
+- (BOOL)keepResourcesWarmInMetalView:(nonnull iTermMetalView *)view {
+    NSArray<id<MTLResource>> *resources;
+    @synchronized(self) {
+        resources = _keepWarmResources;
+    }
+    if (resources.count == 0) {
+        DLog(@"No resources to keep warm");
+        return NO;
+    }
+    if (!_keepWarmTexture) {
+        MTLTextureDescriptor *descriptor =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                               width:1
+                                                              height:1
+                                                           mipmapped:NO];
+        descriptor.usage = MTLTextureUsageRenderTarget;
+        descriptor.storageMode = MTLStorageModePrivate;
+        _keepWarmTexture = [_commandQueue.device newTextureWithDescriptor:descriptor];
+        _keepWarmTexture.label = @"Keep-warm target";
+        if (!_keepWarmTexture) {
+            DLog(@"Failed to allocate keep-warm texture");
+            return NO;
+        }
+    }
+    MTLRenderPassDescriptor *passDescriptor = [MTLRenderPassDescriptor renderPassDescriptor];
+    passDescriptor.colorAttachments[0].texture = _keepWarmTexture;
+    passDescriptor.colorAttachments[0].loadAction = MTLLoadActionClear;
+    passDescriptor.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+
+    id<MTLCommandBuffer> commandBuffer = [_commandQueue commandBuffer];
+    commandBuffer.label = @"Keep resources warm";
+    id<MTLRenderCommandEncoder> encoder = [commandBuffer renderCommandEncoderWithDescriptor:passDescriptor];
+    if (!encoder) {
+        DLog(@"Failed to create keep-warm encoder");
+        return NO;
+    }
+    encoder.label = @"Keep resources warm";
+    for (id<MTLResource> resource in resources) {
+        [encoder useResource:resource
+                       usage:MTLResourceUsageRead
+                      stages:MTLRenderStageVertex | MTLRenderStageFragment];
+    }
+    [encoder endEncoding];
+    [commandBuffer commit];
+    DLog(@"Kept %@ resources warm for %@", @(resources.count), view);
+    return YES;
+}
+
+- (void)metalView:(nullable iTermMetalView *)view drawableSizeWillChange:(CGSize)size {
     self.mainThreadState->viewportSize.x = size.width;
     self.mainThreadState->viewportSize.y = size.height;
 }
@@ -649,6 +741,9 @@ panelReservationPoints:(CGFloat)panelReservationPoints {
 
         // This is the slow part
         frameData.perFrameState = [self->_dataSource metalDriverWillBeginDrawingFrame];
+        if ([iTermAdvancedSettingsModel metalKeepWarmWithoutRedrawing]) {
+            frameData.resourceRecorder = [[iTermMetalResourceRecorder alloc] init];
+        }
         frameData.colorSpace = frameData.perFrameState.colorSpace;
 
         frameData.rows = [NSMutableArray array];
@@ -843,7 +938,7 @@ panelReservationPoints:(CGFloat)panelReservationPoints {
             continue;
         }
         [frameData measureTimeForStat:renderer.createTransientStateStat ofBlock:^{
-            __kindof iTermMetalRendererTransientState * _Nonnull tState =
+            __kindof iTermMetalRendererTransientState * _Nullable tState =
             [renderer createTransientStateForConfiguration:cellConfiguration
                                              commandBuffer:commandBuffer];
             if (tState) {
@@ -1469,14 +1564,25 @@ panelReservationPoints:(CGFloat)panelReservationPoints {
                                                         cursorInfo.cursorColor.blueComponent,
                                                         1);
         const CGFloat fade = cursorInfo.fadeAlpha;
-        if (fade >= 1.0) {
-            glyphAttributes[cursorInfo.coord.x].foregroundColor = cursorInfo.textColor;
-            glyphAttributes[cursorInfo.coord.x].backgroundColor = cursorBg;
-        } else {
-            const vector_float4 t = simd_make_float4(fade, fade, fade, fade);
-            glyphAttributes[cursorInfo.coord.x].backgroundColor = simd_mix(cursorInfo.backgroundColor, cursorBg, t);
-        }
-        glyphAttributes[cursorInfo.coord.x].hasUnderlineColor = NO;
+        // During a slide the box can straddle two columns. Each covered
+        // column's foreground was crossfaded by coverage in the per-frame
+        // state, so crossfade the background its glyph is antialiased against
+        // by the same amount. At rest this touches only coord.x.
+        const int width = frameData.gridSize.width;
+        [cursorInfo enumerateBoxCoverageInRowOfWidth:width block:^(int x, CGFloat coverage) {
+            const CGFloat t = coverage * fade;
+            if (t >= 1.0) {
+                glyphAttributes[x].foregroundColor = cursorInfo.textColor;
+                glyphAttributes[x].backgroundColor = cursorBg;
+            } else {
+                // The cursor's own cell uses the background computed for the
+                // cursor (as before slides were supported); a neighbor the box
+                // is sliding over uses that cell's background.
+                const vector_float4 normalBg = (x == cursorInfo.coord.x) ? cursorInfo.backgroundColor : glyphAttributes[x].backgroundColor;
+                glyphAttributes[x].backgroundColor = simd_mix(normalBg, cursorBg, simd_make_float4(t, t, t, t));
+            }
+            glyphAttributes[x].hasUnderlineColor = NO;
+        }];
         [rowWithCursor.attributesData checkForOverrun];
     }
 
@@ -1519,12 +1625,14 @@ panelReservationPoints:(CGFloat)panelReservationPoints {
                 tState.hdrBrightness = cursorInfo.hdrBrightness;
                 tState.doubleWidth = cursorInfo.doubleWidth;
                 tState.fadeAlpha = cursorFadeAlpha;
+                tState.pixelOffset = cursorInfo.pixelOffset;
 
                 tState = [frameData transientStateForRenderer:_frameCursorRenderer];
                 tState.coord = cursorInfo.coord;
                 tState.color = cursorInfo.cursorColor;
                 tState.doubleWidth = cursorInfo.doubleWidth;
                 tState.fadeAlpha = cursorFadeAlpha;
+                tState.pixelOffset = cursorInfo.pixelOffset;
                 break;
             }
             case CURSOR_VERTICAL: {
@@ -1565,6 +1673,66 @@ panelReservationPoints:(CGFloat)panelReservationPoints {
     tState.destinationRect = frameData.perFrameState.badgeDestinationRect;
 }
 
+// Tells the text renderer where a filled box cursor is. Glyphs in the columns
+// it covers keep their normal colors, and the fragment shader draws pixels
+// inside the cursor box in the cursor text color. Coloring by pixel keeps a
+// glyph that spans cells, such as a ligature, from taking the cursor color
+// outside the cursor, and follows the box exactly while it slides.
+// Must run after the per-frame state has built the cursor row. Issue 13203.
+- (void)configureCursorTextForTextState:(iTermTextRendererTransientState *)textState
+                              frameData:(iTermMetalFrameData *)frameData
+               drawOffscreenCommandLine:(BOOL)drawOffscreenCommandLine {
+    iTermTextCursorInfo info;
+    memset(&info, 0, sizeof(info));
+    iTermMetalCursorInfo *cursorInfo = [frameData.perFrameState metalDriverCursorInfo];
+    const VT100GridCoord coord = cursorInfo.coord;
+    const BOOL enabled = (!drawOffscreenCommandLine &&
+                          cursorInfo.recolorsText &&
+                          coord.y >= 0 &&
+                          coord.y < (int)frameData.rows.count);
+    if (enabled) {
+        // Use the box cursor's own geometry and slide offset, which can differ
+        // from the cell (line spacing, the fullHeightCursor setting, smooth
+        // typing). The block cursor renderer gets the same pixelOffset in
+        // populateCursorRendererTransientStateWithFrameData:.
+        const CGRect frame = iTermBlockCursorFrame(textState.cellConfiguration,
+                                                   coord,
+                                                   cursorInfo.doubleWidth,
+                                                   cursorInfo.pixelOffset);
+        info.rect = simd_make_float4(CGRectGetMinX(frame),
+                                     CGRectGetMinY(frame),
+                                     CGRectGetMaxX(frame),
+                                     CGRectGetMaxY(frame));
+        info.color = cursorInfo.boxTextColor;
+        info.color.w = 1;
+        info.enabled = 1;
+    }
+    textState.cursorTextInfo = info;
+    [textState setCursorRow:coord.y
+                firstColumn:cursorInfo.normalTextColorsFirstColumn
+                      count:enabled ? cursorInfo.normalTextColorsCount : 0
+           normalTextColors:cursorInfo.normalTextColors];
+}
+
+// Tells the text renderer how much to brighten this frame's text. Only nonzero
+// work when the framebuffer is fp16: with an 8-bit framebuffer anything above
+// reference white would just clip, so the gain is forced to 1 there.
+- (void)configureHDRTextForTextState:(iTermTextRendererTransientState *)textState
+                           frameData:(iTermMetalFrameData *)frameData {
+    iTermTextHDRInfo info;
+    memset(&info, 0, sizeof(info));
+    info.gain = 1;
+    info.headroom = 1;
+    if (_framebufferPixelFormat == MTLPixelFormatRGBA16Float) {
+        const float gain = [frameData.perFrameState metalDriverHDRTextGain];
+        if (gain > 1) {
+            info.gain = gain;
+            info.headroom = MAX(1, [frameData.perFrameState metalDriverHDRTextHeadroom]);
+        }
+    }
+    textState.hdrTextInfo = info;
+}
+
 // The meaning of drawOffscreenCommandLine is:
 //   nil - just draw
 //   @YES - draw only first line
@@ -1601,6 +1769,10 @@ panelReservationPoints:(CGFloat)panelReservationPoints {
 
     iTermMetalIMEInfo *imeInfo = frameData.perFrameState.imeInfo;
 
+    [self configureCursorTextForTextState:textState
+                                frameData:frameData
+                 drawOffscreenCommandLine:drawOffscreenCommandLine.boolValue];
+    [self configureHDRTextForTextState:textState frameData:frameData];
     textState.suppressedTopHeight = suppressedTopHeight;
     [frameData.rows enumerateObjectsUsingBlock:^(iTermMetalRowData * _Nonnull rowData, NSUInteger idx, BOOL * _Nonnull stop) {
         NSRange markedRangeOnLine = NSMakeRange(NSNotFound, 0);
@@ -2170,6 +2342,7 @@ extraIdentifyingInfoForIcon:button.extraIdentifyingInfoForIcon];
                                                        commandBuffer:frameData.commandBuffer];
     tState.sourceTexture = sourceTexture;
     tState.debugInfo = frameData.debugInfo;
+    tState.resourceRecorder = frameData.resourceRecorder;
     [_copyOffscreenRenderer drawWithFrameData:frameData transientState:tState];
     [frameData.renderEncoder endEncoding];
 }
@@ -2596,6 +2769,25 @@ extraIdentifyingInfoForIcon:button.extraIdentifyingInfoForIcon];
             }];
         }
 
+        iTermMetalResourceRecorder *recorder = frameData.resourceRecorder;
+        if (recorder) {
+            // Never hold on to a drawable's texture: that would keep the drawable out of the
+            // layer's pool.
+            id<MTLTexture> drawableTexture = frameData.destinationDrawable.texture;
+            if (drawableTexture) {
+                [recorder removeResource:drawableTexture];
+            }
+            NSArray<id<MTLResource>> *resources = recorder.allResources;
+            @synchronized(self) {
+                self->_keepWarmResources = resources;
+            }
+        } else {
+            // The setting is off. Drop any resources recorded while it was on so they (e.g., the
+            // textures of since-deleted inline images) aren't kept alive indefinitely.
+            @synchronized(self) {
+                self->_keepWarmResources = nil;
+            }
+        }
         DLog(@"  commit %@", frameData);
         [commandBuffer commit];
     }];

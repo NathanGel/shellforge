@@ -17,9 +17,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 @protocol iTermMetalGlueDelegate<NSObject>
 - (void)metalGlueDidDrawFrameAndNeedsRedraw:(BOOL)redrawAsap;
-- (CGContextRef)metalGlueContext;
-- (CGContextRef)metalGlueContextDoubleWidth;
-- (iTermImageWrapper *)metalGlueBackgroundImage;
+- (CGContextRef _Nullable)metalGlueContext;
+- (CGContextRef _Nullable)metalGlueContextDoubleWidth;
+- (nullable iTermImageWrapper *)metalGlueBackgroundImage;
 - (iTermBackgroundImageMode)metalGlueBackgroundImageMode;
 - (CGFloat)metalGlueBackgroundImageBlend;
 

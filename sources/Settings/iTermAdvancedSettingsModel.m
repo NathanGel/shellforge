@@ -130,6 +130,12 @@ static inline id iTermAdvancedSettingsModelInverseTransformString(NSString *valu
 // default: The default value, such as YES or @"foo". Nonnil.
 // transformation: Name of a function (as a token) that converts podtype to id
 // inverseTransformation: Name of a function (as a token) that converts id to podtype
+// Nothing calls advancedSettingsModelDictionary_<name> or load_<name> by name: +enumerateMethods:
+// finds them by prefix in the class's method list, so a port must keep every one as a class
+// method with that selector. The user-defaults key is the name with its first letter capitalized,
+// so renaming a setting renames its stored key. default is evaluated each time the dictionary
+// method runs and each time load_ runs with nothing stored. sAdvancedSetting_<name> is also
+// referenced by name outside the macro (+updateSettingsForUnitTestsIfNeeded).
 #define DEFINE_BOILERPLATE(name, podtype, type, default, category, description, transformation, inverseTransformation) \
 static iTermAdvancedSettingSlot sAdvancedSetting_##name; \
 + (NSDictionary *)advancedSettingsModelDictionary_##name { \
@@ -155,6 +161,9 @@ static iTermAdvancedSettingSlot sAdvancedSetting_##name; \
 
 // See DEFINE_BOILERPLATE.
 // capitalizedName: Same as name but with the first letter capitalized so it looks nice in +setFoo:.
+// The setter writes the key @#capitalizedName, while load_ reads name capitalized at run time by
+// stringByCapitalizingFirstLetter. They are the same key only because every use passes a matching
+// capitalizedName; nothing checks it.
 #define DEFINE_SETTABLE_BOILERPLATE(name, capitalizedName, podtype, type, default, category, description, transformation, inverseTransformation) \
 DEFINE_BOILERPLATE(name, podtype, type, default, category, description, transformation, inverseTransformation) \
 + (void)set##capitalizedName :(podtype)newValue { \
@@ -165,6 +174,10 @@ DEFINE_BOILERPLATE(name, podtype, type, default, category, description, transfor
 
 #if ITERM2_SHARED_ARC
 
+// object_<name> and setFromObject_<capitalizedName>: are named only in the strings this stores in
+// the dictionary; iTermAdvancedSettingsViewController.m turns them into selectors. The values live
+// in the Swift class iTermSecureUserDefaults, whose @objc members defaultValue_<name>, <name> and
+// set<capitalizedName>: have these expansions as their only Objective-C callers.
 #define DEFINE_SECURE_BOILERPLATE(name, capitalizedName, podtype, type, category, description, transformation, inverseTransformation) \
 static iTermAdvancedSettingSlot sAdvancedSetting_##name; \
 + (NSDictionary *)advancedSettingsModelDictionary_##name { \
@@ -218,6 +231,7 @@ DEFINE_SECURE_BOILERPLATE(name, capitalizedName, NSString *, kiTermAdvancedSetti
 #define DEFINE_BOOL(name, theDefault, theCategory, theDescription) \
 DEFINE_BOILERPLATE(name, BOOL, kiTermAdvancedSettingTypeBoolean, theDefault, theCategory, theDescription, iTermAdvancedSettingsModelTransformBool, iTermAdvancedSettingsModelInverseTransformBool)
 
+// Identical to the definition just above. An identical redefinition is legal and changes nothing.
 #define DEFINE_BOOL(name, theDefault, theCategory, theDescription) \
 DEFINE_BOILERPLATE(name, BOOL, kiTermAdvancedSettingTypeBoolean, theDefault, theCategory, theDescription, iTermAdvancedSettingsModelTransformBool, iTermAdvancedSettingsModelInverseTransformBool)
 
@@ -239,6 +253,8 @@ DEFINE_SETTABLE_BOILERPLATE(name, capitalizedName, int, kiTermAdvancedSettingTyp
 #define DEFINE_NONNEGATIVE_INT(name, theDefault, theCategory, theDescription) \
 DEFINE_BOILERPLATE(name, int, kiTermAdvancedSettingTypeInteger, theDefault, theCategory, theDescription, iTermAdvancedSettingsModelTransformNonnegativeInt, iTermAdvancedSettingsModelInverseTransformInt)
 
+// Unused, and it would not compile if used: iTermAdvancedSettingsModelTransformOptionalInt and
+// iTermAdvancedSettingsModelInverseTransformOptionalInt do not exist.
 #define DEFINE_OPTIONAL_INT(name, theDefault, theCategory, theDescription) \
 DEFINE_BOILERPLATE(name, int *, kiTermAdvancedSettingTypeOptionalInteger, theDefault, theCategory, theDescription, iTermAdvancedSettingsModelTransformOptionalInt, iTermAdvancedSettingsModelInverseTransformOptionalInt)
 
@@ -246,6 +262,8 @@ DEFINE_BOILERPLATE(name, int *, kiTermAdvancedSettingTypeOptionalInteger, theDef
 // integer value. theOptions is an NSArray<NSString *> * of option titles; the
 // stored value is the index of the selected title. Because the value is just an
 // int, a setting that used to be DEFINE_BOOL migrates transparently (NO=0, YES=1).
+// This does not expand DEFINE_BOILERPLATE but repeats its hidden contract (methods found by
+// prefix, key from the name, static slot), so a change to one must be mirrored in the other.
 #define DEFINE_INT_ENUM(name, theDefault, theOptions, theCategory, theDescription) \
 static iTermAdvancedSettingSlot sAdvancedSetting_##name; \
 + (NSDictionary *)advancedSettingsModelDictionary_##name { \
@@ -283,6 +301,9 @@ DEFINE_SETTABLE_BOILERPLATE(name, capitalizedName, NSString *, kiTermAdvancedSet
 
 #pragma mark -
 
+// Nothing calls deprecated_<name>: +settingIsDeprecated: builds the selector from the setting's
+// name and tests it with respondsToSelector:, and +enumerateDictionaries: then leaves the setting
+// out of the settings UI. The getter and stored key still work.
 #define DEFINE_DEPRECATED_STRING(name, theDefault, theCategory, theDescription) DEFINE_STRING(name, theDefault, theCategory, theDescription); + (BOOL)deprecated_##name { return YES; }
 // Convenience default value for boolean settings that are on for beta users.
 #if BETA
@@ -295,6 +316,31 @@ DEFINE_SETTABLE_BOILERPLATE(name, capitalizedName, NSString *, kiTermAdvancedSet
 
 BOOL UseSystemCursorWhenPossibleDefault(void) {
     return YES;
+}
+
+// Returns a number in [0, 100) for this install, chosen at random the first time and stored under
+// `key` so the install stays in or out of a staged rollout across launches. Give each rollout its
+// own key so that different rollouts reach different users.
+static NSInteger iTermStagedRolloutBucket(NSString *key) {
+    NSUserDefaults *userDefaults = [iTermUserDefaults userDefaults];
+    NSNumber *stored = [NSNumber castFrom:[userDefaults objectForKey:key]];
+    if (stored && stored.integerValue >= 0 && stored.integerValue < 100) {
+        return stored.integerValue;
+    }
+    const NSInteger bucket = arc4random_uniform(100);
+    [userDefaults setInteger:bucket forKey:key];
+    return bucket;
+}
+
+// On for beta users and for a percentage of everyone else.
+static BOOL UseTaskIOMonitorsDefault(void) {
+    static const NSInteger rolloutPercent = 1;
+    static BOOL value;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        value = YES_IF_BETA_ELSE_NO || iTermStagedRolloutBucket(@"NoSyncRolloutBucketUseTaskIOMonitors") < rolloutPercent;
+    });
+    return value;
 }
 
 #pragma mark - iTermAdvancedSettingsModel
@@ -374,7 +420,7 @@ DEFINE_FLOAT(minimalSelectedTabUnderlineProminence, 1, SECTION_TABS, NSLocalized
 DEFINE_BOOL(allowInteractiveSwipeBetweenTabs, YES, SECTION_TABS, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.allowInteractiveSwipeBetweenTabs", nil, [NSBundle mainBundle], @"Allow two-finger interactive swipe between tabs?\nThe system preference Trackpad > More Gestures > Swipe between pages controls this globally. When “swipe with two fingers” is enabled, you can change this setting to “No” to prevent swiping between tabs in iTerm2.", @"Advanced setting: allowInteractiveSwipeBetweenTabs"));
 DEFINE_BOOL(selectsTabsOnMouseDown, YES, SECTION_TABS, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.selectsTabsOnMouseDown", nil, [NSBundle mainBundle], @"Select tabs on mouse-down?\nChanging this setting will not affect existing windows.", @"Advanced setting: selectsTabsOnMouseDown"));
 DEFINE_FLOAT(minimalDeslectedColoredTabAlpha, 0.5, SECTION_TABS, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.minimalDeslectedColoredTabAlpha", nil, [NSBundle mainBundle], @"Alpha value for tab color for non-selected colored tabs in the Minimal theme.\nMust be between 0 and 1.", @"Advanced setting: minimalDeslectedColoredTabAlpha"));
-DEFINE_STRING(tabColorMenuOptions, @"#fb6b62 #f6ac47 #f0dc4f #b5d749 #5fa3f8 #c18ed9 #787878", SECTION_TABS, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.tabColorMenuOptions", nil, [NSBundle mainBundle], @"Colors for tab color menu item.\nSpace delimited strings like #rrggbb or #rgb in sRGB color space. If the P3 color space is available, you can use strings like: color(p3 1 0.5 0.25)", @"Advanced setting: tabColorMenuOptions"));
+DEFINE_STRING(tabColorMenuOptions, @"#fb6b62 #f6ac47 #f0dc4f #b5d749 #5fa3f8 #c18ed9 #787878", SECTION_TABS, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.tabColorMenuOptions", nil, [NSBundle mainBundle], @"Colors for tab color menu item.\nSpace delimited strings like #rrggbb or #rgb in sRGB color space. If the P3 color space is available, you can use strings like: p3#RRRRGGGGBBBB", @"Advanced setting: tabColorMenuOptions"));
 DEFINE_BOOL(removeAddTabButton, NO, SECTION_TABS, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.removeAddTabButton", nil, [NSBundle mainBundle], @"Remove the “new tab” button from horizontal tab bars?", @"Advanced setting: removeAddTabButton"));
 DEFINE_BOOL(addTabButtonUsesCurrentProfile, NO, SECTION_TABS, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.addTabButtonUsesCurrentProfile", nil, [NSBundle mainBundle], @"Should the “new tab” button in the tab bar use the current session’s profile?\nWhen enabled, clicking the “+” button opens a new tab with the current session’s profile instead of the default profile.", @"Advanced setting: addTabButtonUsesCurrentProfile"));
 DEFINE_FLOAT(lightModeInactiveTabDarkness, 0.07, SECTION_TABS, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.lightModeInactiveTabDarkness", nil, [NSBundle mainBundle], @"Darkness (in [0…1]) for non-selected tabs in non-Minimal theme in light mode.", @"Advanced setting: lightModeInactiveTabDarkness"));
@@ -478,6 +524,7 @@ DEFINE_INT(defaultTabStopWidth, 8, SECTION_TERMINAL, NSLocalizedStringWithDefaul
 DEFINE_BOOL(convertItalicsToReverseVideoForTmux, YES, SECTION_TERMINAL, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.convertItalicsToReverseVideoForTmux", nil, [NSBundle mainBundle], @"Convert italics to reverse video in tmux integration?\nThis is effective when the default TERM reported by tmux matches *screen*.", @"Advanced setting: convertItalicsToReverseVideoForTmux"));
 DEFINE_BOOL(convertItalicsToReverseVideoForTmuxBugwardsCompatible, NO, SECTION_TERMINAL, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.convertItalicsToReverseVideoForTmuxBugwardsCompatible", nil, [NSBundle mainBundle], @"Convert italics to reverse video in tmux integration, even when TERM matches *tmux*?\nThis was the default behavior for a long time, but it was incorrect. The conversion should only be done when TERM matches *screen*.", @"Advanced setting: convertItalicsToReverseVideoForTmuxBugwardsCompatible"));
 DEFINE_FLOAT(bellRateLimit, 0.1, SECTION_TERMINAL, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.bellRateLimit", nil, [NSBundle mainBundle], @"Minimum time between beeping or flashing screen on bell, in seconds.\nIf the time interval between bells is less than this amount of time, it will be ignored.", @"Advanced setting: bellRateLimit"));
+DEFINE_FLOAT(progressReportTimeout, 15, SECTION_TERMINAL, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.progressReportTimeout", nil, [NSBundle mainBundle], @"Hide a progress bar reported with OSC 9;4 after this many seconds without an update.\nA program that exits without clearing its progress bar would otherwise leave it showing. Set to 0 to keep it until the program clears it.", @"Advanced setting: progressReportTimeout"));
 DEFINE_BOOL(translateScreenToXterm, YES, SECTION_TERMINAL, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.translateScreenToXterm", nil, [NSBundle mainBundle], @"Support TERM=screen\nMost notably, this fixes italics replacing inverse text.", @"Advanced setting: translateScreenToXterm"));
 DEFINE_BOOL(shouldSetTerminfoDirs, YES, SECTION_TERMINAL, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.shouldSetTerminfoDirs", nil, [NSBundle mainBundle], @"Set $TERMINFO_DIRS to add modern terminal features to xterm-like $TERMs?\niTerm2 ships with extended terminfo capabilities for common TERMs (xterm, xterm-new, and xterm-256color). For example, it enables undercurl. New sessions get created with a TERMINFO_DIRS that make the customized TERMINFOs take precedence over the system defaults.", @"Advanced setting: shouldSetTerminfoDirs"));
 
@@ -627,6 +674,7 @@ DEFINE_BOOL(useMultiPassUnderlineRenderer, YES, SECTION_DRAWING, NSLocalizedStri
 DEFINE_SETTABLE_BOOL(showMetalFPSmeter, ShowMetalFPSmeter, NO, SECTION_DRAWING, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.showMetalFPSmeter", nil, [NSBundle mainBundle], @"Show FPS meter\nRequires Metal renderer", @"Advanced setting: showMetalFPSmeter"));
 DEFINE_BOOL(allowHDR, NO, SECTION_DRAWING, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.allowHDR", nil, [NSBundle mainBundle], @"Allow HDR effects\nWhen enabled, iTerm2 may render some UI effects, such as the selected tab's outline, brighter than white on an HDR-capable display. Off by default because forcing the display into extended dynamic range can cause hangs on some systems.", @"Advanced setting: allowHDR"));
 DEFINE_FLOAT(metalRedrawPeriod, 0.5, SECTION_DRAWING, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.metalRedrawPeriod", nil, [NSBundle mainBundle], @"GPU renderer redraws at least this often, in seconds.\nThis is to work around a problem where the GPU renderer encounters a lot of latency when drawing for the first time after a short period of inactivity. Set this to a big number to render it ineffectual.", @"Advanced setting: metalRedrawPeriod"));
+DEFINE_BOOL(metalKeepWarmWithoutRedrawing, YES_IF_BETA_ELSE_NO, SECTION_DRAWING, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.metalKeepWarmWithoutRedrawing", nil, [NSBundle mainBundle], @"Keep the GPU renderer warm without redrawing?\nWhen enabled, the periodic redraw controlled by “GPU renderer redraws at least this often” is replaced by a much cheaper GPU command that touches the resources the last frame used. This reduces CPU usage while idle.", @"Advanced setting: metalKeepWarmWithoutRedrawing"));
 DEFINE_BOOL(animateGraphStatusBarComponents, YES, SECTION_DRAWING, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.animateGraphStatusBarComponents", nil, [NSBundle mainBundle], @"Animate graph-based status bar components?\nTurn this off to reduce CPU/GPU usage in WindowServer.", @"Advanced setting: animateGraphStatusBarComponents"));
 DEFINE_BOOL(disableTopRightIndicators, NO, SECTION_DRAWING, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.disableTopRightIndicators", nil, [NSBundle mainBundle], @"Disable indicator icons that appear in the top right of a session?\nThis includes the following indicators: maximized pane, broadcast input, coprocess running, alert on next mark, output suppression, zoom, copy mode, and debug logging.", @"Advanced setting: disableTopRightIndicators"));
 DEFINE_STRING(nativeRenderingCSSLight, @"", SECTION_DRAWING, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.nativeRenderingCSSLight", nil, [NSBundle mainBundle], @"Path to CSS file to customize native drawing (for light background colors).", @"Advanced setting: nativeRenderingCSSLight"));
@@ -694,13 +742,15 @@ DEFINE_BOOL(runJobsInServers, YES, SECTION_SESSION, NSLocalizedStringWithDefault
 DEFINE_BOOL(bootstrapDaemon, YES, SECTION_SESSION, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.bootstrapDaemon", nil, [NSBundle mainBundle], @"Allow sessions to survive logging out and back in.\nThis breaks the “auth sufficient pam_tid.so” hack some people use to allow sudo to authenticate with Touch ID.", @"Advanced setting: bootstrapDaemon"));
 
 DEFINE_BOOL(killJobsInServersOnQuit, YES, SECTION_SESSION, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.killJobsInServersOnQuit", nil, [NSBundle mainBundle], @"User-initiated Quit (⌘Q) of iTerm2 will kill all running jobs.\nApplies only when session restoration is on.", @"Advanced setting: killJobsInServersOnQuit"));
+DEFINE_BOOL(keepJobsRunningWhenQuitInstallsUpdate, NO, SECTION_SESSION, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.keepJobsRunningWhenQuitInstallsUpdate", nil, [NSBundle mainBundle], @"Keep jobs running when quitting to install a software update.\nWhen quitting iTerm2 will install a downloaded update (after choosing “Install on Quit”, or with the update ready to install), running jobs are left alive so they are restored at the next launch, as happens for “Install and Relaunch”. Applies only when session restoration is on.", @"Advanced setting: keepJobsRunningWhenQuitInstallsUpdate"));
 DEFINE_SETTABLE_BOOL(suppressRestartAnnouncement, SuppressRestartAnnouncement, NO, SECTION_SESSION, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.suppressRestartAnnouncement", nil, [NSBundle mainBundle], @"Suppress the Restart Session offer.\nWhen a session terminates, it will offer to restart itself. Turn this on to suppress the offer permanently.", @"Advanced setting: suppressRestartAnnouncement"));
+DEFINE_SETTABLE_BOOL(offerToResumeAgentConversations, OfferToResumeAgentConversations, YES, SECTION_SESSION, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.offerToResumeAgentConversations", nil, [NSBundle mainBundle], @"Offer to resume Claude Code and Codex conversations that a restart ended.\nWhen a restored session had to start a new shell because its job is gone, as after rebooting, and the Claude Code integration had reported a conversation running there, show a banner offering to resume it.", @"Advanced setting: offerToResumeAgentConversations"));
 DEFINE_BOOL(showSessionRestoredBanner, YES, SECTION_SESSION, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.showSessionRestoredBanner", nil, [NSBundle mainBundle], @"When restoring a session without restoring a running job, draw a banner saying “Session Contents Restored” below the restored contents.", @"Advanced setting: showSessionRestoredBanner"));
 DEFINE_DEPRECATED_STRING(autoLogFormat,
                          @"\\(creationTimeString).\\(profileName).\\(termid).\\(iterm2.pid).\\(autoLogId).log", SECTION_SESSION, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.autoLogFormat", nil, [NSBundle mainBundle], @"Format for automatic session log filenames.\nSee the Badges documentation for supported substitutions.", @"Advanced setting: autoLogFormat"));
 DEFINE_BOOL(autologAppends, YES, SECTION_SESSION, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.autologAppends", nil, [NSBundle mainBundle], @"Automatic session logging appends to existing files.\nWhen set to No, the file will be overwritten instead.", @"Advanced setting: autologAppends"));
 DEFINE_STRING(logTimestampFormat, @"yyyy-MM-dd hh.mm.ss.SSS", SECTION_SESSION, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.logTimestampFormat", nil, [NSBundle mainBundle], @"Format for log timestamps. See Unicode TR 35-31 for syntax.\nYou must restart iTerm2 for changes to this setting to take effect.", @"Advanced setting: logTimestampFormat"));
-DEFINE_BOOL(focusNewSplitPaneWithFocusFollowsMouse, YES, SECTION_SESSION, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.focusNewSplitPaneWithFocusFollowsMouse", nil, [NSBundle mainBundle], @"When focus follows mouse is enabled, should new split panes automatically be focused?", @"Advanced setting: focusNewSplitPaneWithFocusFollowsMouse"));
+DEFINE_SETTABLE_BOOL(focusNewSplitPaneWithFocusFollowsMouse, FocusNewSplitPaneWithFocusFollowsMouse, YES, SECTION_SESSION, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.focusNewSplitPaneWithFocusFollowsMouse", nil, [NSBundle mainBundle], @"When focus follows mouse is enabled, should new split panes automatically be focused?", @"Advanced setting: focusNewSplitPaneWithFocusFollowsMouse"));
 DEFINE_BOOL(NoSyncSuppressRestartSessionConfirmationAlert, NO, SECTION_SESSION, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.NoSyncSuppressRestartSessionConfirmationAlert", nil, [NSBundle mainBundle], @"Suppress restart session confirmation alert.\nDon't ask for a confirmation when manually restarting a session.", @"Advanced setting: NoSyncSuppressRestartSessionConfirmationAlert"));
 DEFINE_BOOL(showAutomaticProfileSwitchingBanner, YES, SECTION_SESSION, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.showAutomaticProfileSwitchingBanner", nil, [NSBundle mainBundle], @"Show a “Switched to profile” message when Automatic Profile Switching activates.", @"Advanced setting: showAutomaticProfileSwitchingBanner"));
 DEFINE_BOOL(preserveFontSizeOnAutomaticProfileSwitch, YES, SECTION_SESSION, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.preserveFontSizeOnAutomaticProfileSwitch", nil, [NSBundle mainBundle], @"Preserve font zoom level when Automatic Profile Switching changes profiles.", @"Advanced setting: preserveFontSizeOnAutomaticProfileSwitch"));
@@ -817,6 +867,7 @@ DEFINE_SETTABLE_BOOL(noSyncSuppressBadPWDInArrangementWarning,
                      NoSyncSuppressBadPWDInArrangementWarning, NO, SECTION_WARNINGS, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.noSyncSuppressBadPWDInArrangementWarning", nil, [NSBundle mainBundle], @"Suppress the notification that a saved arrangement has a bad initial working directory.", @"Advanced setting: noSyncSuppressBadPWDInArrangementWarning"));
 DEFINE_SETTABLE_BOOL(noSyncNeverAskAboutMouseReportingFrustration, NoSyncNeverAskAboutMouseReportingFrustration, NO, SECTION_WARNINGS, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.noSyncNeverAskAboutMouseReportingFrustration", nil, [NSBundle mainBundle], @"Suppress the notification asking if you want to disable mouse reporting that is shown after a drag followed by Cmd-C when mouse reporting is on?", @"Advanced setting: noSyncNeverAskAboutMouseReportingFrustration"));
 DEFINE_SETTABLE_BOOL(noSyncNeverAskAboutDEC2048Frustration, NoSyncNeverAskAboutDEC2048Frustration, NO, SECTION_WARNINGS, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.noSyncNeverAskAboutDEC2048Frustration", nil, [NSBundle mainBundle], @"Suppress the notification asking if you want to disable resize reporting", @"Advanced setting: noSyncNeverAskAboutDEC2048Frustration"));
+DEFINE_SETTABLE_BOOL(noSyncNeverAskAboutDEC2031Frustration, NoSyncNeverAskAboutDEC2031Frustration, NO, SECTION_WARNINGS, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.noSyncNeverAskAboutDEC2031Frustration", nil, [NSBundle mainBundle], @"Suppress the notification asking if you want to disable light/dark mode change reporting", @"Advanced setting: noSyncNeverAskAboutDEC2031Frustration. DEC mode 2031 makes the terminal report changes between light and dark color schemes."));
 DEFINE_SETTABLE_BOOL(noSyncDontWarnAboutTmuxPause, NoSyncDontWarnAboutTmuxPause, NO, SECTION_WARNINGS, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.noSyncDontWarnAboutTmuxPause", nil, [NSBundle mainBundle], @"Suppress announcement that tmux will pause a session.", @"Advanced setting: noSyncDontWarnAboutTmuxPause"));
 DEFINE_OPTIONAL_BOOL(noSyncClearAllBroadcast, nil, SECTION_WARNINGS, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.noSyncClearAllBroadcast", nil, [NSBundle mainBundle], @"Send Clear Session to all broadcasted-to sessions?", @"Advanced setting: noSyncClearAllBroadcast"));
 DEFINE_BOOL(noSyncSuppressSendSignal, NO, SECTION_WARNINGS, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.noSyncSuppressSendSignal", nil, [NSBundle mainBundle], @"Suppress warning about sending a signal to terminate a job.\nThis is used in the process tree, which you can find the toolbelt or by clicking the Jobs status bar component.", @"Advanced setting: noSyncSuppressSendSignal"));
@@ -894,7 +945,7 @@ DEFINE_BOOL(fastForegroundJobUpdates, YES, SECTION_EXPERIMENTAL, NSLocalizedStri
 DEFINE_BOOL(limitSessionsProcessingOutput, YES, SECTION_EXPERIMENTAL, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.limitSessionsProcessingOutput", nil, [NSBundle mainBundle], @"Limit how many sessions process output at once, as set by “Sessions processing output at once” in Settings > General > Magic?\nTurn this off if you suspect the limit of causing a problem, such as a session that stops updating. This applies only with the new implementation of session input and output. You must restart iTerm2 for this setting to take effect.", @"Advanced setting: limitSessionsProcessingOutput"));
 DEFINE_FLOAT(visibleSessionExecutionWeight, 4, SECTION_EXPERIMENTAL, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.visibleSessionExecutionWeight", nil, [NSBundle mainBundle], @"How many times as much processing time a visible session gets as a hidden one when more sessions have output to process than can run at once.\nThis applies only with the new implementation of session input and output. You must restart iTerm2 for this setting to take effect.", @"Advanced setting: visibleSessionExecutionWeight"));
 DEFINE_FLOAT(tokenExecutionTimeSlice, 0.005, SECTION_EXPERIMENTAL, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.tokenExecutionTimeSlice", nil, [NSBundle mainBundle], @"Seconds a session processes output before letting a waiting session take a turn.\nThis applies only with the new implementation of session input and output, when more sessions have output to process than can run at once. You must restart iTerm2 for this setting to take effect.", @"Advanced setting: tokenExecutionTimeSlice"));
-DEFINE_BOOL(useTaskIOMonitors, YES_IF_BETA_ELSE_NO, SECTION_EXPERIMENTAL, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.useTaskIOMonitors", nil, [NSBundle mainBundle], @"Use the new implementation of session input and output, which keeps sessions with heavy output from slowing down typing in other sessions?\nTurn this off if you suspect it of causing a problem. You must restart iTerm2 for this setting to take effect.", @"Advanced setting: useTaskIOMonitors"));
+DEFINE_BOOL(useTaskIOMonitors, UseTaskIOMonitorsDefault(), SECTION_EXPERIMENTAL, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.useTaskIOMonitors", nil, [NSBundle mainBundle], @"Use the new implementation of session input and output, which keeps sessions with heavy output from slowing down typing in other sessions?\nTurn this off if you suspect it of causing a problem. You must restart iTerm2 for this setting to take effect.", @"Advanced setting: useTaskIOMonitors"));
 DEFINE_BOOL(tmuxVariableWindowSizesSupported, YES, SECTION_EXPERIMENTAL, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.tmuxVariableWindowSizesSupported", nil, [NSBundle mainBundle], @"Allow variable window sizes in tmux integration.\nRequres tmux version 2.9 or later.", @"Advanced setting: tmuxVariableWindowSizesSupported"));
 DEFINE_BOOL(aggressiveBaseCharacterDetection, YES, SECTION_EXPERIMENTAL, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.aggressiveBaseCharacterDetection", nil, [NSBundle mainBundle], @"Detect base unicode characters with lookup table.\nApple's algorithm for segmenting composed characters makes bad choices, such as for Tamil. Enable this to reduce text overlapping.", @"Advanced setting: aggressiveBaseCharacterDetection"));
 DEFINE_BOOL(escapeWithQuotes, NO, SECTION_EXPERIMENTAL, NSLocalizedStringWithDefaultValue(@"AdvancedSetting.escapeWithQuotes", nil, [NSBundle mainBundle], @"Escape file names with single quotes instead of backslashes.\nThis is intended for users of xonsh, which does not accept backslash escaping.", @"Advanced setting: escapeWithQuotes"));

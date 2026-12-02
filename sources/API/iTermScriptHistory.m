@@ -558,20 +558,25 @@ NSString *const iTermScriptHistoryNumberOfEntriesDidChangeNotification = @"iTerm
                                                         object:self];
 }
 
-- (iTermScriptHistoryEntry *)entryWithIdentifier:(NSString *)identifier {
-    return [_entries objectPassingTest:^BOOL(iTermScriptHistoryEntry *element, NSUInteger index, BOOL *stop) {
+- (nullable iTermScriptHistoryEntry *)entryWithIdentifier:(nullable NSString *)identifier {
+    if (!identifier) {
+        // -isEqualToString: is declared nonnull. With nil it returns NO for every
+        // entry, so the search below would find nothing.
+        return nil;
+    }
+    return [_entries it_objectPassingTest:^BOOL(iTermScriptHistoryEntry *element, NSUInteger index, BOOL *stop) {
         return [element.identifier isEqualToString:identifier];
     }];
 }
 
 - (iTermScriptHistoryEntry *)runningEntryWithPath:(NSString *)path {
-    return [self.runningEntries objectPassingTest:^BOOL(iTermScriptHistoryEntry *entry, NSUInteger index, BOOL *stop) {
+    return [self.runningEntries it_objectPassingTest:^BOOL(iTermScriptHistoryEntry *entry, NSUInteger index, BOOL *stop) {
         return [NSObject object:entry.path isEqualToObject:path];
     }];
 }
 
 - (iTermScriptHistoryEntry *)runningEntryWithFullPath:(NSString *)fullPath {
-    return [self.runningEntries objectPassingTest:^BOOL(iTermScriptHistoryEntry *entry, NSUInteger index, BOOL *stop) {
+    return [self.runningEntries it_objectPassingTest:^BOOL(iTermScriptHistoryEntry *entry, NSUInteger index, BOOL *stop) {
         return [NSObject object:entry.fullPath isEqualToObject:fullPath];
     }];
 }

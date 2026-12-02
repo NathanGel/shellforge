@@ -30,7 +30,6 @@ extern NSString *const kScreenStateKey;
 extern NSString *const kScreenStateTabStopsKey;
 extern NSString *const kScreenStateTerminalKey;
 extern NSString *const kScreenStateLineDrawingModeKey;
-extern NSString *const kScreenStateNonCurrentGridKey;
 extern NSString *const kScreenStateCurrentGridIsPrimaryKey;
 extern NSString *const kScreenStateIntervalTreeKey;
 extern NSString *const kScreenStateSavedIntervalTreeKey;
@@ -44,7 +43,6 @@ extern NSString *const kScreenStateShellIntegrationInstalledKey;
 extern NSString *const kScreenStateLastCommandMarkKey;
 extern NSString *const kScreenStatePrimaryGridStateKey;
 extern NSString *const kScreenStateAlternateGridStateKey;
-extern NSString *const kScreenStateCursorCoord;
 extern NSString *const kScreenStatePromptStateKey;
 extern NSString *const kScreenStateProtectedMode;
 extern NSString *const kScreenStateExfiltratedEnvironmentKey;
@@ -285,7 +283,9 @@ extern NSString *const kScreenStateOpenAidStackKey;
 @property (nonatomic, readonly) NSString *mainThreadPoolGuid;
 
 - (instancetype)init NS_UNAVAILABLE;
-- (void)mergeFrom:(VT100ScreenMutableState *)source;
+// Returns whether anything that is drawn may have changed: the line buffer,
+// a grid line, or the terminal state.
+- (BOOL)mergeFrom:(VT100ScreenMutableState *)source;
 
 #pragma mark - Grid
 
@@ -307,7 +307,7 @@ extern NSString *const kScreenStateOpenAidStackKey;
 @property (nonatomic, readonly) int numberOfLines;
 
 - (iTermImmutableMetadata)metadataOnLine:(int)lineNumber;
-- (iTermBidiDisplayInfo *)bidiInfoForLine:(int)line;
+- (nullable iTermBidiDisplayInfo *)bidiInfoForLine:(int)line;
 
 // Like getLineAtIndex:withBuffer:, but uses dedicated storage for the result.
 // This function is dangerous! It writes to an internal buffer and returns a
@@ -344,8 +344,10 @@ extern NSString *const kScreenStateOpenAidStackKey;
 - (__kindof id<IntervalTreeImmutableObject> _Nullable)objectOnOrBeforeLine:(int)line ofClass:(Class)cls;
 - (NSArray<id<IntervalTreeImmutableObject>> *)objectsOnLine:(int)line ofClass:(Class)cls;
 - (NSArray<iTermTerminalButtonPlace *> *)buttonsInRange:(VT100GridRange)range;
-- (VT100GridCoordRange)rangeOfBlockWithID:(NSString *)blockID;
-- (id<iTermBlockMarkReading> _Nullable)blockMarkWithID:(NSString *)blockID;
+- (VT100GridCoordRange)rangeOfBlockWithID:(nullable NSString *)blockID;
+- (id<iTermBlockMarkReading> _Nullable)blockMarkWithID:(nullable NSString *)blockID;
+// The block marks on absolute line `y`, by block ID, each covering the one line.
+- (NSDictionary<NSString *, iTermRange *> * _Nullable)blockMarkDictionaryOnLine:(long long)y;
 - (BOOL)haveFoldsInRange:(NSRange)absLineRange;
 - (NSIndexSet *)foldsInRange:(VT100GridRange)gridRange;
 - (NSArray<id<iTermFoldMarkReading>> *)foldMarksInRange:(VT100GridRange)range;
@@ -401,6 +403,8 @@ extern NSString *const kScreenStateOpenAidStackKey;
 
 - (NSString * _Nullable)commandInRange:(VT100GridCoordRange)range;
 - (NSString * _Nullable)commandInRange:(VT100GridCoordRange)range maxLines:(int)maxLines;
+// The text of the command being entered, or nil when there is no command range.
+- (NSString * _Nullable)currentCommandText;
 
 - (id<IntervalTreeImmutableObject> _Nullable)lastMarkMustBePrompt:(BOOL)wantPrompt class:(Class)theClass;
 
@@ -409,6 +413,8 @@ extern NSString *const kScreenStateOpenAidStackKey;
 - (NSString * _Nullable)workingDirectoryOnLine:(int)line;
 - (NSString * _Nullable)currentWorkingDirectory;
 - (VT100GridCoordRange)rangeOfOutputForCommandMark:(id<VT100ScreenMarkReading>)mark;
+// The lines holding the output in a half-open range from rangeOfOutputForCommandMark:.
+- (VT100GridRange)lineRangeOfOutputForCoordRange:(VT100GridCoordRange)coordRange;
 
 // WARNING - If you add any new APIs that return interval tree objects update VT100ScreenStateSanitizingAdapter
 

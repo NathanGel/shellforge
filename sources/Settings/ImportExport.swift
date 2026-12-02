@@ -1014,7 +1014,7 @@ private struct SecureUserDefaultsImporterExporter {
         }
         let plist: Any
         do {
-            plist = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+            plist = PlistNULCodec.decode(try PropertyListSerialization.propertyList(from: data, options: [], format: nil))
         } catch {
             DLog("\(error) for \(data.stringOrHex)")
             throw ImportExportError.corruptDataFound(String(localized: "ImportExport.InvalidDataFound", defaultValue: "Invalid data found at \(source.path)", comment: "Error shown when imported data is invalid; the placeholder is a file path"))
@@ -1038,7 +1038,7 @@ private struct SecureUserDefaultsImporterExporter {
         // directory is on a network mount lives outside any folder entity,
         // so clear it explicitly here.
         let folder: String
-        if let suite = iTermUserDefaults.customSuiteName() as String?, !suite.isEmpty {
+        if let suite = iTermUserDefaults.customSuiteDirectoryName() as String?, !suite.isEmpty {
             folder = "/usr/local/\(suite)-secure-settings"
         } else {
             folder = "/usr/local/iTerm2-secure-settings"
@@ -1230,7 +1230,10 @@ private struct AutomationAuthImporterExporter {
 
 fileprivate extension Dictionary {
     func saveAsPropertyList(to destination: URL) throws {
-        guard let plistData = try? PropertyListSerialization.data(fromPropertyList: self,
+        // XML can't hold a NUL, which some values (e.g., the characters of a Ctrl+Space hotkey)
+        // contain. The user defaults import reads this back through iTermRemotePreferences, which
+        // decodes it; the secure user defaults import decodes it itself.
+        guard let plistData = try? PropertyListSerialization.data(fromPropertyList: PlistNULCodec.encode(self),
                                                                   format: .xml,
                                                                   options: 0) else {
             throw ImportExportError.bug(String(localized: "ImportExport.FailedToSerializeUserDefaults", defaultValue: "Failed to serialize user defaults", comment: "Error shown when user defaults cannot be serialized during export"))

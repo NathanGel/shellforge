@@ -1,0 +1,10 @@
+framework module NMSSH {
+  umbrella header "NMSSH.h"
+  export *
+
+  module * { export * }
+}
+
+module NMSSH.Swift {
+  header "NMSSH-Swift.h"
+}

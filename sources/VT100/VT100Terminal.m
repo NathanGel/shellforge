@@ -120,7 +120,8 @@ NSString *const kTerminalStateURLParams_DEPRECATED = @"URL Params";
 NSString *const kTerminalStateReportKeyUp = @"Report Key Up";
 NSString *const kTerminalStateMetaSendsEscape = @"Meta Sends Escape";
 NSString *const kTerminalStateSendModifiers = @"Send Modifiers";
-NSString *const kTerminalStateKeyReportingFlags = @"Key Reporting Flags";
+NSString *const kTerminalStateKeyReportingFlags = @"Key Reporting Flags";  // Main screen
+NSString *const kTerminalStateAlternateKeyReportingFlags = @"Alternate Key Reporting Flags";
 NSString *const kTerminalStateKeyReportingModeStack_Deprecated = @"Key Reporting Mode Stack";  // deprecated
 NSString *const kTerminalStateKeyReportingModeStack_Main = @"Main Key Reporting Mode Stack";
 NSString *const kTerminalStateKeyReportingModeStack_Alternate = @"Alternate Key Reporting Mode Stack";
@@ -234,7 +235,10 @@ typedef struct {
 
     NSNumber *_currentLiteral;
     iTermEmulationLevel _vtLevel;
-    VT100TerminalKeyReportingFlags _keyReportingFlags;
+    // Each screen's flags when its key reporting mode stack is empty. The kitty keyboard
+    // protocol requires the main and alternate screens to have independent state. Issue 13204.
+    VT100TerminalKeyReportingFlags _mainKeyReportingFlags;
+    VT100TerminalKeyReportingFlags _alternateKeyReportingFlags;
 
     // Connections whose framer output must not start recovery because they were
     // abandoned (F-354, F-459).
@@ -277,7 +281,8 @@ static const int kMaxScreenRows = 4096;
         _allowKeypadMode = YES;
         self.allowPasteBracketing = YES;
         _sendModifiers = [@[ @-1, @-1, @-1, @-1, @-1 ] mutableCopy];
-        _keyReportingFlags = 0;
+        _mainKeyReportingFlags = 0;
+        _alternateKeyReportingFlags = 0;
         _mainKeyReportingModeStack = [[NSMutableArray alloc] init];
         _alternateKeyReportingModeStack = [[NSMutableArray alloc] init];
         numLock_ = YES;
@@ -446,7 +451,8 @@ static const int kMaxScreenRows = 4096;
     [self resetSavedCursorPositions];
     [_delegate terminalShowPrimaryBuffer];
     self.softAlternateScreenMode = NO;
-    _keyReportingFlags = 0;
+    _mainKeyReportingFlags = 0;
+    _alternateKeyReportingFlags = 0;
     [self resetSendModifiersAndKeyReportingFlags];
     [self.delegate terminalDidChangeSendModifiers];
     [self.delegate terminalDidReset];
@@ -466,7 +472,8 @@ static const int kMaxScreenRows = 4096;
     for (int i = 0; i < NUM_MODIFIABLE_RESOURCES; i++) {
         _sendModifiers[i] = @-1;
     }
-    _keyReportingFlags = 0;
+    _mainKeyReportingFlags = 0;
+    _alternateKeyReportingFlags = 0;
     self.dirty = YES;
     [_mainKeyReportingModeStack removeAllObjects];
     [_alternateKeyReportingModeStack removeAllObjects];
@@ -723,13 +730,7 @@ static const int kMaxScreenRows = 4096;
 }
 
 - (void)toggleKeyReportingFlag:(VT100TerminalKeyReportingFlags)flag {
-    if (self.currentKeyReportingModeStack.count) {
-        const int value = self.currentKeyReportingModeStack.lastObject.intValue;
-        [self.currentKeyReportingModeStack removeLastObject];
-        [self.currentKeyReportingModeStack addObject:@(value ^ flag)];
-    } else {
-        _keyReportingFlags ^= flag;
-    }
+    [self setCurrentScreenKeyReportingFlags:self.currentScreenKeyReportingFlags ^ flag];
     [self.delegate terminalKeyReportingFlagsDidChange:NO];
 }
 
@@ -752,10 +753,33 @@ static const int kMaxScreenRows = 4096;
         // turned on. Issue 13076.
         return 0;
     }
-    if (self.currentKeyReportingModeStack.count) {
-        return self.currentKeyReportingModeStack.lastObject.intValue;
+    return self.currentScreenKeyReportingFlags;
+}
+
+// The active screen's flags: the top of its stack, or its base value if the stack is empty.
+// Unlike keyReportingFlags, this does not account for tmux mode.
+- (VT100TerminalKeyReportingFlags)currentScreenKeyReportingFlags {
+    NSMutableArray<NSNumber *> *stack = self.currentKeyReportingModeStack;
+    if (stack.count) {
+        return stack.lastObject.intValue;
     }
-    return _keyReportingFlags;
+    if ([self.delegate terminalIsInAlternateScreenMode]) {
+        return _alternateKeyReportingFlags;
+    }
+    return _mainKeyReportingFlags;
+}
+
+// Replaces the top of the active screen's stack, or its base value if the stack is empty.
+- (void)setCurrentScreenKeyReportingFlags:(VT100TerminalKeyReportingFlags)flags {
+    NSMutableArray<NSNumber *> *stack = self.currentKeyReportingModeStack;
+    if (stack.count) {
+        [stack removeLastObject];
+        [stack addObject:@(flags)];
+    } else if ([self.delegate terminalIsInAlternateScreenMode]) {
+        _alternateKeyReportingFlags = flags;
+    } else {
+        _mainKeyReportingFlags = flags;
+    }
 }
 
 - (NSMutableArray<NSNumber *> *)currentKeyReportingModeStack {
@@ -1136,6 +1160,10 @@ static const int kMaxScreenRows = 4096;
     [self updateDefaultChar];
 }
 
+static int VT100TerminalSaturatingAdd(int a, int b) {
+    return (int)MAX((long long)INT_MIN, MIN((long long)INT_MAX, (long long)a + (long long)b));
+}
+
 // TODO: Respect DECSACE
 - (void)executeDECCARA:(VT100Token *)token {
     if (token.csi->count < 5) {
@@ -1189,9 +1217,18 @@ static const int kMaxScreenRows = 4096;
         rect.size.height <= 0) {
         return;
     }
-    const VT100GridCoord dest = VT100GridCoordMake(token.csi->p[5] - 1, token.csi->p[6] - 1);
+    // CSI Pts ; Pls ; Pbs ; Prs ; Pps ; Ptd ; Pld ; Ppd $ v: the destination's top row (p[5])
+    // comes before its left column (p[6]).
+    VT100GridCoord dest = VT100GridCoordMake(token.csi->p[6] - 1, token.csi->p[5] - 1);
     if (dest.x < 0 || dest.y < 0) {
         return;
+    }
+    if (self.originMode) {
+        // Like the source rectangle (see rectangleInToken:), the destination counts from the
+        // margins' top-left corner in origin mode.
+        const VT100GridRect scrollRegion = [_delegate terminalScrollRegion];
+        dest.x = VT100TerminalSaturatingAdd(dest.x, scrollRegion.origin.x);
+        dest.y = VT100TerminalSaturatingAdd(dest.y, scrollRegion.origin.y);
     }
     [_delegate terminalCopyFrom:rect to:dest];
 }
@@ -1200,16 +1237,19 @@ static const int kMaxScreenRows = 4096;
     if (token.csi->count < 1) {
         return;
     }
-    const unichar ch = token.csi->p[0];
-    if (ch < 32) {
+    // Check the parameter's range before narrowing it, so 65601 is rejected rather than truncated
+    // to 65 ('A').
+    const int code = token.csi->p[0];
+    if (code < 32) {
         return;
     }
-    if (ch > 126 && ch < 160) {
+    if (code > 126 && code < 160) {
         return;
     }
-    if (ch > 255) {
+    if (code > 255) {
         return;
     }
+    const unichar ch = code;
     const VT100GridRect rect = [self rectangleInToken:token startingAtIndex:1 defaultRectangle:[self defaultRectangle]];
     if (rect.origin.x < 0 ||
         rect.origin.y < 0 ||
@@ -1252,6 +1292,7 @@ static const int kMaxScreenRows = 4096;
     c.image = 0;
     c.virtualPlaceholder = NO;
     _defaultChar = c;
+    _defaultExternalAttribute = VT100GraphicRenditionEraseExternalAttribute(&graphicRendition_);
 
     CopyForegroundColor(&c, self.foregroundColorCode);
     CopyBackgroundColor(&c, self.backgroundColorCode);
@@ -1470,9 +1511,13 @@ static const int kMaxScreenRows = 4096;
     }
 }
 
-- (void)sendDarkModeDSR {
+- (NSData *)darkModeDSR {
     const int subcode = [_delegate terminalIsInDarkMode] ? 1 : 2;
-    [_delegate terminalSendReport:[self.output reportDECDSR:997 :subcode]];
+    return [self.output reportDECDSR:997 :subcode];
+}
+
+- (void)sendDarkModeDSR {
+    [_delegate terminalSendReport:[self darkModeDSR]];
 }
 
 - (VT100GridRect)rectangleInToken:(VT100Token *)token
@@ -1504,11 +1549,12 @@ static const int kMaxScreenRows = 4096;
     }
 
     if (self.originMode) {
+        // Saturate rather than overflow: a coordinate beyond the screen stays beyond it.
         VT100GridRect scrollRegion = [_delegate terminalScrollRegion];
-        coordRange.start.x += scrollRegion.origin.x;
-        coordRange.start.y += scrollRegion.origin.y;
-        coordRange.end.x += scrollRegion.origin.x;
-        coordRange.end.y += scrollRegion.origin.y;
+        coordRange.start.x = VT100TerminalSaturatingAdd(coordRange.start.x, scrollRegion.origin.x);
+        coordRange.start.y = VT100TerminalSaturatingAdd(coordRange.start.y, scrollRegion.origin.y);
+        coordRange.end.x = VT100TerminalSaturatingAdd(coordRange.end.x, scrollRegion.origin.x);
+        coordRange.end.y = VT100TerminalSaturatingAdd(coordRange.end.y, scrollRegion.origin.y);
     }
 
     // Convert the coordRange to a 0-based rect (all coords are 1-based so far) and return it.
@@ -2104,11 +2150,17 @@ static BOOL VT100TokenIsTmux(VT100Token *token) {
         case VT100CSI_CUP:
             [delegate terminalMoveCursorToX:token.csi->p[1] y:token.csi->p[0]];
             break;
-        case VT100CSI_CHT:
-            for (int i = 0; i < token.csi->p[0]; i++) {
+        case VT100CSI_CHT: {
+            // Without wraparound each tab moves the cursor right or, at the right margin, does
+            // nothing, so no more tabs than there are columns can have any effect. With
+            // wraparound each tab can wrap and scroll, so cap the count as REP does.
+            const int limit = [iTermAdvancedSettingsModel tabsWrapAround] ? 65535 : [delegate terminalSizeInCells].width;
+            const int count = MIN(limit, token.csi->p[0]);
+            for (int i = 0; i < count; i++) {
                 [delegate terminalAppendTabAtCursor:!_softAlternateScreenMode];
             }
             break;
+        }
         case VT100CSI_CUU:
             [delegate terminalCursorUp:token.csi->p[0] > 0 ? token.csi->p[0] : 1
                        andToStartOfLine:NO];
@@ -2665,12 +2717,7 @@ static BOOL VT100TokenIsTmux(VT100Token *token) {
             }
             self.dirty = YES;
             {
-                VT100TerminalKeyReportingFlags effective;
-                if (self.currentKeyReportingModeStack.count) {
-                    effective = self.currentKeyReportingModeStack.lastObject.intValue;
-                } else {
-                    effective = _keyReportingFlags;
-                }
+                VT100TerminalKeyReportingFlags effective = self.currentScreenKeyReportingFlags;
                 switch (token.csi->p[1]) {
                     case 1:  // all set bits are set and all unset bits are reset
                         effective = token.csi->p[0];
@@ -2682,12 +2729,7 @@ static BOOL VT100TokenIsTmux(VT100Token *token) {
                         effective &= ~token.csi->p[0];
                         break;
                 }
-                if (self.currentKeyReportingModeStack.count) {
-                    [self.currentKeyReportingModeStack removeLastObject];
-                    [self.currentKeyReportingModeStack addObject:@(effective)];
-                } else {
-                    _keyReportingFlags = effective;
-                }
+                [self setCurrentScreenKeyReportingFlags:effective];
                 // Mode 1 assigns the whole value; 2 and 3 only set or clear the named bits.
                 [delegate terminalKeyReportingFlagsDidChange:(token.csi->p[1] == 1)];
             }
@@ -2711,13 +2753,7 @@ static BOOL VT100TokenIsTmux(VT100Token *token) {
 
         case VT100CSI_QUERY_KEY_REPORTING_MODE:
             if ([delegate terminalShouldSendReport:NO]) {
-                VT100TerminalKeyReportingFlags flags;
-                if (self.currentKeyReportingModeStack.count) {
-                    flags = self.currentKeyReportingModeStack.lastObject.unsignedIntegerValue;
-                } else {
-                    flags = _keyReportingFlags;
-                }
-                [delegate terminalSendReport:[_output reportKeyReportingMode:flags]];
+                [delegate terminalSendReport:[_output reportKeyReportingMode:self.currentScreenKeyReportingFlags]];
             }
             break;
 
@@ -4576,9 +4612,9 @@ static NSString *VT100TerminalCompactFloat(CGFloat value) {
             [_delegate terminalRequestUpload:value];
         }
     } else if ([key isEqualToString:@"BeginFile"]) {
-        XLog(@"Deprecated and unsupported code BeginFile received. Use File instead.");
+        RLog(@"Deprecated and unsupported code BeginFile received. Use File instead.");
     } else if ([key isEqualToString:@"EndFile"]) {
-        XLog(@"Deprecated and unsupported code EndFile received. Use File instead.");
+        RLog(@"Deprecated and unsupported code EndFile received. Use File instead.");
     } else if ([key isEqualToString:@"EndCopy"]) {
         if ([_delegate terminalIsTrusted]) {
             [_delegate terminalCopyBufferToPasteboard];
@@ -4817,9 +4853,10 @@ static NSString *VT100TerminalCompactFloat(CGFloat value) {
         return;
     }
     if ([iTermProgramStatusReport isFeatureQuery:body]) {
-        // The reply is a constant, so it reads no state that could be stale.
+        // The reply is a constant, so it reads no state that could be stale. tmux does not know
+        // this query, so a tmux integration pane answers it too.
         if ([_delegate terminalShouldSendCoalescibleReport:YES]) {
-            [_delegate terminalSendReport:iTermProgramStatusReport.featureQueryReply];
+            [_delegate terminalSendReportAllowedInTmux:iTermProgramStatusReport.featureQueryReply];
         }
         return;
     }
@@ -5435,7 +5472,9 @@ typedef NS_ENUM(int, iTermDECRPMSetting)  {
 
 - (void)executeCharacterPositionRelative:(int)dx {
     const int width = [_delegate terminalSizeInCells].width;
-    const int proposed = [_delegate terminalCursorX] + dx;
+    // Moving more than the width stops at the edge, as the width does. Clamping keeps the sum
+    // from overflowing.
+    const int proposed = [_delegate terminalCursorX] + MIN(dx, width);
     const int x = MIN(proposed, width);
     [_delegate terminalSetCursorX:x];
 }
@@ -6282,7 +6321,8 @@ static iTermPromise<NSNumber *> *VT100TerminalPromiseOfDECRPMSettingFromBoolean(
            kTerminalStateSGRStack: [self sgrStack],
            kTerminalStateDECSACE: @(_decsaceRectangleMode),
            kTerminalStateSendModifiers: _sendModifiers ?: @[],
-           kTerminalStateKeyReportingFlags: @(_keyReportingFlags),
+           kTerminalStateKeyReportingFlags: @(_mainKeyReportingFlags),
+           kTerminalStateAlternateKeyReportingFlags: @(_alternateKeyReportingFlags),
            kTerminalStateKeyReportingModeStack_Main: _mainKeyReportingModeStack.copy,
            kTerminalStateKeyReportingModeStack_Alternate: _alternateKeyReportingModeStack.copy,
            kTerminalStateAllowKeypadModeKey: @(self.allowKeypadMode),
@@ -6387,10 +6427,13 @@ static iTermPromise<NSNumber *> *VT100TerminalPromiseOfDECRPMSettingFromBoolean(
     }
     NSNumber *krf = dict[kTerminalStateKeyReportingFlags];
     if (!krf) {
-        _keyReportingFlags = [self.sendModifiers[4] unsignedIntegerValue];
+        _mainKeyReportingFlags = [self.sendModifiers[4] unsignedIntegerValue];
     } else {
-        _keyReportingFlags = krf.unsignedIntegerValue;
+        _mainKeyReportingFlags = krf.unsignedIntegerValue;
     }
+    NSNumber *alternateKRF = [NSNumber castFrom:dict[kTerminalStateAlternateKeyReportingFlags]];
+    // State saved before the screens had separate base values had one value shared by both.
+    _alternateKeyReportingFlags = alternateKRF ? alternateKRF.unsignedIntegerValue : _mainKeyReportingFlags;
     if ([dict[kTerminalStateKeyReportingModeStack_Deprecated] isKindOfClass:[NSArray class]]) {
         // Migration code path for deprecated key.
         _mainKeyReportingModeStack = [dict[kTerminalStateKeyReportingModeStack_Deprecated] mutableCopy];

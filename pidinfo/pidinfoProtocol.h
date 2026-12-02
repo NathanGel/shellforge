@@ -35,6 +35,11 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)statFile:(NSString *)path
        withReply:(void (^)(struct stat statbuf, int error))reply;
 
+// The path the kernel reports for `directory` with symlinks resolved, in the
+// same form proc_pidinfo gives for a process's working directory, or nil.
+- (void)resolvePathOfDirectory:(NSString *)directory
+                     withReply:(void (^)(NSString * _Nullable resolved))reply;
+
 // Runs a single-command `script` in `shell`. `mode` picks which startup files
 // run (see iTermShellRunMode): bare for the fast path when the exported
 // environment suffices (SSH_AUTH_SOCK); interactive for variables set in the rc
@@ -52,9 +57,13 @@ NS_ASSUME_NONNULL_BEGIN
 // PRECONDITION: `script` must be a single command. The FIFO capture appends a
 // `> fifo` redirect, which in a compound script (`a && b`, `a; b`) would bind
 // only the last command and silently drop earlier output.
+//
+// `environment` is added to the service's own environment for the shell, so
+// startup files see variables iTerm2 gives its sessions (such as IT2_SUITE).
 - (void)runShellScript:(NSString *)script
                  shell:(NSString *)shell
                   mode:(iTermShellRunMode)mode
+           environment:(NSDictionary<NSString *, NSString *> * _Nullable)environment
              withReply:(void (^)(NSData * _Nullable output,
                                  NSData * _Nullable error,
                                  int status))reply;

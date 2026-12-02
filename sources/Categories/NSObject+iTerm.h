@@ -64,8 +64,6 @@ NS_INLINE NSUInteger iTermCombineHash(NSUInteger hash1, NSUInteger hash2) {
 + (instancetype _Nullable)castFrom:(id _Nullable)object;
 + (instancetype)forceCastFrom:(id)object;
 
-- (void)performSelectorOnMainThread:(SEL)selector withObjects:(NSArray * _Nullable)objects;
-
 + (void)it_enumerateDynamicProperties:(void (^)(NSString *name))block;
 
 // Retains self for |delay| time, whether canceled or not.
@@ -106,11 +104,6 @@ NS_INLINE NSUInteger iTermCombineHash(NSUInteger hash1, NSUInteger hash2) {
 - (void)it_performNonObjectReturningSelector:(SEL)selector
                                   withObject:(id _Nullable)object1
                                   withObject:(id _Nullable)object2;
-
-- (void)it_performNonObjectReturningSelector:(SEL)selector
-                                  withObject:(id _Nullable)object1
-                                      object:(id _Nullable)object2
-                                      object:(id _Nullable)object3;
 
 - (id)it_performAutoreleasedObjectReturningSelector:(SEL)selector withObject:(id)object;
 

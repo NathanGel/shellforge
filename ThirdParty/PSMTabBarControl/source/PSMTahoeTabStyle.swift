@@ -22,6 +22,9 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
     private var _closeButtonOver: NSImage?
     private var _pinImage: NSImage?
     private var _orientation: PSMTabBarOrientation = .horizontalOrientation
+    // These are non-nil only in drawTabBar.
+    private var anyTabHasColorWhileDrawing: Bool?
+    private var titleOptionsWhileDrawing: TitleOptions?
     
     // MARK: - PSMTabStyle Properties
     @objc weak var tabBar: PSMTabBarControl?
@@ -49,6 +52,17 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
     
     @objc var accessoryAppearance: NSAppearance? {
         return nil
+    }
+
+    // Only a selected tab is filled with its tab color, with black or white
+    // text to stand out from it. An unselected one shows its color as a
+    // border and a faint tint, so its text is on the bar.
+    @objc(richLineColorAppearanceForCell:)
+    func richLineColorAppearance(for cell: PSMTabBarCell) -> NSAppearance? {
+        guard cell.tabColor != nil, cell.state == .on else {
+            return accessoryAppearance
+        }
+        return PSMTabRichContentRenderer.colorAppearance(contrastingWith: textColor(for: cell))
     }
     
     @objc var edgeDragHeight: CGFloat {
@@ -180,14 +194,36 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
     // MARK: - Control Specific
     
     @objc func leftMarginForTabBarControl() -> Float {
+        if let margin = marginInsideContainer {
+            return margin
+        }
         return Float(tabBar?.insets.left ?? 0) + 2.0
     }
     
     @objc func rightMarginForTabBarControl(withOverflow: Bool, addTabButton: Bool) -> Float {
+        let accessoryWidth: Float = (withOverflow || addTabButton) ? 32.0 : 0
+        if let margin = marginInsideContainer {
+            return accessoryWidth + margin
+        }
         if withOverflow || addTabButton {
-            return 32.0 + Float(tabBar?.insets.right ?? 0) + 2.0
+            return accessoryWidth + Float(tabBar?.insets.right ?? 0) + 2.0
         }
         return 2.0
+    }
+
+    @objc func leftMarginFollowsInsets() -> Bool {
+        return marginInsideContainer == nil
+    }
+
+    // On macOS 27 the first and last tabs sit 2pt inside the ends of the bar's
+    // rounded container, the same inset they have from its top and bottom. The
+    // container's ends don't move with the tab bar's insets (see
+    // clippingPath(rect:)), so neither does this.
+    private var marginInsideContainer: Float? {
+        if #available(macOS 27, *), _orientation == .horizontalOrientation {
+            return Float(containerSideInset - 0.5 + 2)
+        }
+        return nil
     }
     
     @objc func topMarginForTabBarControl() -> Float {
@@ -244,8 +280,15 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         
         var result = NSRect()
         result.size = _closeButton?.size ?? NSZeroSize
-        result.origin.x = cellFrame.origin.x + kSPMTabBarCellInternalXMargin
-        result.origin.y = cellFrame.origin.y + floor((cellFrame.size.height - result.size.height) / 2.0)
+        // A rich tab draws its close button in its graphic's place, on the
+        // first line.
+        if let minY = richAccessoryMinY(cell: cell, height: result.size.height) {
+            result.origin.x = cellFrame.origin.x + Self.richHorizontalInset
+            result.origin.y = minY
+        } else {
+            result.origin.x = cellFrame.origin.x + kSPMTabBarCellInternalXMargin
+            result.origin.y = cellFrame.origin.y + floor((cellFrame.size.height - result.size.height) / 2.0)
+        }
         
         return result
     }
@@ -255,9 +298,86 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
     }
     
     @objc func indicatorRect(forTabCell cell: PSMTabBarCell) -> NSRect {
-        return Self.indicatorRect(forTabCell: cell,
-                                  fontSize: fontSize)
+        var result = Self.indicatorRect(forTabCell: cell,
+                                        fontSize: fontSize)
+        if let minY = richAccessoryMinY(cell: cell, height: result.height) {
+            result.origin.x = cell.frame.maxX - Self.richHorizontalInset - result.width
+            result.origin.y = minY
+        }
+        return result
     }
+
+    private func richLines(cell: PSMTabBarCell) -> [PSMTabRichLine]? {
+        let tab = (cell.representedObject as? NSTabViewItem)?.identifier as? PSMTabBarControlRepresentedObjectIdentifierProtocol
+        // No lines draws nothing, so treat it as no rich content.
+        guard let lines = tab?.psmTabRichLines?(), !lines.isEmpty else {
+            return nil
+        }
+        return lines
+    }
+
+    // The rich lines this tab draws. A pinned tab in a horizontal bar is too
+    // narrow for them and shows only its title's first character, but in a
+    // vertical bar it is as wide as any other tab, so it draws them.
+    private func drawnRichLines(cell: PSMTabBarCell) -> [PSMTabRichLine]? {
+        if isCompactPinned(cell) {
+            return nil
+        }
+        return richLines(cell: cell)
+    }
+
+    // A pinned tab in a horizontal bar is narrow, so it shows little more than
+    // its pin. In a vertical bar it is as wide as any other tab.
+    private func isCompactPinned(_ cell: PSMTabBarCell) -> Bool {
+        return cell.isPinned && orientation == .horizontalOrientation
+    }
+
+    // Whether a pinned tab draws its pin. A compact one has room for only one
+    // of its pin and graphic, and prefers the graphic. In a vertical bar the
+    // pin goes before the graphic.
+    private func showsPinIndicator(cell: PSMTabBarCell) -> Bool {
+        return cell.isPinned && (!isCompactPinned(cell) || cell.cachedTitle?.inputs.graphic == nil)
+    }
+
+    // How far text is drawn below vertically centered, to match the OS's
+    // rendering.
+    private var textShift: CGFloat {
+        return orientation == .verticalOrientation ? 2.0 : 1.0
+    }
+
+    // A tab with rich content lines puts its icons and activity indicator on
+    // its first line instead of in its middle, which in a tall tab is between
+    // lines. Returns the minY that does that for an accessory of the given
+    // height, or nil for other tabs, which keep their centered layout.
+    private func richAccessoryMinY(cell: PSMTabBarCell, height: CGFloat) -> CGFloat? {
+        guard let lines = drawnRichLines(cell: cell) else {
+            return nil
+        }
+        let midY = PSMTabRichContentRenderer.firstLineMidY(lines: lines,
+                                                           in: richContentRect(cell: cell, x: cell.frame.minX, width: cell.frame.width),
+                                                           baseFont: NSFont.systemFont(ofSize: fontSize))
+        return round(midY - height / 2.0)
+    }
+
+    // Where rich content lines are drawn: centered in the tab's background,
+    // which is inset from the cell, and lowered like the classic label.
+    func richContentRect(cell: PSMTabBarCell, x: CGFloat, width: CGFloat) -> NSRect {
+        let background = backgroundRect(for: cell.frame)
+        return NSRect(x: x,
+                      y: background.minY + textShift,
+                      width: width,
+                      height: background.height - textShift)
+    }
+
+    // 1 (the cell is shorter than its row; adjustedCellRect) + 3 (the
+    // background is inset from the cell; backgroundRect) + 2 above and 2
+    // below, so the lines don't crowd the rounded corners.
+    @objc var richContentChromeHeight: CGFloat {
+        return 8
+    }
+
+    // A rich tab's margin on each side, clear of its rounded corners.
+    private static let richHorizontalInset: CGFloat = 10
     
     private static func indicatorRect(forTabCell cell: PSMTabBarCell,
                                       fontSize: CGFloat) -> NSRect {
@@ -289,9 +409,8 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
             return NSZeroRect
         }
         
-        var countWidth = retinaRoundUpCell(cell, value: attributedObjectCountValue(forTabCell: cell,
-                                                                                   fontSize: fontSize,
-                                                                                   textColor: .black).size().width)
+        let counter = attributedObjectCountValue(forTabCell: cell, fontSize: fontSize, textColor: .black)
+        var countWidth = retinaRoundUpCell(cell, value: objectCountSize(counter, fontSize: fontSize).width)
         countWidth += (2 * kPSMMetalObjectCounterRadius - 6.0)
         if countWidth < kPSMMetalCounterMinWidth {
             countWidth = kPSMMetalCounterMinWidth
@@ -321,8 +440,16 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         if cell.isPinned {
             return Float(tabBar?.pinnedTabWidth ?? 0)
         }
+        // Rich content replaces the title, so fit its widest line instead.
+        let labelWidth: CGFloat
+        if let richLines = richLines(cell: cell) {
+            labelWidth = PSMTabRichContentRenderer.preferredWidth(lines: richLines,
+                                                                  baseFont: NSFont.systemFont(ofSize: fontSize))
+        } else {
+            labelWidth = widthOfAttributedStringInCell(cell)
+        }
         return Float(ceil(widthOfLeftMatterInCell(cell) +
-                          widthOfAttributedStringInCell(cell) +
+                          labelWidth +
                           widthOfRightMatterInCell(cell)))
     }
     
@@ -335,6 +462,28 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
                                                textColor: textColor(for: cell))
     }
     
+    private struct ObjectCountSizeKey: Hashable {
+        var string: String
+        var fontSize: CGFloat
+    }
+    private static var objectCountSizes = [ObjectCountSizeKey: NSSize]()
+
+    // Drawing a tab measures its counter several times, but there are only a few different counters
+    // and their sizes don't depend on color.
+    private static func objectCountSize(_ counter: NSAttributedString, fontSize: CGFloat) -> NSSize {
+        let key = ObjectCountSizeKey(string: counter.string, fontSize: fontSize)
+        if let size = objectCountSizes[key] {
+            return size
+        }
+        let size = counter.size()
+        // Font size overrides can change over the lifetime of the app.
+        if objectCountSizes.count >= 128 {
+            objectCountSizes.removeAll(keepingCapacity: true)
+        }
+        objectCountSizes[key] = size
+        return size
+    }
+
     private static func attributedObjectCountValue(forTabCell cell: PSMTabBarCell,
                                                    fontSize: CGFloat,
                                                    textColor: NSColor) -> NSAttributedString {
@@ -358,16 +507,25 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         return NSAttributedString(string: contents, attributes: attributes)
     }
     
-    @objc func cachedTitleInputs(forTabCell cell: PSMTabBarCell) -> PSMCachedTitleInputs {
-        let parseHTML: NSNumber
-        let puaFontProvider: PSMPUAFontProvider?
-        if let tabBar {
-            parseHTML = tabBar.delegate?.tabView?(tabBar, valueOfOption: PSMTabBarControlOptionKey.htmlTabTitles) as? NSNumber ?? NSNumber(value: false)
-            puaFontProvider = tabBar.delegate?.tabView?(tabBar, valueOfOption: PSMTabBarControlOptionKey.puaFontProvider) as? PSMPUAFontProvider
-        } else {
-            parseHTML = NSNumber(value: false)
-            puaFontProvider = nil
+    private struct TitleOptions {
+        var parseHTML = false
+        var puaFontProvider: PSMPUAFontProvider?
+    }
+
+    private var titleOptions: TitleOptions {
+        if let titleOptionsWhileDrawing {
+            return titleOptionsWhileDrawing
         }
+        guard let tabBar else {
+            return TitleOptions()
+        }
+        let parseHTML = tabBar.delegate?.tabView?(tabBar, valueOfOption: PSMTabBarControlOptionKey.htmlTabTitles) as? NSNumber
+        let puaFontProvider = tabBar.delegate?.tabView?(tabBar, valueOfOption: PSMTabBarControlOptionKey.puaFontProvider) as? PSMPUAFontProvider
+        return TitleOptions(parseHTML: parseHTML?.boolValue ?? false, puaFontProvider: puaFontProvider)
+    }
+
+    @objc func cachedTitleInputs(forTabCell cell: PSMTabBarCell) -> PSMCachedTitleInputs {
+        let options = titleOptions
 
         let tabViewItem = cell.representedObject as? NSTabViewItem
         let tab = tabViewItem?.identifier as? PSMTabBarControlRepresentedObjectIdentifierProtocol
@@ -380,8 +538,8 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
             graphic: graphic,
             orientation: _orientation,
             fontSize: fontSize,
-            parseHTML: parseHTML.boolValue,
-            puaFontProvider: puaFontProvider
+            parseHTML: options.parseHTML,
+            puaFontProvider: options.puaFontProvider
         )
     }
     
@@ -390,15 +548,7 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
             return nil
         }
 
-        let parseHTML: NSNumber
-        let puaFontProvider: PSMPUAFontProvider?
-        if let tabBar {
-            parseHTML = tabBar.delegate?.tabView?(tabBar, valueOfOption: PSMTabBarControlOptionKey.htmlTabTitles) as? NSNumber ?? NSNumber(value: false)
-            puaFontProvider = tabBar.delegate?.tabView?(tabBar, valueOfOption: PSMTabBarControlOptionKey.puaFontProvider) as? PSMPUAFontProvider
-        } else {
-            parseHTML = NSNumber(value: false)
-            puaFontProvider = nil
-        }
+        let options = titleOptions
         let color = textColor(for: cell)
 
         var subtitleColor: NSColor
@@ -416,8 +566,8 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
             graphic: nil,
             orientation: _orientation,
             fontSize: subtitleFontSize,
-            parseHTML: parseHTML.boolValue,
-            puaFontProvider: puaFontProvider
+            parseHTML: options.parseHTML,
+            puaFontProvider: options.puaFontProvider
         )
     }
     
@@ -425,14 +575,18 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         var frame = rect
         if _orientation == .horizontalOrientation {
             frame.origin.y = containerTopInset
+            frame.size.height = generic.height - 1
         } else {
             frame = frame.insetBy(dx: 4, dy: 0)
+            // A group header row can be shorter than tab rows made tall by
+            // rich tab content, and a collapsed group's chip taller. Keep the
+            // cell's own height so it doesn't overlap its neighbors.
+            frame.size.height = rect.height - 1
         }
-        frame.size.height = generic.height - 1
         return frame
     }
 
-    private func backgroundRect(for cellFrame: NSRect) -> NSRect {
+    func backgroundRect(for cellFrame: NSRect) -> NSRect {
         var rect = cellFrame
         rect.origin.y += 2
         rect.size.height -= 3
@@ -446,8 +600,30 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
     /// Stadium corner radius for a drawn pill (`height/2`), so fill, stroke,
     /// tab-color tint, progress ring, and dark-theme cap chrome share one
     /// curvature when cell height changes.
-    private func pillCornerRadius(for rect: NSRect) -> CGFloat {
-        max(0, rect.height / 2.0)
+    // Round ends at the usual tab height. Tabs made taller by rich tab content
+    // get rounded rectangles instead of very round stadiums.
+    func pillCornerRadius(for rect: NSRect) -> CGFloat {
+        max(0, min(rect.height / 2.0, maximumCornerRadius))
+    }
+
+    // Corner radius for a shape drawn `outset` outside a pill (a group's
+    // enclosing pill), so its corners stay concentric with the pill's.
+    private func outsetCornerRadius(for rect: NSRect, outset: CGFloat) -> CGFloat {
+        max(0, min(rect.height / 2.0, maximumCornerRadius + outset))
+    }
+
+    // How round corners can get. Only rich tab content caps it: without it, a
+    // tab bar made tall by a larger default tab bar height keeps the stadium
+    // shapes it always had.
+    var maximumCornerRadius: CGFloat {
+        (tabBar?.showsRichTabContent ?? false) ? Self.richContentMaximumCornerRadius : .greatestFiniteMagnitude
+    }
+
+    @objc func previewOutlinePath(forTabCell cell: PSMTabBarCell, lineWidth: CGFloat) -> NSBezierPath? {
+        // Trace the pill just inside its edge, leaving the outside for the progress ring.
+        let rect = backgroundRect(for: cell.frame).insetBy(dx: lineWidth / 2, dy: lineWidth / 2)
+        let radius = pillCornerRadius(for: rect)
+        return roundedPath(rect, radius: radius)
     }
 
     @objc func progressBarRect(forTabCell cell: PSMTabBarCell) -> NSRect {
@@ -462,12 +638,12 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         let pillRadius = pillCornerRadius(for: pillRect)
         let outerRect = pillRect.insetBy(dx: -progressRingWidth, dy: -progressRingWidth)
         let outerRadius = pillRadius + progressRingWidth
-        // Two nested rounded rects with even-odd winding form a ring: the outer
-        // rect is filled and the pill-shaped inner rect is punched out so the
+        // Two nested pill shapes with even-odd winding form a ring: the outer
+        // one is filled and the inner one, the tab's own shape, is punched out so the
         // tab shows through. PSMTabBarControl applies this as an even-odd layer
         // mask (the winding rule set here is not carried by iterm_CGPath).
-        let path = NSBezierPath(roundedRect: outerRect, xRadius: outerRadius, yRadius: outerRadius)
-        path.append(NSBezierPath(roundedRect: pillRect, xRadius: pillRadius, yRadius: pillRadius))
+        let path = roundedPath(outerRect, radius: outerRadius)
+        path.append(roundedPath(pillRect, radius: pillRadius))
         path.windingRule = .evenOdd
         return path
     }
@@ -510,7 +686,7 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         let isFirst = (cell == tabBar?.cells().firstObject as? PSMTabBarCell)
         let isLast = (cell == tabBar?.cells().lastObject as? PSMTabBarCell)
         
-        if tabBar?.window?.isKeyWindow == true {
+        if tabBar?.window?.isKeyWindow == true && Self.drawsDropShadow {
             if cell.state == .on {
                 drawDropShadow(cell: cell)
             }
@@ -532,7 +708,49 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         }
     }
     
-    private func drawDropShadow(cell: PSMTabBarCell) {
+    // Draws image filling rect. When rect is taller than scaledHeight, the
+    // image's top and bottom halves are drawn scaledHeight / 2 tall at
+    // rect's ends and its middle row stretches between them.
+    static func draw(_ image: NSImage, in rect: NSRect, scaledHeight: CGFloat) {
+        guard rect.height > scaledHeight, scaledHeight > 0 else {
+            image.draw(in: rect)
+            return
+        }
+        let size = image.size
+        let half = scaledHeight / 2
+        // Drawn upright either way, so the image's top half goes at the top
+        // as seen, which is minY only in a flipped context.
+        let flipped = NSGraphicsContext.current?.isFlipped ?? false
+        let topRect = NSRect(x: rect.minX, y: flipped ? rect.minY : rect.maxY - half,
+                             width: rect.width, height: half)
+        let bottomRect = NSRect(x: rect.minX, y: flipped ? rect.maxY - half : rect.minY,
+                                width: rect.width, height: half)
+        let middleRect = NSRect(x: rect.minX, y: rect.minY + half,
+                                width: rect.width, height: rect.height - scaledHeight)
+        // Source rects are in the image's own coordinates, origin at the bottom.
+        let pieces = [(topRect, NSRect(x: 0, y: size.height / 2, width: size.width, height: size.height / 2)),
+                      (bottomRect, NSRect(x: 0, y: 0, width: size.width, height: size.height / 2)),
+                      (middleRect, NSRect(x: 0, y: size.height / 2 - 0.5, width: size.width, height: 1))]
+        for (destination, source) in pieces {
+            image.draw(in: destination,
+                       from: source,
+                       operation: .sourceOver,
+                       fraction: 1,
+                       respectFlipped: true,
+                       hints: nil)
+        }
+    }
+    
+    /// macOS 27 casts no shadow around the selected tab; its outline darkens
+    /// along the bottom edge instead (see drawCellOutline).
+    static var drawsDropShadow: Bool {
+        if #available(macOS 27, *) {
+            return false
+        }
+        return true
+    }
+
+    func drawDropShadow(cell: PSMTabBarCell) {
         let scale = cell.controlView?.window?.backingScaleFactor ?? 2.0
         
         switch orientation {
@@ -542,18 +760,23 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
             // The drop shadow image is the left side of the shadow.
             // The rightmost 30 pixels include the left portion of a tab.
             let offset = CGFloat(30 / scale)
+            // The images fit a standard tab, whose frame is 1pt shorter.
+            // A tab made taller by rich tab content stretches their middles.
+            let shadowHeight = (tabBar?.showsRichTabContent ?? false)
+                ? max(shadowSize.height, cell.frame.height + 1)
+                : shadowSize.height
             let leftDestinationRect = NSRect(x: cell.frame.minX - shadowSize.width + offset,
                                              y: cell.frame.minY - 0.5,
                                              width: shadowSize.width,
-                                             height: shadowSize.height)
-            leftShadow.draw(in: leftDestinationRect)
+                                             height: shadowHeight)
+            Self.draw(leftShadow, in: leftDestinationRect, scaledHeight: shadowSize.height)
             
             let rightShadow = Self.leftDropShadow
             let rightDestinationRect = NSRect(x: cell.frame.maxX - offset,
                                               y: cell.frame.minY - 0.5,
                                               width: shadowSize.width,
-                                              height: shadowSize.height)
-            rightShadow.draw(in: rightDestinationRect)
+                                              height: shadowHeight)
+            Self.draw(rightShadow, in: rightDestinationRect, scaledHeight: shadowSize.height)
             
             NSColor(displayP3Red: 0, green: 0, blue: 0, alpha: 0.027).set()
             // If the drop shadow image changes you can get the new RGBA values by uncommenting these print statements:
@@ -590,10 +813,10 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         }
     }
 
-    // Drawn pill height inside the horizontal tab-bar container (36pt).
-    // Only `clippingPath` reads this; cell pills use `pillCornerRadius(for:)`.
-    private let barHeight = 28.0
-    private var barRadius: CGFloat { barHeight / 2.0 }
+    // Half the container's height in a standard (36pt) horizontal bar. With
+    // rich tab content, corners never get rounder than this.
+    private static let richContentMaximumCornerRadius = 14.0
+    private static let standardContainerHeight = 28.0
     let containerSideInset = CGFloat(8)
     var containerTopInset: CGFloat {
         tabBar?.insets.top ?? 0.0
@@ -647,11 +870,21 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
                               insetY: CGFloat = 0,
                               orientation: PSMTabBarOrientation? = nil) -> NSBezierPath {
         if (orientation ?? _orientation) == .horizontalOrientation {
+            // 28pt, or the bar less its insets when rich tab content makes the
+            // bar taller than that. (Some layouts, such as traditional full
+            // screen, have larger insets and still use 28.)
+            let height = (tabBar?.showsRichTabContent ?? false)
+                ? max(Self.standardContainerHeight,
+                      rect.height - containerTopInset - (tabBar?.insets.bottom ?? 0))
+                : Self.standardContainerHeight
             let container = NSRect(x: containerSideInset - 0.5,
                                    y: containerTopInset,
                                    width: rect.width - containerSideInset * 2 + 1,
-                                   height: barHeight).insetBy(dx: insetX, dy: insetY)
-            let radius = max(0, container.height / 2.0)
+                                   height: height).insetBy(dx: insetX, dy: insetY)
+            let radius = max(0, min(container.height / 2.0, maximumCornerRadius))
+            if #available(macOS 27, *), radius >= container.height / 2 - 0.001 {
+                return PSMTahoeStadiumEnd.bar.path(in: container)
+            }
             return NSBezierPath(roundedRect: container, xRadius: radius, yRadius: radius)
         } else {
             return NSBezierPath(rect: rect.insetBy(dx: 0, dy: insetY))
@@ -671,11 +904,41 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         color?.set()
 
         clippingPath(rect: rect).fill()
+        if #available(macOS 27, *), horizontal, let trackRimColor {
+            // macOS 27 rims the bar with a 0.5pt line just inside its edge,
+            // a little dimmer around the rounded ends.
+            let outline = clippingPath(rect: rect)
+            let ring = clippingPath(rect: rect)
+            ring.append(clippingPath(rect: rect, insetX: 0.5, insetY: 0.5))
+            ring.windingRule = .evenOdd
+            NSGraphicsContext.saveGraphicsState()
+            ring.addClip()
+            (trackRimEndColor ?? trackRimColor).set()
+            outline.bounds.fill()
+            let endLength = PSMTahoeStadiumEnd.bar.length * outline.bounds.height / 2
+            trackRimColor.set()
+            outline.bounds.insetBy(dx: endLength, dy: 0).fill()
+            NSGraphicsContext.restoreGraphicsState()
+        }
         NSGraphicsContext.restoreGraphicsState()
+    }
+
+    /// The color of the rim around the bar's rounded ends on macOS 27, when it
+    /// differs from trackRimColor.
+    var trackRimEndColor: NSColor? {
+        return nil
+    }
+
+    /// The color of the 0.5pt rim around the bar on macOS 27, or nil for none.
+    var trackRimColor: NSColor? {
+        return NSColor(displayP3Red: 220.0 / 255.0, green: 220.0 / 255.0, blue: 220.0 / 255.0, alpha: 1.0)
     }
     
     class var backgroundColor: NSColor {
-        NSColor(white: 0.9, alpha: 1.0)
+        if #available(macOS 27, *) {
+            return NSColor(displayP3Red: 232.0 / 255.0, green: 232.0 / 255.0, blue: 232.0 / 255.0, alpha: 1.0)
+        }
+        return NSColor(white: 0.9, alpha: 1.0)
     }
     
     @objc func drawTabBar(_ bar: PSMTabBarControl, in rect: NSRect, clipRect: NSRect, horizontal: Bool, withOverflow: Bool) {
@@ -686,8 +949,18 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         if tabBar !== bar {
             tabBar = bar
         }
-        
-        
+
+        // Drawing one tab asks this several times and answering it examines every tab.
+        anyTabHasColorWhileDrawing = nil
+        anyTabHasColorWhileDrawing = anyTabHasColor()
+        // These are the same for every title and slow to look up.
+        titleOptionsWhileDrawing = nil
+        titleOptionsWhileDrawing = titleOptions
+        defer {
+            anyTabHasColorWhileDrawing = nil
+            titleOptionsWhileDrawing = nil
+        }
+
         let backgroundColor = Self.backgroundColor
         let backgroundRect = self.backgroundRect(forBar: bar, in: rect)
 
@@ -728,9 +1001,11 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
             // animation is sliding its width between full and 0 it must be drawn
             // (its width is > 0 mid-slide; it lands at exactly 0 when fully
             // collapsed, at which point it's skipped again).
-            let hiddenByCollapse = cell.isCollapsedHidden && cell.frame.width <= 0
+            let hiddenByCollapse = cell.isHiddenByCollapse
+            // Horizontal dividers need both neighbors even when only the gap is dirty.
+            let reach = horizontal || cell.state == .on ? dirtyFrame(for: cell) : cell.frame
             return !cell.isInOverflowMenu && !hiddenByCollapse &&
-                NSIntersectsRect(dirtyFrame(for: cell), clipRect)
+                NSIntersectsRect(reach, clipRect)
         }
 
         if drawableCells.count > 0 {
@@ -817,6 +1092,16 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         drawTabGroupRunDecorations(forTabBar: bar, clipRect: clipRect)
     }
 
+    // The selected tab is a pill, which is mark enough.
+    @objc func sectionGuideMarksSelectedTab() -> Bool {
+        return false
+    }
+
+    // The selected tab's pill would cover a guide line at its edge.
+    @objc func sectionGuideGap() -> CGFloat {
+        return 6
+    }
+
     // The chip cell draws nothing; the whole group run's decoration (name
     // capsule + enclosing pill) is drawn here in -drawTabBar:, since the pill
     // spans multiple cells.
@@ -832,7 +1117,12 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
     private static let groupBAreaWidth: CGFloat = 3        // colored area between the name capsule and first tab (yields a 4pt name-to-tab gap)
     private static let groupChipToTabGap: CGFloat = 1      // bg gap between that colored area and the first tab
     private static let groupRunOutset: CGFloat = 2         // how far the enclosing pill extends past the wrapped tabs
+    // A sub-group's pill does not outset: it sits inside its parent's run, whose
+    // own outline already wraps it, so the two outlines stay visibly nested.
+    private static let subgroupRunOutset: CGFloat = 0
     private static let collapsedChipChevronWidth: CGFloat = 12  // room for the collapse chevron on a collapsed chip
+    private static let collapsedChipAttentionWidth: CGFloat = 20  // room for the attention icon on a collapsed chip
+    private static let collapsedChipAttentionIconSize: CGFloat = 16  // side of the attention icon (drawn at the size tabs use)
 
     // The one font used for every group name/chip label; the measuring and drawing
     // paths must agree, so both read it from here.
@@ -858,6 +1148,11 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         return Self.groupRunOutset
     }
 
+    // How far `chip`'s group pill extends past the cells it wraps.
+    private func runOutset(forChip chip: PSMTabBarCell) -> CGFloat {
+        return (chip.tabGroupParentIdentifier?.isEmpty == false) ? Self.subgroupRunOutset : Self.groupRunOutset
+    }
+
     // The left outset the group pill actually uses for `chip` (see -drawTabGroupRun
     // / -drawCollapsedTabGroupChip): neighbor-aware on a horizontal bar (0 when the
     // preceding cell already covers the shared gap), the symmetric constant on a
@@ -865,13 +1160,20 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
     @objc func tabGroupChipLeftOutset(forChip chip: PSMTabBarCell, bar: PSMTabBarControl) -> CGFloat {
         return (bar.orientation == .horizontalOrientation)
             ? leftOutset(forChip: chip, bar: bar)
-            : Self.groupRunOutset
+            : runOutset(forChip: chip)
     }
 
     @objc func tabGroupChipCellWidth(forName name: String) -> CGFloat {
         let font = Self.groupNameFont
         let textWidth = ceil((name as NSString).size(withAttributes: [.font: font]).width)
         return Self.groupNameCapsuleMargin * 2 + textWidth + Self.groupNameCapsulePad * 2 + Self.groupBAreaWidth
+    }
+
+    // A collapsed group is a short capsule with its name, count, and chevron.
+    // Its lines would be the members' combined content less the title and
+    // subtitle, which is mostly empty, in a chip sized like a whole tab row.
+    @objc func showsRichContentOnCollapsedTabGroupChips() -> Bool {
+        return false
     }
 
     @objc func tabGroupChipCellHeight(forName name: String) -> CGFloat {
@@ -928,6 +1230,9 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         // so outsetting left too would overlap it. The neighbor scan lives on the
         // control (over its cells directly) so this draw-hot path does not bridge
         // the whole cells NSArray into a fresh Swift copy per run per frame.
+        if chip.tabGroupParentIdentifier?.isEmpty == false {
+            return Self.subgroupRunOutset
+        }
         return bar.cellPrecedingChipCoversInterGroupGap(chip) ? 0 : Self.groupRunOutset
     }
 
@@ -944,7 +1249,7 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         let font = Self.groupNameFont
         let textCol = NSColor.labelColor
 
-        let outset = Self.groupRunOutset
+        let outset = runOutset(forChip: chip)
         let base = backgroundRect(for: chip.frame)
         // Outset on all four sides (like the expanded run) so the outline sits
         // outside where a tab's own outline would be, covering the background
@@ -987,15 +1292,15 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         guard capsule.width > 0, capsule.height > 0 else {
             return
         }
-        let radius = pill.height / 2.0
+        let radius = outsetCornerRadius(for: pill, outset: outset)
 
         // Group-color pill body.
         groupColor.set()
-        NSBezierPath(roundedRect: pill.insetBy(dx: 0.5, dy: 0.5), xRadius: radius, yRadius: radius).fill()
+        roundedPath(pill.insetBy(dx: 0.5, dy: 0.5), radius: radius).fill()
 
-        let capsuleRadius = capsule.height / 2.0
+        let capsuleRadius = pillCornerRadius(for: capsule)
         bgColor.set()
-        NSBezierPath(roundedRect: capsule, xRadius: capsuleRadius, yRadius: capsuleRadius).fill()
+        roundedPath(capsule, radius: capsuleRadius).fill()
 
         // Label: "Name  N" (or just "N" when unnamed), left-aligned, leaving room
         // for the chevron at the right.
@@ -1008,11 +1313,32 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
                                                      .paragraphStyle: para]
         let pad = Self.groupNameCapsulePad
         let chevronW = Self.collapsedChipChevronWidth
+        let attentionW = Self.collapsedChipAttentionWidth
         let textRect = NSRect(x: capsule.minX + pad,
                               y: capsule.midY - textHeight / 2.0,
-                              width: max(0, capsule.width - pad * 2 - chevronW),
+                              width: max(0, capsule.width - pad * 2 - attentionW - chevronW),
                               height: textHeight)
-        (label as NSString).draw(in: textRect, withAttributes: attrs)
+        PSMTabSearchHighlight.highlighting(NSAttributedString(string: label, attributes: attrs),
+                                           query: tabBar?.searchHighlightQuery).draw(in: textRect)
+
+        // Attention icon for the hidden members, in a slot reserved between the
+        // label and the chevron whether or not there is an icon to show.
+        if let attention = bar.attentionImage(forTabGroupIdentifier: groupID) {
+            let side = Self.collapsedChipAttentionIconSize
+            // Center what's drawn, not the canvas: some icons (new output,
+            // bell) sit off center in theirs.
+            let slotCenter = NSPoint(x: capsule.maxX - pad - chevronW - attentionW / 2.0,
+                                     y: capsule.midY)
+            let iconRect = PSMIconContentBounds.rect(centeringVisibleContentOf: attention,
+                                                     at: slotCenter,
+                                                     size: side)
+            attention.draw(in: iconRect,
+                           from: .zero,
+                           operation: .sourceOver,
+                           fraction: 1,
+                           respectFlipped: true,
+                           hints: nil)
+        }
 
         // Downward chevron at the capsule's right edge: the collapse affordance.
         let cx = capsule.maxX - pad - chevronW / 2.0
@@ -1034,8 +1360,7 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         // pill.insetBy(0.5); this stroke, centered there, carries the group color
         // back out to the pill edge to match.
         groupColor.set()
-        let outline = NSBezierPath(roundedRect: pill.insetBy(dx: 0.5, dy: 0.5),
-                                   xRadius: radius, yRadius: radius)
+        let outline = roundedPath(pill.insetBy(dx: 0.5, dy: 0.5), radius: radius)
         outline.lineWidth = 1
         outline.stroke()
 
@@ -1043,20 +1368,24 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         // collapsed group, ring the pill in the accent color so the user sees the
         // drop lands INSIDE the group (no member cells open a slot to show it).
         if isDropTarget {
-            let ring = NSBezierPath(roundedRect: pill.insetBy(dx: -1.0, dy: -1.0),
-                                    xRadius: radius + 1.0, yRadius: radius + 1.0)
+            let ring = roundedPath(pill.insetBy(dx: -1.0, dy: -1.0), radius: radius + 1.0)
             ring.lineWidth = 2
             NSColor.controlAccentColor.setStroke()
             ring.stroke()
         }
     }
 
-    @objc func tabGroupCollapsedChipCellWidth(forName name: String, memberCount count: Int) -> CGFloat {
+    // `nested` needs no extra room here: the pill grows past the chip by the
+    // run outset, which is 0 for a sub-group, and this width already assumes
+    // none.
+    @objc func tabGroupCollapsedChipCellWidth(forName name: String,
+                                              memberCount count: Int,
+                                              nested: Bool) -> CGFloat {
         let font = Self.groupNameFont
         let label = Self.collapsedChipLabel(forName: name, count: count)
         let textWidth = ceil((label as NSString).size(withAttributes: [.font: font]).width)
         return Self.groupNameCapsuleMargin * 2 + Self.groupNameCapsulePad * 2 +
-            textWidth + Self.collapsedChipChevronWidth
+            textWidth + Self.collapsedChipAttentionWidth + Self.collapsedChipChevronWidth
     }
 
     private func drawTabGroupRun(chip: PSMTabBarCell,
@@ -1076,7 +1405,7 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         // background), covering the sliver of background around the run. The left
         // needs the outset too: without it the run outline lands on the first
         // tab's outline instead of outside it (asymmetric with the right).
-        let outset = Self.groupRunOutset
+        let outset = runOutset(forChip: chip)
         let leftOut = leftOutset(forChip: chip, bar: bar)
         // Take the pill's vertical extent from the chip (whose height is always
         // valid), not from tabsRect: mid-slide the member frames can be zero-width
@@ -1090,7 +1419,7 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         guard pill.width > 0, pill.height > 0 else {
             return
         }
-        let radius = pill.height / 2.0
+        let radius = outsetCornerRadius(for: pill, outset: outset)
 
         // Group-color fill for the left of the run: the pill's rounded left cap
         // plus the "B" area, whose RIGHT edge is a concave scoop that hugs the
@@ -1099,7 +1428,7 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         // the size of the pill that carves the concave right edge.
         let firstVis = firstTab.map { backgroundRect(for: $0.frame) } ?? tabsRect
         let bGap = Self.groupChipToTabGap
-        let tabRadius = firstVis.height / 2.0
+        let tabRadius = pillCornerRadius(for: firstVis)
         // Clip to the first tab's center so the fill stops there, then fill a
         // rounded-left region and carve a concave that follows the first tab's
         // left curve offset by bGap, so the blue hugs the tab (the "( (" shape).
@@ -1108,14 +1437,12 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
             NSGraphicsContext.saveGraphicsState()
             NSRect(x: pill.minX, y: pill.minY,
                    width: clipRight - pill.minX, height: pill.height).clip()
-            let region = NSBezierPath(roundedRect: NSRect(x: pill.minX,
-                                                          y: pill.minY,
-                                                          width: (clipRight - pill.minX) + radius,
-                                                          height: pill.height),
-                                      xRadius: radius, yRadius: radius)
-            region.append(NSBezierPath(roundedRect: firstVis.insetBy(dx: -bGap, dy: -bGap),
-                                       xRadius: tabRadius + bGap,
-                                       yRadius: tabRadius + bGap))
+            let region = roundedPath(NSRect(x: pill.minX,
+                                            y: pill.minY,
+                                            width: (clipRight - pill.minX) + radius,
+                                            height: pill.height),
+                                     radius: radius)
+            region.append(roundedPath(firstVis.insetBy(dx: -bGap, dy: -bGap), radius: tabRadius + bGap))
             region.windingRule = .evenOdd
             groupColor.set()
             region.fill()
@@ -1129,14 +1456,14 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         let textWidth = ceil((name as NSString).size(withAttributes: [.font: font]).width)
         let capsulePad = Self.groupNameCapsulePad
         let capsuleHeight = pill.height - capsuleMargin * 2
-        let capsuleRadius = capsuleHeight / 2.0
+        let capsuleRadius = min(capsuleHeight / 2.0, maximumCornerRadius)
         let capsuleWidth = textWidth + capsulePad * 2
         let capsule = NSRect(x: pill.minX + capsuleMargin,
                              y: pill.minY + capsuleMargin,
                              width: capsuleWidth,
                              height: capsuleHeight)
         bgColor.set()
-        NSBezierPath(roundedRect: capsule, xRadius: capsuleRadius, yRadius: capsuleRadius).fill()
+        roundedPath(capsule, radius: capsuleRadius).fill()
 
         if !name.isEmpty {
             let para = NSMutableParagraphStyle()
@@ -1150,14 +1477,13 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
                                   y: capsule.midY - textHeight / 2.0,
                                   width: capsule.width,
                                   height: textHeight)
-            (name as NSString).draw(in: textRect, withAttributes: attrs)
+            PSMTabSearchHighlight.highlighting(NSAttributedString(string: name, attributes: attrs),
+                                           query: tabBar?.searchHighlightQuery).draw(in: textRect)
         }
 
         // Enclosing pill outline (1pt), inset a half point so the stroke is crisp.
         groupColor.set()
-        let outline = NSBezierPath(roundedRect: pill.insetBy(dx: 0.5, dy: 0.5),
-                                   xRadius: radius,
-                                   yRadius: radius)
+        let outline = roundedPath(pill.insetBy(dx: 0.5, dy: 0.5), radius: radius)
         outline.lineWidth = 1
         outline.stroke()
     }
@@ -1178,7 +1504,7 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         let textCol = NSColor.labelColor
 
         let chipFrame = chip.frame
-        let outset = Self.groupRunOutset
+        let outset = runOutset(forChip: chip)
         var pill = NSRect(x: tabsRect.minX - outset,
                           y: chipFrame.minY,
                           width: tabsRect.width + 2 * outset,
@@ -1200,14 +1526,21 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         let firstVis = firstTab.map { backgroundRect(for: $0.frame) } ?? tabsRect
         // Two radii. The enclosing pill's corner radius (top cap + outline) must
         // stay STABLE during a vertical collapse/expand slide, so derive it from
-        // the chip -- always one tab row tall -- not from the first member, whose
-        // height animates 0<->full and would otherwise warp the top cap and the
-        // outline. The concave carve below still hugs the (animating) first tab, so
-        // it uses the member's own radius. At rest the two are equal (chip height
-        // == tab height), so nothing changes visually when settled.
-        let chipHalfHeight = backgroundRect(for: chipFrame).height / 2.0
-        let cornerRadius = chipHalfHeight + outset
-        let tabRadius = firstVis.height / 2.0
+        // the chip's expanded header height -- not from the first member, whose
+        // height animates 0<->full, nor from the chip's frame, whose height
+        // animates too when a collapsed chip shows rich content lines -- either
+        // would warp the top cap and the outline. The concave carve below still
+        // hugs the (animating) first tab, so it uses the member's own radius. At
+        // standard heights the two are equal (chip height == tab height). Rows
+        // made taller for rich tab content keep a shorter header, which differs
+        // from the tabs' capped radius by a point. Mid-slide the run shows only
+        // the name capsule; the collapsed chip's lines appear when it takes over.
+        var headerFrame = chipFrame
+        headerFrame.size.height = min(chipFrame.height,
+                                      bar.height(ofTabGroupChipCell: chip, collapsed: false) - 1)
+        let chipHalfHeight = backgroundRect(for: headerFrame).height / 2.0
+        let cornerRadius = pillCornerRadius(for: backgroundRect(for: headerFrame)) + outset
+        let tabRadius = pillCornerRadius(for: firstVis)
         // Near full collapse the pill gets shorter than twice the (stable) corner
         // radius, so its rounded caps overlap into thin-line artifacts; clamp the
         // radius to half the pill height there.
@@ -1230,14 +1563,12 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
             NSGraphicsContext.saveGraphicsState()
             NSRect(x: pill.minX, y: pill.minY,
                    width: pill.width, height: clipBottom - pill.minY).clip()
-            let region = NSBezierPath(roundedRect: NSRect(x: pill.minX,
-                                                          y: pill.minY,
-                                                          width: pill.width,
-                                                          height: (clipBottom - pill.minY) + effCorner),
-                                      xRadius: effCorner, yRadius: effCorner)
-            region.append(NSBezierPath(roundedRect: firstVis.insetBy(dx: -bGap, dy: -bGap),
-                                       xRadius: tabRadius + bGap,
-                                       yRadius: tabRadius + bGap))
+            let region = roundedPath(NSRect(x: pill.minX,
+                                            y: pill.minY,
+                                            width: pill.width,
+                                            height: (clipBottom - pill.minY) + effCorner),
+                                     radius: effCorner)
+            region.append(roundedPath(firstVis.insetBy(dx: -bGap, dy: -bGap), radius: tabRadius + bGap))
             region.windingRule = .evenOdd
             groupColor.set()
             region.fill()
@@ -1254,9 +1585,9 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
                              y: pill.minY + capsuleMargin,
                              width: pill.width - capsuleMargin * 2,
                              height: capsuleHeight)
-        let capsuleRadius = capsule.height / 2.0
+        let capsuleRadius = pillCornerRadius(for: capsule)
         bgColor.set()
-        NSBezierPath(roundedRect: capsule, xRadius: capsuleRadius, yRadius: capsuleRadius).fill()
+        roundedPath(capsule, radius: capsuleRadius).fill()
 
         if !name.isEmpty {
             let para = NSMutableParagraphStyle()
@@ -1270,20 +1601,22 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
                                   y: capsule.midY - textHeight / 2.0,
                                   width: max(0, capsule.width - textInset * 2),
                                   height: textHeight)
-            (name as NSString).draw(in: textRect, withAttributes: attrs)
+            PSMTabSearchHighlight.highlighting(NSAttributedString(string: name, attributes: attrs),
+                                           query: tabBar?.searchHighlightQuery).draw(in: textRect)
         }
 
         // Enclosing pill outline (1pt), inset a half point so the stroke is crisp.
         groupColor.set()
-        let outline = NSBezierPath(roundedRect: pill.insetBy(dx: 0.5, dy: 0.5),
-                                   xRadius: effCorner,
-                                   yRadius: effCorner)
+        let outline = roundedPath(pill.insetBy(dx: 0.5, dy: 0.5), radius: effCorner)
         outline.lineWidth = 1
         outline.stroke()
     }
 
     var dividerColor: NSColor {
-        NSColor(displayP3Red: 205.0 / 255.0, green: 205.0 / 255.0, blue: 205.0 / 255.0, alpha: 1.0)
+        if #available(macOS 27, *) {
+            return NSColor(displayP3Red: 204.0 / 255.0, green: 204.0 / 255.0, blue: 204.0 / 255.0, alpha: 1.0)
+        }
+        return NSColor(displayP3Red: 205.0 / 255.0, green: 205.0 / 255.0, blue: 205.0 / 255.0, alpha: 1.0)
     }
 
     func drawDivider(betweenCell leftCell: PSMTabBarCell, andCell rightCell: PSMTabBarCell) {
@@ -1308,10 +1641,19 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
             return
         }
         dividerColor.set()
-        let rect = NSRect(x: leftCell.frame.maxX,
+        let rect: NSRect
+        if #available(macOS 27, *) {
+            // Centered in the bar, 16pt tall in a standard one.
+            rect = NSRect(x: leftCell.frame.maxX,
+                          y: leftCell.frame.minY + 6,
+                          width: 1.0,
+                          height: leftCell.frame.height - 11)
+        } else {
+            rect = NSRect(x: leftCell.frame.maxX,
                           y: leftCell.frame.minY + 5,
                           width: 1.0,
                           height: leftCell.frame.height - 10)
+        }
         reallyDrawDivider(rect: rect)
     }
 
@@ -1351,6 +1693,9 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
     }
     
     @objc func anyTabHasColor() -> Bool {
+        if let anyTabHasColorWhileDrawing {
+            return anyTabHasColorWhileDrawing
+        }
         guard let cells = tabBar?.cells() as? [PSMTabBarCell] else { return false }
         return cells.contains { $0.tabColor != nil }
     }
@@ -1431,9 +1776,18 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         backgroundColorSelected(selected, highlightAmount: isHighlighted ? 1.0 : 0.0).set()
         
         let rect = backgroundRect(for: cellFrame)
-        let radius = pillCornerRadius(for: rect)
-        let path = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
-        path.fill()
+        let path = pillPath(for: rect)
+        // On macOS 27 an unselected tab that isn't under the mouse is just the
+        // bar, so leave the bar (and its rim) showing.
+        let drawsFill: Bool
+        if #available(macOS 27, *) {
+            drawsFill = selected || isHighlighted
+        } else {
+            drawsFill = true
+        }
+        if drawsFill {
+            path.fill()
+        }
         if selected {
             drawCellOutline(path: path, rect: rect)
         }
@@ -1461,14 +1815,9 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
             
             // Tint the inside.
             if selected {
-                let path2 = NSBezierPath(roundedRect: rect.insetBy(dx: 1.0, dy: 1.0),
-                                         xRadius: radius - 1.0,
-                                         yRadius: radius - 1.0)
-                path2.fill()
+                pillPath(for: rect, inset: 1.0).fill()
             } else {
-                let path2 = NSBezierPath(roundedRect: rect,
-                                         xRadius: radius,
-                                         yRadius: radius)
+                let path2 = pillPath(for: rect)
                 NSGraphicsContext.current?.saveGraphicsState()
                 defer {
                     NSGraphicsContext.current?.restoreGraphicsState()
@@ -1481,13 +1830,258 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
                 path2.fill()
             }
         }
+
+        // The measured edge brightens or darkens whatever is under it, so it
+        // goes over the tab color's tint rather than under it.
+        if selected, usesSelectedTabEdgeImage(rect: rect) {
+            drawSelectedTabEdgeImage(rect: rect)
+        }
     }
     
     func drawCellOutline(path: NSBezierPath, rect: NSRect) {
+        if #available(macOS 27, *) {
+            if !usesSelectedTabEdgeImage(rect: rect) {
+                drawModernEdge(modernEdge, rect: rect)
+            }
+            return
+        }
         Self.outlineColor.set()
         path.stroke()
     }
-    
+
+    /// Which part of TahoeSelectedTabEdges this style's selected tab uses, or
+    /// nil to draw its edge in code from modernEdge.
+    var selectedTabEdgeImageStrip: PSMTahoeSelectedTabEdgeStrip? {
+        return windowIsMainAndAppIsActive ? .lightActive : .lightInactive
+    }
+
+    // On macOS 27 a selected tab of the standard height draws its edge from
+    // an image measured from the system's own tab bar (see
+    // drawSelectedTabEdgeImage). Other shapes draw it in code.
+    private func usesSelectedTabEdgeImage(rect: NSRect) -> Bool {
+        guard #available(macOS 27, *),
+              selectedTabEdgeImageStrip != nil,
+              Self.selectedTabEdgeImage != nil,
+              abs(rect.height - PSMTahoeSelectedTabEdgeStrip.pillHeight) < 0.01,
+              pillCornerRadius(for: rect) >= rect.height / 2 - 0.001 else {
+            return false
+        }
+        return true
+    }
+
+    private static let selectedTabEdgeImage = Bundle(for: PSMTahoeTabStyle.self).image(forResource: "TahoeSelectedTabEdges")
+
+    /// Draws the selected tab's edge over its fill from TahoeSelectedTabEdges.
+    /// The image holds, for each state, how much macOS 27 brightens (white
+    /// pixels) or darkens (black pixels) each pixel of the tab relative to its
+    /// fill, measured from Terminal's tab bar. It is a left end, a 1pt middle
+    /// that stretches, and a right end, with a 1pt margin all around.
+    private func drawSelectedTabEdgeImage(rect: NSRect) {
+        guard let image = Self.selectedTabEdgeImage, let strip = selectedTabEdgeImageStrip else {
+            return
+        }
+        let frame = rect.insetBy(dx: -1, dy: -1)
+        let height = frame.height
+        let imageWidth = image.size.width
+        let endWidth = min((imageWidth - 1) / 2, frame.width / 2)
+        // Image coordinates start at the bottom.
+        let sourceY = image.size.height - height * CGFloat(strip.rawValue + 1)
+        var pieces = [(NSRect(x: 0, y: sourceY, width: endWidth, height: height),
+                       NSRect(x: frame.minX, y: frame.minY, width: endWidth, height: height)),
+                      (NSRect(x: imageWidth - endWidth, y: sourceY, width: endWidth, height: height),
+                       NSRect(x: frame.maxX - endWidth, y: frame.minY, width: endWidth, height: height))]
+        if frame.width > endWidth * 2 {
+            pieces.append((NSRect(x: (imageWidth - 1) / 2, y: sourceY, width: 1, height: height),
+                           NSRect(x: frame.minX + endWidth, y: frame.minY,
+                                  width: frame.width - endWidth * 2, height: height)))
+        }
+        let hints: [NSImageRep.HintKey: Any] = [.interpolation: NSImageInterpolation.none.rawValue]
+        // Adding white leaves black pixels alone, and multiplying by black
+        // leaves white pixels alone.
+        for operation in [NSCompositingOperation.plusLighter, .multiply] {
+            for (source, destination) in pieces {
+                image.draw(in: destination, from: source, operation: operation,
+                           fraction: 1, respectFlipped: true, hints: hints)
+            }
+        }
+    }
+
+    /// The shape of a pill drawn in `rect`, shrunk by `inset` on every side.
+    /// Pills are stadiums, or rounded rectangles when rich tab content makes
+    /// them tall. On macOS 27 a stadium's ends have the shape of the system's
+    /// own window tab bar (see PSMTahoeStadiumEnd) rather than semicircles.
+    func pillPath(for rect: NSRect, inset: CGFloat = 0) -> NSBezierPath {
+        return roundedPath(rect.insetBy(dx: inset, dy: inset),
+                           radius: max(0, pillCornerRadius(for: rect) - inset))
+    }
+
+    /// A rounded rectangle, except that on macOS 27 one round enough to be a
+    /// stadium gets the system's stadium ends, so shapes drawn around or
+    /// inside a tab follow its curve.
+    func roundedPath(_ rect: NSRect, radius: CGFloat) -> NSBezierPath {
+        guard #available(macOS 27, *),
+              rect.width > 0,
+              rect.height > 0,
+              radius >= rect.height / 2 - 0.001 else {
+            return NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
+        }
+        return PSMTahoeStadiumEnd.selectedTab.path(in: rect)
+    }
+
+    /// How far a pill's rounded end reaches in from its side.
+    func pillEndLength(for rect: NSRect, inset: CGFloat = 0) -> CGFloat {
+        let shrunk = rect.insetBy(dx: inset, dy: inset)
+        let radius = max(0, pillCornerRadius(for: rect) - inset)
+        if #available(macOS 27, *), radius >= shrunk.height / 2 - 0.001 {
+            return min(shrunk.height / 2 * PSMTahoeStadiumEnd.selectedTab.length, shrunk.width / 2)
+        }
+        return radius
+    }
+
+    // How far along a straight edge its color eases in from where a rounded
+    // end meets it.
+    private static let straightEdgeRampLength = CGFloat(2.25)
+
+    /// How macOS 27 draws the edge of the selected tab, measured from the
+    /// system's own window tab bars. The edge is lit from above and below, so
+    /// its color depends on which way each part of it faces. On the rounded
+    /// ends that direction varies with height alone, so vertical gradients
+    /// reproduce it.
+    struct ModernEdge {
+        /// Values along the top half of the edge, keyed by how much that part
+        /// faces up: 1 is the straight top edge and 0 is the vertical end of a
+        /// rounded cap. The bottom half mirrors these except at the straight
+        /// bottom edge, which has its own value.
+        struct Profile {
+            var points: [(facing: CGFloat, value: CGFloat)]
+            var bottom: CGFloat
+            /// Values along the straight top and bottom edges between the
+            /// rounded ends, when they differ from where the ends meet them.
+            var straightTop: CGFloat?
+            var straightBottom: CGFloat?
+        }
+
+        /// The outermost 0.5pt as gray levels (0-255) drawn opaque, or nil
+        /// for no outline.
+        var outer: Profile?
+        /// The next 0.5pt in, as opacities (0-1) of white over the fill.
+        var innerHighlight: Profile?
+        /// Opacities of a white glow inside the tab, keyed by distance from
+        /// the top edge as a fraction of the tab's height. The bottom mirrors
+        /// it.
+        var glow: [(location: CGFloat, alpha: CGFloat)]?
+    }
+
+    var modernEdge: ModernEdge {
+        // A faint shadow, darkest partway around each rounded end, that
+        // nearly vanishes along the top, bottom, and vertical ends.
+        if windowIsMainAndAppIsActive {
+            return ModernEdge(outer: .init(points: [(1, 236), (0.91, 228), (0.74, 227), (0.57, 224),
+                                                    (0.39, 222), (0.22, 220), (0, 247)],
+                                           bottom: 240))
+        }
+        return ModernEdge(outer: .init(points: [(1, 228), (0.83, 223), (0.57, 222), (0.39, 221),
+                                                (0.22, 220), (0.1, 232), (0, 243)],
+                                       bottom: 230))
+    }
+
+    private func drawModernEdge(_ edge: ModernEdge, rect: NSRect) {
+        if let glow = edge.glow, let first = glow.first, let last = glow.last {
+            let white = { (alpha: CGFloat) in NSColor(white: 1, alpha: alpha) }
+            // Hold the first value out to the edge, and mirror for the bottom.
+            let top = [(location: CGFloat(0), alpha: first.alpha)] + glow
+            let bottom = top.reversed().map { (location: 1 - $0.location, alpha: $0.alpha) }
+            let stops = top + (last.location < 0.5 ? [(location: CGFloat(0.5), alpha: last.alpha)] : []) + bottom
+            if let gradient = NSGradient(colors: stops.map { white($0.alpha) },
+                                         atLocations: stops.map(\.location),
+                                         colorSpace: .genericGray) {
+                NSGraphicsContext.saveGraphicsState()
+                pillPath(for: rect).addClip()
+                // The tab bar is flipped, so 90 degrees runs from top to bottom.
+                gradient.draw(in: rect, angle: 90)
+                NSGraphicsContext.restoreGraphicsState()
+            }
+        }
+        if let inner = edge.innerHighlight {
+            drawEdgeRing(rect: rect, inset: 0.5, profile: inner) { NSColor(white: 1, alpha: $0) }
+        }
+        if let outer = edge.outer {
+            drawEdgeRing(rect: rect, inset: 0, profile: outer) {
+                NSColor(displayP3Red: $0 / 255.0, green: $0 / 255.0, blue: $0 / 255.0, alpha: 1)
+            }
+        }
+    }
+
+    /// Fills the 0.5pt ring starting `inset` points inside `rect` with a
+    /// vertical gradient following `profile`.
+    private func drawEdgeRing(rect: NSRect,
+                              inset: CGFloat,
+                              profile: ModernEdge.Profile,
+                              color: (CGFloat) -> NSColor) {
+        let width = CGFloat(0.5)
+        let outerRect = rect.insetBy(dx: inset, dy: inset)
+        let ring = pillPath(for: rect, inset: inset)
+        ring.append(pillPath(for: rect, inset: inset + width))
+        ring.windingRule = .evenOdd
+
+        // On a rounded end, the part of the edge whose facing is f sits at
+        // (1 - f) / 2 of the way down from the top.
+        let top = profile.points.map { (location: (1 - $0.facing) / 2, value: $0.value) }
+        var bottom = top.reversed().map { (location: 1 - $0.location, value: $0.value) }
+        if bottom.last?.location == 1 {
+            bottom[bottom.count - 1].value = profile.bottom
+        }
+        let stops = top + bottom.filter { $0.location > 0.5 }
+        guard let gradient = NSGradient(colors: stops.map { color($0.value) },
+                                        atLocations: stops.map(\.location),
+                                        colorSpace: .displayP3) else {
+            return
+        }
+        NSGraphicsContext.saveGraphicsState()
+        defer {
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        ring.addClip()
+        // The straight edges between the rounded ends can have their own
+        // values. Where they do, the gradient covers only the ends.
+        let endLength = pillEndLength(for: rect, inset: inset)
+        let straightTop = NSRect(x: outerRect.minX + endLength,
+                                 y: outerRect.minY,
+                                 width: max(0, outerRect.width - endLength * 2),
+                                 height: outerRect.height / 2)
+        let straightBottom = straightTop.offsetBy(dx: 0, dy: outerRect.height / 2)
+        if profile.straightTop != nil || profile.straightBottom != nil {
+            let ends = NSBezierPath(rect: NSRect(x: outerRect.minX, y: outerRect.minY,
+                                                 width: endLength, height: outerRect.height))
+            ends.append(NSBezierPath(rect: NSRect(x: outerRect.maxX - endLength, y: outerRect.minY,
+                                                  width: endLength, height: outerRect.height)))
+            NSGraphicsContext.saveGraphicsState()
+            ends.addClip()
+            // The tab bar is flipped, so 90 degrees runs from top to bottom.
+            gradient.draw(in: outerRect, angle: 90)
+            NSGraphicsContext.restoreGraphicsState()
+            // Ease from where the ends meet the straight edges to the straight
+            // edges' own values over a short distance, as the system does.
+            func fill(_ band: NSRect, from endValue: CGFloat, to value: CGFloat) {
+                let ramp = min(Self.straightEdgeRampLength, band.width / 2)
+                guard band.width > 0, ramp > 0,
+                      let gradient = NSGradient(colors: [color(endValue), color(value), color(value), color(endValue)],
+                                                atLocations: [0, ramp / band.width, 1 - ramp / band.width, 1],
+                                                colorSpace: .displayP3) else {
+                    color(value).set()
+                    band.fill(using: .sourceOver)
+                    return
+                }
+                gradient.draw(in: band, angle: 0)
+            }
+            let topEnd = profile.points.first?.value ?? 0
+            fill(straightTop, from: topEnd, to: profile.straightTop ?? topEnd)
+            fill(straightBottom, from: profile.bottom, to: profile.straightBottom ?? profile.bottom)
+        } else {
+            gradient.draw(in: outerRect, angle: 90)
+        }
+    }
+
     func drawSubtitle(cell: PSMTabBarCell,
                       orientation: PSMTabBarOrientation,
                       xOrigin: CGFloat,
@@ -1507,7 +2101,7 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         labelRect.size.height = boundingSize.height
         labelRect.size.width = maxWidth
         
-        attributedString.draw(in: labelRect)
+        PSMTabSearchHighlight.highlighting(attributedString, query: tabBar?.searchHighlightQuery).draw(in: labelRect)
     }
     
     private func subtitleWidth(cell: PSMTabBarCell, orientation: PSMTabBarOrientation) -> CGFloat {
@@ -1612,6 +2206,17 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
     class func textColorDefaultSelected(_ selected: Bool,
                                         backgroundColor: NSColor?,
                                         windowIsMainAndAppIsActive mainAndActive: Bool) -> NSColor {
+        if #available(macOS 27, *) {
+            // Measured from macOS 27 system window tabs: only the selected
+            // title is dark in an active window.
+            let value: CGFloat = switch (mainAndActive, selected) {
+            case (true, true): 75
+            case (true, false): 181
+            case (false, true): 182
+            case (false, false): 171
+            }
+            return NSColor(displayP3Red: value / 255.0, green: value / 255.0, blue: value / 255.0, alpha: 1)
+        }
         let value: CGFloat
         if mainAndActive {
             value = 70
@@ -1677,8 +2282,18 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
 
     @objc func backgroundColorSelected(_ selected: Bool, highlightAmount: CGFloat) -> NSColor {
         if selected {
+            if #available(macOS 27, *) {
+                // Measured from macOS 27 system tab bars: nearly white when
+                // active and a touch darker when inactive. Hovering over the
+                // selected tab doesn't change it.
+                let level: CGFloat = windowIsMainAndAppIsActive ? 254 : 246
+                return NSColor(displayP3Red: level / 255.0, green: level / 255.0, blue: level / 255.0, alpha: 1.0)
+            }
             return NSColor(white: 0.97, alpha: 1.0)
         } else {
+            if #available(macOS 27, *), highlightAmount > 0 {
+                return NSColor(displayP3Red: 220.0 / 255.0, green: 220.0 / 255.0, blue: 220.0 / 255.0, alpha: 1.0)
+            }
             if highlightAmount > 0 {
                 return NSColor(displayP3Red: 0.86, green: 0.86, blue: 0.86, alpha: 1.0)
             } else {
@@ -1715,12 +2330,23 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
     
     private func widthOfLeftMatterInCell(_ cell: PSMTabBarCell) -> CGFloat {
         var resultWidth: CGFloat = 0.0
-        
+        let rich = drawnRichLines(cell: cell) != nil
+
         // left margin
-        resultWidth = kSPMTabBarCellInternalXMargin
+        resultWidth = rich ? Self.richHorizontalInset : kSPMTabBarCellInternalXMargin
         
-        // close button?
-        resultWidth += (_closeButton?.size.width ?? 0) + kPSMTabBarCellPadding
+        // close button? A rich tab draws it in its graphic's place, which it
+        // has only when there's a graphic or close button.
+        if rich {
+            let graphicWidth = cell.cachedTitle?.inputs.graphic == nil ? 0 : kPSMTabBarIconWidth
+            let closeButtonWidth = cell.hasCloseButton ? (_closeButton?.size.width ?? 0) : 0
+            let slotWidth = max(closeButtonWidth, graphicWidth)
+            if slotWidth > 0 {
+                resultWidth += slotWidth + 4
+            }
+        } else {
+            resultWidth += (_closeButton?.size.width ?? 0) + kPSMTabBarCellPadding
+        }
         
         // icon?
         if cell.hasIcon {
@@ -1732,11 +2358,22 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
     
     private func widthOfRightMatterInCell(_ cell: PSMTabBarCell) -> CGFloat {
         var resultWidth: CGFloat = 0
-        
-        // object counter?
-        if cell.count > 0 {
+        let rich = drawnRichLines(cell: cell) != nil
+
+        // object counter? A classic tab without one keeps room to balance the
+        // close button, since it centers its title. A rich tab doesn't, and
+        // takes only the room drawInterior gives its counter: a gap and the
+        // text, when there's text to show.
+        if rich {
+            if cell.count > 0 {
+                let width = Self.objectCountSize(attributedObjectCountValue(forTabCell: cell), fontSize: fontSize).width
+                if width > 0 {
+                    resultWidth += 4 + width
+                }
+            }
+        } else if cell.count > 0 {
             resultWidth += objectCounterRect(forTabCell: cell).size.width + kPSMTabBarCellPadding
-        } else {
+        } else if !rich {
             resultWidth += (_closeButton?.size.width ?? 0) + kPSMTabBarCellPadding
         }
         
@@ -1746,7 +2383,7 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         }
         
         // right margin
-        resultWidth += kSPMTabBarCellInternalXMargin
+        resultWidth += rich ? Self.richHorizontalInset : kSPMTabBarCellInternalXMargin
         
         return resultWidth
     }
@@ -1756,7 +2393,7 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         return ceil(cachedTitle.size.width)
     }
     
-    var fontSize: CGFloat {
+    @objc var fontSize: CGFloat {
         if let tabBar,
            let override = tabBar.delegate?.tabView?(tabBar, valueOfOption: PSMTabBarControlOptionKey.fontSizeOverride) as? NSNumber {
             return CGFloat(override.doubleValue)
@@ -1987,13 +2624,25 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
     
     struct ImageLO: LayoutableObject, Equatable {
         var name: String
-        var image: NSImage
         var priority: Int
         var gravity: Gravity
-        var preferredWidth: CGFloat?
-
-        var sizingMode: SizingMode { .fixed(preferredWidth ?? image.size.width) }
+        // Layout asks for this repeatedly and an image's size is slow to get, so get it once.
+        let sizingMode: SizingMode
         var draw: (ResolvedLayout) -> ()
+
+        init(name: String,
+             image: NSImage,
+             priority: Int,
+             gravity: Gravity,
+             preferredWidth: CGFloat? = nil,
+             draw: @escaping (ResolvedLayout) -> ()) {
+            self.name = name
+            self.priority = priority
+            self.gravity = gravity
+            sizingMode = .fixed(preferredWidth ?? image.size.width)
+            self.draw = draw
+        }
+
         static func == (lhs: ImageLO, rhs: ImageLO) -> Bool {
             lhs.name == rhs.name
         }
@@ -2093,6 +2742,12 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         }
         let orientation = self.orientation
         let edgePadding = 6.0
+        // Rich content is a block of left-aligned lines, so it starts at the
+        // tab's leading edge, with the icon, counter, and activity indicator
+        // at its trailing edge. A classic horizontal tab centers its title
+        // and the icons beside it.
+        let richLines = drawnRichLines(cell: cell)
+        let contentGravity: Gravity = (richLines == nil && orientation == .horizontalOrientation) ? .center : .left
         
         let orientationShift = if orientation == .verticalOrientation {
             1.0
@@ -2100,8 +2755,9 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
             0.0
         }
 
-        // Close button or pin indicator
-        if cell.hasCloseButton, !cell.isPinned, let image = _closeButton {
+        // Close button or pin indicator. A rich tab puts its close button in
+        // its graphic's place, below.
+        if richLines == nil, cell.hasCloseButton, !cell.isPinned, let image = _closeButton {
             objects.append(FixedSpacerLO(name: "Leading Spacer", width: edgePadding, priority: Priority.required.rawValue, gravity: .left))
 
             let closeButton = tintedCloseButtonImage(cell: cell)
@@ -2119,8 +2775,11 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
                     }
                 },
             ]))
-        } else if cell.isPinned, let pinImage = _pinImage, cell.cachedTitle?.inputs.graphic == nil {
-            objects.append(FixedSpacerLO(name: "Leading Spacer", width: edgePadding, priority: Priority.required.rawValue, gravity: .left))
+        } else if cell.isPinned, let pinImage = _pinImage, showsPinIndicator(cell: cell) {
+            objects.append(FixedSpacerLO(name: "Leading Spacer",
+                                         width: richLines == nil ? edgePadding : Self.richHorizontalInset,
+                                         priority: Priority.required.rawValue,
+                                         gravity: .left))
 
             let tintColor: NSColor
             let colorKey: UnsafeRawPointer
@@ -2138,7 +2797,17 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
                 ImageLO(name: "Pin Icon", image: pinImage, priority: Priority.required.rawValue, gravity: .left) { resolved in
                     var pinRect = resolved.frame
                     pinRect.size = pinImage.size
-                    pinRect.origin.y = cell.frame.minY + floor((cell.frame.height - pinRect.height) / 2.0) + orientationShift + 2.0
+                    // A rich tab puts it on its first line, like its other accessories,
+                    // a point lower so the glyph looks centered beside the title.
+                    if let minY = self.richAccessoryMinY(cell: cell, height: pinRect.height) {
+                        pinRect.origin.y = minY + 1
+                    } else {
+                        // In a vertical bar the pin is followed by the graphic, so it
+                        // is centered like the graphic. A horizontal pinned tab shows
+                        // it alone, beside the title's first character.
+                        let pinNudge = orientation == .verticalOrientation ? 0.0 : 2.0
+                        pinRect.origin.y = cell.frame.minY + floor((cell.frame.height - pinRect.height) / 2.0) + orientationShift + pinNudge
+                    }
                     tintedPin.draw(in: pinRect,
                                    from: NSZeroRect,
                                    operation: .sourceOver,
@@ -2149,11 +2818,54 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
                 FixedSpacerLO(name: "Post-pin Spacer", width: 4.0, priority: Priority.required.rawValue, gravity: .left)
             ]))
         } else {
-            objects.append(FixedSpacerLO(name: "Leading Spacer", width: edgePadding, priority: Priority.required.rawValue, gravity: .left))
+            objects.append(FixedSpacerLO(name: "Leading Spacer",
+                                         width: richLines == nil ? edgePadding : Self.richHorizontalInset,
+                                         priority: Priority.required.rawValue,
+                                         gravity: .left))
         }
         
         // Graphic
-        if let image = cell.cachedTitle?.inputs.graphic {
+        if richLines != nil {
+            // Rich content starts at the tab's leading edge. Setting aside
+            // room for a close button before the graphic would leave the
+            // graphic floating away from the edge, so the close button takes
+            // the graphic's place when it shows, as in the Minimal style.
+            let graphic = cell.cachedTitle?.inputs.graphic
+            // A pinned tab has no close button.
+            let closeButtonImage = (cell.hasCloseButton && !cell.isPinned) ? _closeButton : nil
+            if let slotImage = graphic ?? closeButtonImage {
+                let width = max(graphic == nil ? 0 : kPSMTabBarIconWidth, closeButtonImage?.size.width ?? 0)
+                let closeButton = tintedCloseButtonImage(cell: cell)
+                let closeButtonAlpha = closeButtonImage == nil ? 0 : self.closeButtonAlpha(cell: cell, highlightAmount: highlightAmount)
+                // Without a graphic, the slot holds only the close button, which
+                // goes first when the tab is too narrow, as it does classically.
+                let slotPriority = graphic == nil ? Priority.closeButton : Priority.graphic
+                objects.append(GroupLO(name: Name.graphic.rawValue, priority: slotPriority.rawValue, gravity: .left, members: [
+                    ImageLO(name: "Graphic or Close Button", image: slotImage, priority: Priority.required.rawValue, gravity: .left, preferredWidth: width) { resolved in
+                        if let graphic, closeButtonAlpha < 1 {
+                            let rect = NSRect(x: resolved.frame.minX,
+                                              y: self.richAccessoryMinY(cell: cell, height: kPSMTabBarIconWidth) ?? cell.frame.minY,
+                                              width: kPSMTabBarIconWidth,
+                                              height: kPSMTabBarIconWidth)
+                            graphic.draw(in: rect,
+                                         from: .zero,
+                                         operation: .sourceOver,
+                                         fraction: 1 - closeButtonAlpha,
+                                         respectFlipped: true,
+                                         hints: nil)
+                        }
+                        if closeButtonAlpha > 0, let closeButton {
+                            // Where clicks on it land.
+                            closeButton.draw(at: self.closeButtonRect(forTabCell: cell).origin,
+                                             from: NSZeroRect,
+                                             operation: .sourceOver,
+                                             fraction: closeButtonAlpha)
+                        }
+                    },
+                    FixedSpacerLO(name: Name.preLabelSpace.rawValue, width: 4.0, priority: Priority.required.rawValue, gravity: .left)
+                ]))
+            }
+        } else if let image = cell.cachedTitle?.inputs.graphic {
             let drawGraphic: (ResolvedLayout) -> () = { resolved in
                 var rect = resolved.frame
                 rect.origin.y = cell.frame.minY + (cell.frame.height - kPSMTabBarIconWidth) / 2.0 + orientationShift
@@ -2167,7 +2879,7 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
                              hints: nil)
             }
 
-            objects.append(GroupLO(name: Name.graphic.rawValue, priority: Priority.graphic.rawValue, gravity: orientation == .horizontalOrientation ? .center : .left, members: [
+            objects.append(GroupLO(name: Name.graphic.rawValue, priority: Priority.graphic.rawValue, gravity: contentGravity, members: [
                 ImageLO(name: "Graphic", image: image, priority: Priority.required.rawValue, gravity: .left, preferredWidth: kPSMTabBarIconWidth, draw: drawGraphic),
                 FixedSpacerLO(name: Name.preLabelSpace.rawValue, width: 2.0, priority: Priority.required.rawValue, gravity: .left)
             ]))
@@ -2175,25 +2887,51 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         
         
         // Label and subtitle
-        // For pinned tabs: skip title if a graphic icon is present.
-        let skipLabel = cell.isPinned && cell.cachedTitle?.inputs.graphic != nil
+        // A pinned tab in a horizontal bar is compact: it skips its title if
+        // a graphic icon is present, shows only the title's first character
+        // otherwise, and never shows its subtitle. In a vertical bar it is as
+        // wide as any other tab, so it shows all of them.
+        let compactPinned = isCompactPinned(cell)
+        let skipLabel = compactPinned && cell.cachedTitle?.inputs.graphic != nil
         let subtitleWidth = subtitleWidth(cell: cell, orientation: orientation)
         let labelWidth = max(widthOfAttributedStringInCell(cell), subtitleWidth)
         let supportsMultiLineLabels = self.supportsMultiLineLabels
         // Amount to shift text down from vertically centered so that it matches the OS's rendering
-        let textShift = 1.0 + orientationShift
-        if !skipLabel {
+        let textShift = self.textShift
+        if let richLines {
+            // Rich content replaces the title and subtitle.
+            let baseFont = NSFont.systemFont(ofSize: fontSize)
+            let textColor = textColor(for: cell)
+            objects.append(TextLO(name: Name.label.rawValue,
+                                  priority: Priority.required.rawValue,
+                                  minWidth: 8,
+                                  attributedStringWidth: PSMTabRichContentRenderer.preferredWidth(lines: richLines, baseFont: baseFont),
+                                  gravity: contentGravity) { resolved in
+                // richContentRect shifts down like the classic label, to match
+                // the OS's text rendering.
+                PSMTabRichContentRenderer.draw(lines: richLines,
+                                               in: self.richContentRect(cell: cell,
+                                                                        x: resolved.frame.minX,
+                                                                        width: resolved.frame.width),
+                                               baseFont: baseFont,
+                                               textColor: textColor,
+                                               secondaryColor: textColor.withAlphaComponent(textColor.alphaComponent * 0.7),
+                                               alignment: .left,
+                                               colorAppearance: self.richLineColorAppearance(for: cell),
+                                               highlight: self.tabBar?.searchHighlightQuery)
+            })
+        } else if !skipLabel {
             objects.append(TextLO(name: Name.label.rawValue,
                                   priority: Priority.required.rawValue,
                                   minWidth: 8,
                                   attributedStringWidth: labelWidth,
-                                  gravity: orientation == .horizontalOrientation ? .center : .left) { resolved in
+                                  gravity: contentGravity) { resolved in
                 let labelOffset: CGFloat
                 let mainLabelHeight: CGFloat
                 if let cachedTitle = cell.cachedTitle,
                    !cachedTitle.isEmpty {
                     let drawString: NSAttributedString
-                    if cell.isPinned && orientation == .horizontalOrientation {
+                    if compactPinned {
                         // For pinned tabs, show only the first character.
                         let title = cachedTitle.inputs.title
                         let firstChar = title.isEmpty ? "" : String(title.prefix(1))
@@ -2213,14 +2951,14 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
                     labelOffset = PSMTahoeTabStyle.willDrawSubtitle(cell.cachedSubtitle) ? PSMTahoeTabStyle.verticalOffsetForTitleWhenSubtitlePresent : 0
                     rect.origin.y = cell.frame.origin.y + floor((cell.frame.size.height - boundingSize.height) / 2.0) + labelOffset + textShift
                     rect.size.height = boundingSize.height
-                    drawString.draw(in: rect)
+                    PSMTabSearchHighlight.highlighting(drawString, query: self.tabBar?.searchHighlightQuery).draw(in: rect)
                 } else {
                     labelOffset = 0
                     mainLabelHeight = 0
                 }
 
-                // Draw subtitle (never for pinned tabs).
-                if supportsMultiLineLabels && !cell.isPinned {
+                // Draw subtitle (never for compact pinned tabs).
+                if supportsMultiLineLabels && !compactPinned {
                     self.drawSubtitle(cell: cell,
                                       orientation: orientation,
                                       xOrigin: resolved.frame.minX,
@@ -2233,14 +2971,16 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
 
         // Icon
         if cell.hasIcon, let icon = icon(cell: cell) {
-            objects.append(GroupLO(name: Name.icon.rawValue, priority: Priority.icon.rawValue, gravity: orientation == .horizontalOrientation ? .center : .left, members: [
+            let iconGravity: Gravity = richLines != nil ? .right : (orientation == .horizontalOrientation ? .center : .left)
+            objects.append(GroupLO(name: Name.icon.rawValue, priority: Priority.icon.rawValue, gravity: iconGravity, members: [
                 FixedSpacerLO(name: "Pre-Icon Space", width: kPSMTabBarCellIconPadding, priority: Priority.required.rawValue, gravity: .left),
                 ImageLO(name: "Icon", image: icon, priority: Priority.required.rawValue, gravity: .left) { resolved in
                     var rect = resolved.frame
                     rect.size.height = kPSMTabBarIconWidth
                     // Vertically center the icon in the cell, then shift down to
                     // match the OS text rendering offset applied to all labels.
-                    rect.origin.y = cell.frame.origin.y + floor((cell.frame.size.height - kPSMTabBarIconWidth) / 2) + textShift
+                    rect.origin.y = self.richAccessoryMinY(cell: cell, height: kPSMTabBarIconWidth) ??
+                        cell.frame.origin.y + floor((cell.frame.size.height - kPSMTabBarIconWidth) / 2) + textShift
                     icon.draw(in: rect,
                               from: NSZeroRect,
                               operation: .sourceOver,
@@ -2248,16 +2988,18 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
                               respectFlipped: true,
                               hints: nil)
                 },
-                FixedSpacerLO(name: "Post-Icon Space", width: 1.0, priority: Priority.required.rawValue, gravity: .left),
+                // A rich tab's icon sits right at its trailing margin, or 4pt
+                // before the counter (Pre-Counter Space).
+                FixedSpacerLO(name: "Post-Icon Space", width: richLines == nil ? 1.0 : 0, priority: Priority.required.rawValue, gravity: .left),
             ]))
         }
         
         // Counter
         let counterString = attributedObjectCountValue(forTabCell: cell)
         if cell.count > 0 && !counterString.string.isEmpty {
-            let counterStringSize = counterString.size()
             let fontSize = self.fontSize
-            let gravity: Gravity = orientation == .horizontalOrientation ? .center : .right
+            let counterStringSize = Self.objectCountSize(counterString, fontSize: fontSize)
+            let gravity: Gravity = (richLines == nil && orientation == .horizontalOrientation) ? .center : .right
             objects.append(GroupLO(name: Name.objectCounter.rawValue, priority: Priority.objectCounter.rawValue, gravity: gravity, members: [
                 FixedSpacerLO(name: "Pre-Counter Space", width: 4.0, priority: Priority.required.rawValue, gravity: .left),
                 TextLO(name: "Counter",
@@ -2268,7 +3010,8 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
                     if cell.count > 0 {
                         let myRect = PSMTahoeTabStyle.objectCounterRect(forTabCell: cell, fontSize: fontSize)
                         var rect = resolved.frame
-                        rect.origin.y = myRect.origin.y + floor((myRect.size.height - counterStringSize.height) / 2.0) + textShift
+                        rect.origin.y = self.richAccessoryMinY(cell: cell, height: counterStringSize.height) ??
+                            myRect.origin.y + floor((myRect.size.height - counterStringSize.height) / 2.0) + textShift
                         rect.size.height = counterStringSize.height
                         counterString.draw(in: rect)
                     }
@@ -2277,9 +3020,16 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
         }
 
         if !cell.indicator.isHidden {
-            objects.append(FixedSpacerLO(name: "Indicator Space", width: kPSMTabBarIndicatorWidth, priority: Priority.required.rawValue, gravity: .right))
+            // A rich tab keeps the counter or icon off the indicator.
+            objects.append(FixedSpacerLO(name: "Indicator Space",
+                                         width: kPSMTabBarIndicatorWidth + (richLines == nil ? 0 : kPSMTabBarCellPadding),
+                                         priority: Priority.required.rawValue,
+                                         gravity: .right))
         }
-        objects.append(FixedSpacerLO(name: "Trailing Spacer", width: edgePadding + 8.0, priority: Priority.required.rawValue, gravity: .right))
+        objects.append(FixedSpacerLO(name: "Trailing Spacer",
+                                     width: richLines == nil ? edgePadding + 8.0 : Self.richHorizontalInset,
+                                     priority: Priority.required.rawValue,
+                                     gravity: .right))
 
         let layout = NewLayout(objects: objects, enclosingFrame: cell.frame)
         let resolved = layout.resolve(y: cell.frame.minY)
@@ -2302,7 +3052,8 @@ class PSMTahoeTabStyle: NSObject, PSMTabStyle {
 
 // MARK: - Debugging
 
-private func DLog(_ message: String) {
+// The message is an autoclosure so that drawing a tab doesn't pay to describe it.
+private func DLog(_ message: @autoclosure () -> String) {
     // Implementation depends on how gDebugLogging is set up in your project
     // For now, this is a no-op in Swift
 #if DEBUG
@@ -2346,6 +3097,9 @@ class PSMTahoeDarkTabStyle: PSMTahoeTabStyle {
     }
     
     override class var backgroundColor: NSColor {
+        if #available(macOS 27, *) {
+            return NSColor(displayP3Red: 64.0 / 255.0, green: 64.0 / 255.0, blue: 64.0 / 255.0, alpha: 1.0)
+        }
         return NSColor(displayP3Red: 0.17,
                        green:        0.18,
                        blue:         0.19,
@@ -2362,6 +3116,13 @@ class PSMTahoeDarkTabStyle: PSMTahoeTabStyle {
 
     override func backgroundColorSelected(_ selected: Bool, highlightAmount: CGFloat) -> NSColor {
         if selected {
+            if #available(macOS 27, *) {
+                // Measured from macOS 27 system tab bars, where the selected
+                // tab is darker than the bar behind it and darker still when
+                // the window is inactive. Hovering over it doesn't change it.
+                let level: CGFloat = windowIsMainAndAppIsActive ? 50 : 45
+                return NSColor(displayP3Red: level / 255.0, green: level / 255.0, blue: level / 255.0, alpha: 1.0)
+            }
             if tabBar?.window?.isMainWindow == true && NSApp.isActive {
                 return NSColor(displayP3Red:  98.0 / 255.0,
                                green:        100.0 / 255.0,
@@ -2373,6 +3134,9 @@ class PSMTahoeDarkTabStyle: PSMTahoeTabStyle {
                            blue:         87.0 / 255.0,
                            alpha:        1.0)
         } else {
+            if #available(macOS 27, *), highlightAmount > 0 {
+                return NSColor(displayP3Red: 75.0 / 255.0, green: 75.0 / 255.0, blue: 75.0 / 255.0, alpha: 1.0)
+            }
             if highlightAmount > 0 {
                 return NSColor(displayP3Red: 0.21,
                                green:        0.21,
@@ -2387,6 +3151,17 @@ class PSMTahoeDarkTabStyle: PSMTahoeTabStyle {
     override class func textColorDefaultSelected(_ selected: Bool,
                                                  backgroundColor: NSColor?,
                                                  windowIsMainAndAppIsActive mainAndActive: Bool) -> NSColor {
+        if #available(macOS 27, *) {
+            // Measured from macOS 27 system window tabs: only the selected
+            // title is bright in an active window.
+            let value: CGFloat = switch (mainAndActive, selected) {
+            case (true, true): 235
+            case (true, false): 105
+            case (false, true): 98
+            case (false, false): 113
+            }
+            return NSColor(displayP3Red: value / 255.0, green: value / 255.0, blue: value / 255.0, alpha: 1)
+        }
         if mainAndActive {
             if selected {
                 return NSColor(displayP3Red: 239.0 / 255.0,
@@ -2415,10 +3190,21 @@ class PSMTahoeDarkTabStyle: PSMTahoeTabStyle {
     }
     
     override func drawCellOutline(path: NSBezierPath, rect: NSRect) {
+        if #available(macOS 27, *) {
+            // These cap images are opaque and would hide the darker fill, so
+            // macOS 27 uses the base class's edge instead: the measured image
+            // for a standard-height tab, or modernEdge in code otherwise.
+            super.drawCellOutline(path: path, rect: rect)
+            return
+        }
         // Cap images must scale to the pill height so chrome matches the cell
-        // when Default tab bar height changes (left/right tabs).
+        // when Default tab bar height changes (left/right tabs). A pill whose
+        // corners are capped (see maximumCornerRadius) is a rounded rectangle:
+        // the images scale to the height of a pill with that radius, and
+        // their middles stretch to fill the rest.
         let left = Self.leftTabCap
-        let scale = left.size.height > 0 ? rect.height / left.size.height : 1.0
+        let scaledHeight = min(rect.height, pillCornerRadius(for: rect) * 2)
+        let scale = left.size.height > 0 ? scaledHeight / left.size.height : 1.0
         // Clamp so left and right caps never overlap on a narrow tall pill.
         let capWidth = min(left.size.width * scale, rect.width / 2.0)
 
@@ -2435,16 +3221,50 @@ class PSMTahoeDarkTabStyle: PSMTahoeTabStyle {
         let leftSeam = snap(rect.minX + capWidth)
         let rightSeam = max(leftSeam, snap(rect.maxX - capWidth))
 
-        left.draw(in: NSRect(x: rect.minX, y: rect.minY,
-                             width: leftSeam - rect.minX, height: rect.height))
+        Self.draw(left,
+                  in: NSRect(x: rect.minX, y: rect.minY,
+                             width: leftSeam - rect.minX, height: rect.height),
+                  scaledHeight: scaledHeight)
 
-        Self.rightTabCap.draw(in: NSRect(x: rightSeam, y: rect.minY,
-                                         width: rect.maxX - rightSeam, height: rect.height))
+        Self.draw(Self.rightTabCap,
+                  in: NSRect(x: rightSeam, y: rect.minY,
+                             width: rect.maxX - rightSeam, height: rect.height),
+                  scaledHeight: scaledHeight)
 
-        Self.tabMid.draw(in: NSRect(x: leftSeam, y: rect.minY,
-                                    width: max(0, rightSeam - leftSeam), height: rect.height))
+        Self.draw(Self.tabMid,
+                  in: NSRect(x: leftSeam, y: rect.minY,
+                             width: max(0, rightSeam - leftSeam), height: rect.height),
+                  scaledHeight: scaledHeight)
     }
-    
+
+    override var selectedTabEdgeImageStrip: PSMTahoeSelectedTabEdgeStrip? {
+        return windowIsMainAndAppIsActive ? .darkActive : .darkInactive
+    }
+
+    override var modernEdge: ModernEdge {
+        if windowIsMainAndAppIsActive {
+            // Glass: a bright line along the top and bottom. Around each
+            // rounded end it becomes a dark line, with a highlight just inside
+            // it that fades toward the vertical end. A glow fades in from both
+            // edges.
+            return ModernEdge(outer: .init(points: [(1, 76), (0.96, 85), (0.93, 62), (0.8, 60), (0.6, 58),
+                                                    (0.4, 57), (0.2, 56), (0, 56)],
+                                           bottom: 76,
+                                           straightTop: 113,
+                                           straightBottom: 112),
+                              innerHighlight: .init(points: [(1, 0.16), (0.96, 0.25), (0.9, 0.12), (0.85, 0.13), (0.77, 0.13), (0.68, 0.12),
+                                                             (0.6, 0.09), (0.51, 0.075), (0.43, 0.065), (0.3, 0.05),
+                                                             (0.17, 0.025), (0, 0.01)],
+                                                    bottom: 0.16,
+                                                    straightTop: 0.124,
+                                                    straightBottom: 0.114),
+                              glow: [(0.04, 0.059), (0.06, 0.044), (0.08, 0.034), (0.1, 0.025), (0.125, 0.02),
+                                     (0.15, 0.015), (0.19, 0.01), (0.23, 0.005), (0.29, 0)])
+        }
+        // An inactive window's tab has no outline at all.
+        return ModernEdge()
+    }
+
     private static let leftTabCap: NSImage = {
         Bundle(for: PSMTahoeTabStyle.self).image(forResource: "TahoeDarkLeftTab")!
     }()
@@ -2458,11 +3278,22 @@ class PSMTahoeDarkTabStyle: PSMTahoeTabStyle {
     }()
     
     override var dividerColor: NSColor {
-        NSColor(displayP3Red: 38.0 / 255.0, green: 38.0 / 255.0, blue: 38.0 / 255.0, alpha: 1.0)
+        if #available(macOS 27, *) {
+            return NSColor(displayP3Red: 87.0 / 255.0, green: 87.0 / 255.0, blue: 87.0 / 255.0, alpha: 1.0)
+        }
+        return NSColor(displayP3Red: 38.0 / 255.0, green: 38.0 / 255.0, blue: 38.0 / 255.0, alpha: 1.0)
     }
 
     override func useLightControls() -> Bool {
         return true
+    }
+
+    override var trackRimColor: NSColor? {
+        return NSColor(displayP3Red: 79.0 / 255.0, green: 79.0 / 255.0, blue: 79.0 / 255.0, alpha: 1.0)
+    }
+
+    override var trackRimEndColor: NSColor? {
+        return NSColor(displayP3Red: 75.0 / 255.0, green: 75.0 / 255.0, blue: 75.0 / 255.0, alpha: 1.0)
     }
 }
 
@@ -2527,6 +3358,18 @@ class PSMTahoeDarkHighContrastTabStyle: PSMTahoeDarkTabStyle {
     
     override func backgroundColorSelected(_ selected: Bool, highlightAmount: CGFloat) -> NSColor {
         if selected {
+            if #available(macOS 27, *) {
+                // macOS 27 draws the selected tab darker than the bar behind
+                // it. This bar is nearly black already, so the tab is black
+                // and lightens a little on hover.
+                if highlightAmount > 0 {
+                    return NSColor(displayP3Red: 10.0 / 255.0,
+                                   green:        12.0 / 255.0,
+                                   blue:         13.0 / 255.0,
+                                   alpha:        1.0)
+                }
+                return NSColor.black
+            }
             if tabBar?.window?.isMainWindow == true && NSApp.isActive {
                 return NSColor(displayP3Red: 198.0 / 255.0,
                                green:        200.0 / 255.0,
@@ -2582,7 +3425,26 @@ class PSMTahoeDarkHighContrastTabStyle: PSMTahoeDarkTabStyle {
     override func useLightControls() -> Bool {
         return true
     }
-    
+
+    // A dark edge would vanish against the black tab, so this edge is light
+    // all the way around, keeping the brighter top and bottom of the glass.
+    // High contrast wasn't measured, so it keeps the outline drawn in code.
+    override var selectedTabEdgeImageStrip: PSMTahoeSelectedTabEdgeStrip? {
+        return nil
+    }
+
+    override var modernEdge: ModernEdge {
+        if windowIsMainAndAppIsActive {
+            return ModernEdge(outer: .init(points: [(1, 180), (0.87, 140), (0.71, 125), (0.5, 110), (0, 90)],
+                                           bottom: 175),
+                              innerHighlight: .init(points: [(1, 0.3), (0.87, 0.22), (0.71, 0.16), (0.5, 0.09), (0, 0)],
+                                                    bottom: 0.27),
+                              glow: [(0.04, 0.09), (0.29, 0)])
+        }
+        return ModernEdge(outer: .init(points: [(1, 120), (0.87, 105), (0.71, 100), (0.5, 90), (0, 75)],
+                                       bottom: 120))
+    }
+
     override func textColor(for cell: PSMTabBarCell) -> NSColor {
         if anyTabHasColor() {
             return super.textColor(for: cell)
@@ -2610,6 +3472,20 @@ class PSMTahoeLightHighContrastTabStyle: PSMTahoeTabStyle {
     override func accessoryStrokeColor() -> NSColor {
         return NSColor.black
     }
+
+    // High contrast wasn't measured, so it keeps the outline drawn in code.
+    override var selectedTabEdgeImageStrip: PSMTahoeSelectedTabEdgeStrip? {
+        return nil
+    }
+
+    override var modernEdge: ModernEdge {
+        if windowIsMainAndAppIsActive {
+            return ModernEdge(outer: .init(points: [(1, 150), (0.87, 155), (0.71, 150), (0.5, 140), (0, 110)],
+                                           bottom: 145))
+        }
+        return ModernEdge(outer: .init(points: [(1, 140), (0.87, 148), (0.71, 150), (0.5, 142), (0, 120)],
+                                       bottom: 140))
+    }
     
     override class func textColorDefaultSelected(_ selected: Bool,
                                                  backgroundColor: NSColor?,
@@ -2633,6 +3509,119 @@ class PSMTahoeLightHighContrastTabStyle: PSMTahoeTabStyle {
             return CGFloat(override.doubleValue)
         }
         return 13.0
+    }
+}
+
+/// The parts of TahoeSelectedTabEdges, top to bottom, one per look of a
+/// selected tab.
+@available(macOS 26, *)
+enum PSMTahoeSelectedTabEdgeStrip: Int {
+    case darkActive
+    case darkInactive
+    case lightActive
+    case lightInactive
+
+    /// The height of the tab each part was measured from.
+    static let pillHeight = CGFloat(24)
+}
+
+/// The shape of one rounded end of a macOS 27 stadium (the tab bar's container
+/// or a selected tab), fitted to the system's own window tab bar. Neither is a
+/// semicircle: each runs close to the straight edge for a long way before
+/// meeting it.
+@available(macOS 26, *)
+struct PSMTahoeStadiumEnd {
+    /// Each knot is (height, inset): at `height` (0 at the end's middle, 1 at
+    /// the straight top or bottom edge) the edge is `inset` in from the end's
+    /// outermost point. Both are in units of half the stadium's height.
+    let knots: [(height: CGFloat, inset: CGFloat)]
+    private let tangents: [CGFloat]
+
+    static let selectedTab = PSMTahoeStadiumEnd(knots: [
+        (0, 0.0000), (0.2, 0.0223), (0.35, 0.0690), (0.5, 0.1371), (0.62, 0.2211),
+        (0.72, 0.3093), (0.8, 0.4101), (0.87, 0.5188), (0.895, 0.5754), (0.92, 0.6337),
+        (0.94, 0.7163), (0.96, 0.7862), (0.98, 0.9853), (1.0, 1.2876)
+    ])
+
+    static let bar = PSMTahoeStadiumEnd(knots: [
+        (0, 0.0000), (0.2, 0.0252), (0.35, 0.0683), (0.5, 0.1390), (0.62, 0.2254),
+        (0.72, 0.3060), (0.8, 0.4100), (0.87, 0.5169), (0.92, 0.6381), (0.96, 0.8000),
+        (0.985, 0.9124), (0.992, 0.9138), (0.997, 0.9626), (1.0, 1.2600)
+    ])
+
+    init(knots: [(height: CGFloat, inset: CGFloat)]) {
+        self.knots = knots
+        // Tangents for a monotone cubic through the knots (Fritsch-Carlson),
+        // so the end never bulges past them.
+        let count = knots.count
+        let slopes = (0..<(count - 1)).map { i in
+            (knots[i + 1].inset - knots[i].inset) / (knots[i + 1].height - knots[i].height)
+        }
+        var tangents = [CGFloat](repeating: 0, count: count)
+        tangents[0] = slopes[0]
+        tangents[count - 1] = slopes[count - 2]
+        for i in 1..<(count - 1) {
+            tangents[i] = slopes[i - 1] * slopes[i] <= 0 ? 0 : (slopes[i - 1] + slopes[i]) / 2
+        }
+        for i in 0..<(count - 1) where slopes[i] != 0 {
+            let a = tangents[i] / slopes[i]
+            let b = tangents[i + 1] / slopes[i]
+            let sum = a * a + b * b
+            if sum > 9 {
+                let scale = 3 / sum.squareRoot()
+                tangents[i] = scale * a * slopes[i]
+                tangents[i + 1] = scale * b * slopes[i]
+            }
+        }
+        self.tangents = tangents
+    }
+
+    /// How far the end reaches in from its outermost point, in units of half
+    /// the stadium's height.
+    var length: CGFloat { knots.last!.inset }
+
+    /// The end's inset at `height`, interpolated between the knots.
+    func inset(at height: CGFloat) -> CGFloat {
+        let h = min(max(height, 0), 1)
+        var i = 0
+        while i < knots.count - 2 && h > knots[i + 1].height {
+            i += 1
+        }
+        let span = knots[i + 1].height - knots[i].height
+        let u = (h - knots[i].height) / span
+        let u2 = u * u
+        let u3 = u2 * u
+        return (2 * u3 - 3 * u2 + 1) * knots[i].inset
+            + (u3 - 2 * u2 + u) * span * tangents[i]
+            + (-2 * u3 + 3 * u2) * knots[i + 1].inset
+            + (u3 - u2) * span * tangents[i + 1]
+    }
+
+    /// A stadium with these ends filling `rect`. A rect too narrow for both
+    /// full ends gets proportionally smaller ones.
+    func path(in rect: NSRect) -> NSBezierPath {
+        let halfHeight = rect.height / 2
+        let scale = min(halfHeight, rect.width / 2 / length)
+        let endLength = length * scale
+        let steps = 96
+        let path = NSBezierPath()
+        path.move(to: NSPoint(x: rect.minX + endLength, y: rect.minY))
+        path.line(to: NSPoint(x: rect.maxX - endLength, y: rect.minY))
+        // Down the right end, from the top edge to the bottom edge.
+        for i in 0...steps {
+            let y = -1 + 2 * CGFloat(i) / CGFloat(steps)
+            path.line(to: NSPoint(x: rect.maxX - inset(at: abs(y)) * scale,
+                                  y: rect.midY + y * halfHeight))
+        }
+        path.line(to: NSPoint(x: rect.minX + endLength, y: rect.maxY))
+        // Up the left end.
+        for i in 0...steps {
+            let y = 1 - 2 * CGFloat(i) / CGFloat(steps)
+            path.line(to: NSPoint(x: rect.minX + inset(at: abs(y)) * scale,
+                                  y: rect.midY + y * halfHeight))
+        }
+        path.close()
+        return path
     }
 }
 

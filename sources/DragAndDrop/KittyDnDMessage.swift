@@ -46,11 +46,12 @@ enum KittyDnDMetadata {
     /// Serialize with a deterministic key order: `t` first, then the remaining
     /// keys sorted ascending. Determinism lets tests assert exact bytes.
     ///
-    /// Values are sanitized of CR/LF so the serialized output can never contain
-    /// a 0x0a/0x0d byte regardless of what a value holds. This is the security
-    /// invariant: a metadata value is only ever a number or an echoed MIME type
-    /// (neither of which legitimately contains a newline), so stripping CR/LF is
-    /// both safe and guarantees no control-input injection.
+    /// Values are sanitized of all control characters so the serialized output
+    /// can never contain a control byte regardless of what a value holds. The reply
+    /// is written to the PTY input stream. This is defense in depth: replies echo
+    /// request keys only as numbers re-serialized by `echoableIntegerValue` or
+    /// `uint32Value`, never as the program's own text, since even printable text
+    /// such as `&&cmd` would sit at the shell prompt waiting for Enter.
     static func serialize(_ metadata: [String: String]) -> String {
         var parts: [String] = []
         if let t = metadata["t"] {
@@ -62,13 +63,13 @@ enum KittyDnDMetadata {
         return parts.joined(separator: ":")
     }
 
-    /// Remove CR/LF. Used for both metadata values and the (possibly plain-text)
-    /// payload so a serialized OSC 72 message can never carry a newline.
+    /// Remove every control character. Used for both metadata values and the
+    /// (possibly plain-text) payload so a serialized OSC 72 message can never
+    /// carry a control byte that the shell would interpret as typed input. Replies
+    /// echo only numbers and fixed strings, so shell metacharacters need no
+    /// stripping here (unlike title reports, which echo program text).
     static func sanitize(_ value: String) -> String {
-        guard value.utf8.contains(where: { $0 == 0x0a || $0 == 0x0d }) else {
-            return value
-        }
-        return String(value.unicodeScalars.filter { $0 != "\n" && $0 != "\r" })
+        return (value as NSString).replacingControlCharactersWithSpace()
     }
 }
 
@@ -123,6 +124,27 @@ struct KittyDnDMessage: Equatable {
             return nil
         }
         return Int(string)
+    }
+
+    /// The value of `key` re-serialized from its number, or nil if it is absent or
+    /// not a 32-bit decimal integer (signed or unsigned, as the spec allows). Use
+    /// this, never the raw metadata string, whenever a reply echoes a request's
+    /// key: replies are written to the PTY's input, so a raw value could put
+    /// attacker-chosen text at the shell prompt.
+    func echoableIntegerValue(_ key: String) -> String? {
+        guard let string = metadata[key], let value = Int64(string),
+              value >= Int64(Int32.min), value <= Int64(UInt32.max) else {
+            return nil
+        }
+        return String(value)
+    }
+
+    /// The value of `key` if it is an unsigned 32-bit decimal integer.
+    func uint32Value(_ key: String) -> UInt32? {
+        guard let string = metadata[key] else {
+            return nil
+        }
+        return UInt32(string)
     }
 
     var isMoreChunk: Bool {

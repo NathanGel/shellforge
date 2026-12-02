@@ -56,8 +56,8 @@ allowRightMarginOverflow:(BOOL)allowRightMarginOverflow;
 - (id<VT100ScreenMarkReading>)contextMenu:(iTermTextViewContextMenuHelper *)contextMenu
                               markAtCoord:(VT100GridCoord)coord;
 
-- (iTermOffscreenCommandLine *)contextMenu:(iTermTextViewContextMenuHelper *)contextMenu
-            offscreenCommandLineForClickAt:(NSPoint)windowPoint;
+- (nullable iTermOffscreenCommandLine *)contextMenu:(iTermTextViewContextMenuHelper *)contextMenu
+                     offscreenCommandLineForClickAt:(NSPoint)windowPoint;
 
 - (NSString *)contextMenu:(iTermTextViewContextMenuHelper *)contextMenu
    workingDirectoryOnLine:(int)line;
@@ -120,6 +120,8 @@ hasOpenAnnotationInRange:(VT100GridCoordRange)coordRange;
 - (BOOL)contextMenuSessionIsFloating:(iTermTextViewContextMenuHelper *)contextMenu;
 - (BOOL)contextMenuCanDockFloatingPane:(iTermTextViewContextMenuHelper *)contextMenu;
 - (void)contextMenuDockFloatingPane:(iTermTextViewContextMenuHelper *)contextMenu;
+- (BOOL)contextMenuCanFloatPane:(iTermTextViewContextMenuHelper *)contextMenu;
+- (void)contextMenuFloatPane:(iTermTextViewContextMenuHelper *)contextMenu;
 - (void)contextMenu:(iTermTextViewContextMenuHelper *)contextMenu raiseFloatingPaneToFront:(BOOL)toFront;
 - (void)contextMenu:(iTermTextViewContextMenuHelper *)contextMenu amend:(NSMenu *)menu;
 - (NSControlStateValue)contextMenu:(iTermTextViewContextMenuHelper *)contextMenu

@@ -155,7 +155,8 @@ class KittyImageController: NSObject {
             }
             let myRange: Range<CGFloat> = rect.xRange
             let queryMin: CGFloat = CGFloat(column) * cellSize.width
-            let queryMax: CGFloat = CGFloat(column + 1) * cellSize.width
+            // Add in CGFloat: column + 1 traps for Int32.max, which a delete command can supply.
+            let queryMax: CGFloat = (CGFloat(column) + 1) * cellSize.width
             let queryRange = queryMin..<queryMax
             return myRange.overlaps(queryRange)
         }
@@ -166,7 +167,7 @@ class KittyImageController: NSObject {
             }
             let myRange = rect.yRange
             let queryMin: CGFloat = CGFloat(row) * cellSize.height
-            let queryMax: CGFloat = CGFloat(row + 1) * cellSize.height
+            let queryMax: CGFloat = (CGFloat(row) + 1) * cellSize.height
             let queryRange = queryMin..<queryMax
             return myRange.overlaps(queryRange)
         }
@@ -264,7 +265,9 @@ class KittyImageController: NSObject {
 
     static let defaultImageCacheBudget = 320 * 1024 * 1024
 
-    // Identifier -> Image
+    // Identifier -> Image. Looking an image up to display it counts as a use, so when the budget
+    // fills the images evicted are those not displayed for longest. Scans over the whole cache
+    // (allocating an identifier, finding an image by number) use peek so they don't count.
     private var _images: LRUDictionary<UInt64, Image>
     // Key under which an image transmitted without an id (i=0, addressed only by its image number I)
     // is stored. Its metadata.identifier is 0, so it cannot be its own key. Static so Placement can
@@ -273,8 +276,38 @@ class KittyImageController: NSObject {
     private var accumulator: Accumulator?
     private var placements = [Placement]()
 
+    // The most image data accepted from one transmission: decoded chunks, inflated zlib output, a
+    // file or a shared-memory object. It is the image cache budget (kitty's own storage quota is
+    // the same 320 MB), because an image whose data alone exceeds the whole budget could not be
+    // kept. Without it a program could make iTerm2 hold unbounded data: chunks are accumulated
+    // without limit and deflate expands up to about 1032:1.
+    private let maximumDataSize: Int
+    private static let dataTooLargeError = "ENOSPC:Image data exceeds the storage quota"
+
+    // The first chunk of a chunked transmission that was abandoned for exceeding maximumDataSize.
+    // Its remaining chunks are dropped, and its final chunk gets the error response.
+    private var discardedTransmission: KittyImageCommand.ImageTransmission?
+
+    // Set by reallyExecuteTransmit(_:payload:query:preDecodedData:) when the chunk it handled was
+    // the final chunk of a chunked transmission. It is that transmission's first chunk, which
+    // carries the image id, the image number and the verbosity: the protocol requires later chunks
+    // to carry only m= and, optionally, q=. The response to the final chunk is built from it.
+    // executeTransmit clears it before handling each command.
+    private var finishedChunkedTransmission: KittyImageCommand.ImageTransmission?
+
+    // Set by reallyExecuteTransmit(_:payload:query:preDecodedData:) when it has already sent the
+    // response to the command being handled. That happens when the final chunk of a chunked
+    // transmit-and-display arrives: the image is displayed with the first chunk's display keys and
+    // the response covers both. executeTransmit clears it before handling each command and sends
+    // no second response when it is set, and execute(command:) does not display the image again.
+    private var responseAlreadySent = false
+
+    // Set by inflate(data:limit:) when it stops because the output would exceed the limit.
+    private var inflateExceededLimit = false
+
     @objc override init() {
         _images = LRUDictionary<UInt64, Image>(maximumSize: Self.defaultImageCacheBudget)
+        maximumDataSize = Self.defaultImageCacheBudget
         super.init()
     }
 
@@ -282,6 +315,7 @@ class KittyImageController: NSObject {
     // pass a small budget so eviction can be exercised deterministically.
     init(imageCacheBudget: Int) {
         _images = LRUDictionary<UInt64, Image>(maximumSize: imageCacheBudget)
+        maximumDataSize = imageCacheBudget
         super.init()
     }
 
@@ -310,17 +344,16 @@ class KittyImageController: NSObject {
             DLog("execute: .transmitAndDisplay - transmit.id=\(imageTransmission.identifier) (0x\(String(imageTransmission.identifier, radix: 16))) transmit.imageNumber=\(imageTransmission.imageNumber) transmit.more=\(imageTransmission.more) transmit.medium=\(imageTransmission.medium) transmit.format=\(imageTransmission.format) transmit.compression=\(imageTransmission.compression) transmit.verbosity=\(imageTransmission.verbosity)")
             DLog("execute: .transmitAndDisplay - display.id=\(imageDisplay.identifier) (0x\(String(imageDisplay.identifier, radix: 16))) display.placement=\(imageDisplay.placement) display.createUnicodePlaceholder=\(imageDisplay.createUnicodePlaceholder) display.rows=\(imageDisplay.r) display.cols=\(imageDisplay.c) display.q=\(imageDisplay.q)")
             let hadAccumulator = (accumulator != nil)
-            let savedDisplay = accumulator?.display
-            DLog("execute: .transmitAndDisplay - hadAccumulator=\(hadAccumulator) savedDisplay=\(String(describing: savedDisplay))")
+            DLog("execute: .transmitAndDisplay - hadAccumulator=\(hadAccumulator) savedDisplay=\(String(describing: accumulator?.display))")
             let transmitResult = executeTransmit(imageTransmission, display: imageDisplay, payload: command.payload, query: false)
             DLog("execute: .transmitAndDisplay - executeTransmit returned \(transmitResult)")
             if transmitResult {
                 if (imageTransmission.more == .finalChunk) {
-                    if let savedDisplay {
-                        // If transmission was split up into multiple parts use the display commands
-                        // from the first part.
-                        DLog("execute: .transmitAndDisplay - calling executeDisplay with savedDisplay")
-                        executeDisplay(savedDisplay)
+                    if responseAlreadySent {
+                        // This was the final chunk of a chunked transmission whose first chunk was
+                        // also a transmit-and-display. reallyExecuteTransmit has already displayed
+                        // the image with the first chunk's display keys and replied.
+                        DLog("execute: .transmitAndDisplay - already displayed with the first chunk's display keys")
                     } else {
                         DLog("execute: .transmitAndDisplay - calling executeDisplay with imageDisplay")
                         executeDisplay(imageDisplay)
@@ -368,7 +401,7 @@ class KittyImageController: NSObject {
 
     private func allocateIdentifier() -> UInt32 {
         for i in 1..<UInt32.max {
-            if _images[UInt64(i)] == nil {
+            if _images.peek(UInt64(i)) == nil {
                 return i
             }
         }
@@ -403,15 +436,32 @@ class KittyImageController: NSObject {
         }
 
         DLog("executeTransmit: calling reallyExecuteTransmit with id=\(modifiedCommand.identifier) (0x\(String(modifiedCommand.identifier, radix: 16)))")
+        finishedChunkedTransmission = nil
+        responseAlreadySent = false
         let error = reallyExecuteTransmit(modifiedCommand, payload: payload, query: query)
         DLog("executeTransmit: reallyExecuteTransmit returned error=\(String(describing: error))")
-        if error != nil || display == nil {
+        if !responseAlreadySent && (error != nil || display == nil) {
             DLog("executeTransmit: calling respondToTransmit (error=\(String(describing: error)), display=\(display == nil ? "nil" : "present"))")
-            respondToTransmit(modifiedCommand, display: display, error: error)
+            respondToTransmit(responseTransmission(for: modifiedCommand), display: display, error: error)
         }
         let result = error == nil
         DLog("executeTransmit END - returning \(result)")
         return result
+    }
+
+    // Returns the transmission that the response to `command` should describe. For the final chunk of a chunked
+    // transmission, this is the first chunk, because only the first chunk carries the image id,
+    // image number and verbosity. A nonzero q= on the final chunk replaces the first chunk's
+    // verbosity. For any other command, it is the command itself.
+    private func responseTransmission(for command: KittyImageCommand.ImageTransmission) -> KittyImageCommand.ImageTransmission {
+        guard var first = finishedChunkedTransmission else {
+            return command
+        }
+        first.more = .finalChunk
+        if command.verbosity != .normal {
+            first.verbosity = command.verbosity
+        }
+        return first
     }
 
     private func reallyExecuteTransmit(_ command: KittyImageCommand.ImageTransmission,
@@ -420,6 +470,21 @@ class KittyImageController: NSObject {
                                        preDecodedData: Data? = nil) -> String? {
         DLog("reallyExecuteTransmit BEGIN - id=\(command.identifier) (0x\(String(command.identifier, radix: 16))) more=\(command.more) medium=\(command.medium) format=\(command.format) query=\(query) payloadLength=\(payload.count)")
         DLog("reallyExecuteTransmit: current accumulator state: \(accumulator == nil ? "nil" : "exists with id=\(accumulator!.transmission.identifier) (0x\(String(accumulator!.transmission.identifier, radix: 16))) decodedDataLength=\(accumulator!.decodedData.count) hasDisplay=\(accumulator!.display != nil)")")
+
+        if let discarded = discardedTransmission {
+            if discarded.identifier == 0 || command.identifier == 0 || command.identifier == discarded.identifier {
+                if command.more == .expectMore {
+                    DLog("reallyExecuteTransmit: dropping a chunk of a transmission abandoned for its size")
+                    return nil
+                }
+                discardedTransmission = nil
+                finishedChunkedTransmission = discarded
+                RLog("reallyExecuteTransmit: final chunk of a transmission abandoned for its size")
+                return Self.dataTooLargeError
+            }
+            // A different image: the abandoned transmission was never finished.
+            discardedTransmission = nil
+        }
 
         if let accumulator {
             // Validate this chunk belongs to the same image transmission.
@@ -449,6 +514,9 @@ class KittyImageController: NSObject {
                 DLog("reallyExecuteTransmit: falling through to process as new single-chunk transmission")
                 // Fall through to process as a new single-chunk transmission
             } else {
+                if command.more == .finalChunk {
+                    finishedChunkedTransmission = accumulator.transmission
+                }
                 // Decode this chunk's base64 and append to accumulated data.
                 // This allows senders to base64-encode each chunk independently
                 // (which may include padding in non-final chunks).
@@ -458,6 +526,14 @@ class KittyImageController: NSObject {
                     return "EINVAL:could not decode payload chunk"
                 }
 
+                if accumulator.decodedData.count + chunkData.count > maximumDataSize {
+                    RLog("reallyExecuteTransmit: abandoning chunked transmission id=\(accumulator.transmission.identifier): \(accumulator.decodedData.count) + \(chunkData.count) bytes exceeds \(maximumDataSize)")
+                    self.accumulator = nil
+                    if command.more == .expectMore {
+                        discardedTransmission = accumulator.transmission
+                    }
+                    return Self.dataTooLargeError
+                }
                 if command.more == .expectMore {
                     DLog("reallyExecuteTransmit: appending decoded chunk to accumulator (chunkBytes=\(chunkData.count), new total bytes=\(accumulator.decodedData.count + chunkData.count))")
                     self.accumulator?.decodedData += chunkData
@@ -492,16 +568,19 @@ class KittyImageController: NSObject {
                         if displayError != nil {
                             // Return display error as the overall error
                             DLog("reallyExecuteTransmit: executeDisplay returned error=\(String(describing: displayError))")
-                            respondToTransmit(modifiedCommand, display: display, error: displayError)
+                            respondToTransmit(responseTransmission(for: command), display: display, error: displayError)
+                            responseAlreadySent = true
                             return displayError
                         }
                         // Send the combined response for successful transmit+display
                         DLog("reallyExecuteTransmit: executeDisplay succeeded, sending response")
-                        respondToTransmit(modifiedCommand, display: display, error: nil)
+                        respondToTransmit(responseTransmission(for: command), display: display, error: nil)
+                        responseAlreadySent = true
                     } else {
                         let error = "ENOENT:Image not found after transmission"
                         RLog("reallyExecuteTransmit: ERROR - image not found for key=\(imageKey) (id=\(modifiedCommand.identifier)) after transmission")
-                        respondToTransmit(modifiedCommand, display: display, error: error)
+                        respondToTransmit(responseTransmission(for: command), display: display, error: error)
+                        responseAlreadySent = true
                         return error
                     }
                 }
@@ -550,7 +629,7 @@ class KittyImageController: NSObject {
             if command.compression == .zlib {
                 guard let decompressed = inflate(data: preDecodedData) else {
                     DLog("executeTransmitDirect: ERROR - could not decompress pre-decoded data (length=\(preDecodedData.count))")
-                    return "could not decompress payload"
+                    return inflateExceededLimit ? Self.dataTooLargeError : "could not decompress payload"
                 }
                 data = decompressed
             } else {
@@ -558,9 +637,10 @@ class KittyImageController: NSObject {
             }
         } else {
             // Single-chunk transmission: decode base64 (and decompress if needed)
+            inflateExceededLimit = false
             guard let decoded = decodeDirectTransmission(command, payload: payload) else {
                 DLog("executeTransmitDirect: ERROR - could not decode payload (payloadLength=\(payload.count), compression=\(command.compression))")
-                return "could not decode payload"
+                return inflateExceededLimit ? Self.dataTooLargeError : "could not decode payload"
             }
             data = decoded
         }
@@ -686,8 +766,17 @@ class KittyImageController: NSObject {
         }
 
         let bytesPerPixel = 4
-        let bytesPerRow = Int(clamping: width) * bytesPerPixel
-        let unpaddedBytes = Int(clamping: bpp) * Int(clamping: width) * Int(clamping: height)
+        // The dimensions come from the program's s and v keys. A product that does not fit in an
+        // Int would trap, and no payload could hold that many bytes anyway.
+        guard let widthInt = Int(exactly: width),
+              let heightInt = Int(exactly: height),
+              case let (bytesPerRow, rowOverflow) = widthInt.multipliedReportingOverflow(by: bytesPerPixel),
+              case let (pixels, pixelsOverflow) = widthInt.multipliedReportingOverflow(by: heightInt),
+              case let (unpaddedBytes, bytesOverflow) = pixels.multipliedReportingOverflow(by: Int(bpp)),
+              !rowOverflow && !pixelsOverflow && !bytesOverflow else {
+            DLog("image(data:bpp:width:height:): FAILED - dimensions too large (bpp=\(bpp) width=\(width) height=\(height))")
+            return nil
+        }
 
         guard rawData.count >= unpaddedBytes else {
             DLog("image(data:bpp:width:height:): FAILED - data too short: have \(rawData.count) bytes, need \(unpaddedBytes) bytes (bpp=\(bpp) * width=\(width) * height=\(height))")
@@ -712,8 +801,8 @@ class KittyImageController: NSObject {
         }
 
         let cgImage = CGImage(
-            width: Int(clamping: width),
-            height: Int(clamping: height),
+            width: widthInt,
+            height: heightInt,
             bitsPerComponent: 8,
             bitsPerPixel: bytesPerPixel * 8,
             bytesPerRow: bytesPerRow,
@@ -729,7 +818,7 @@ class KittyImageController: NSObject {
             return nil
         }
 
-        let nsimage = NSImage(cgImage: cgImage, size: NSSize(width: Int(width), height: Int(height)))
+        let nsimage = NSImage(cgImage: cgImage, size: NSSize(width: widthInt, height: heightInt))
         DLog("image(data:bpp:width:height:): success - created image \(width)x\(height)")
         return iTermImage(nativeImage: nsimage)
     }
@@ -752,55 +841,74 @@ class KittyImageController: NSObject {
     }
 
     func inflate(data compressedData: Data) -> Data? {
-        DLog("inflate: compressedDataLength=\(compressedData.count)")
-        var z = z_stream()
-        z.zalloc = nil
-        z.zfree = nil
-        z.opaque = nil
-        z.avail_in = uInt(compressedData.count)
-        compressedData.withUnsafeBytes { (ptr: UnsafeRawBufferPointer) in
-            z.next_in = UnsafeMutablePointer<Bytef>(mutating: ptr.bindMemory(to: Bytef.self).baseAddress)
-        }
+        return inflate(data: compressedData, limit: maximumDataSize)
+    }
 
-        // Initial buffer allocation
-        var decompressedData = Data()
-        let bufferSize = 16384
-        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
-        defer {
-            buffer.deallocate()
-        }
-
-        // Initialize the zlib stream
-        let initResult = inflateInit_(&z, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))
-        if initResult != Z_OK {
-            DLog("inflate: FAILED inflateInit - result=\(initResult)")
+    // Returns nil if the data is not a complete zlib stream, or if its output would exceed
+    // `limit` bytes (then inflateExceededLimit is set).
+    private func inflate(data compressedData: Data, limit: Int) -> Data? {
+        DLog("inflate: compressedDataLength=\(compressedData.count) limit=\(limit)")
+        inflateExceededLimit = false
+        guard !compressedData.isEmpty, compressedData.count <= Int(uInt.max) else {
+            DLog("inflate: FAILED - input length \(compressedData.count) is empty or too long")
             return nil
         }
+        // zlib keeps a pointer into the input for the whole decompression, so all of it happens
+        // inside withUnsafeBytes: the pointer is not valid once the closure returns.
+        return compressedData.withUnsafeBytes { (input: UnsafeRawBufferPointer) -> Data? in
+            var z = z_stream()
+            z.zalloc = nil
+            z.zfree = nil
+            z.opaque = nil
+            z.next_in = UnsafeMutablePointer<Bytef>(mutating: input.bindMemory(to: Bytef.self).baseAddress)
+            z.avail_in = uInt(input.count)
 
-        // Decompress the data
-        var result: Int32
-        repeat {
-            z.next_out = buffer
-            z.avail_out = uInt(bufferSize)
-
-            result = zlib.inflate(&z, Z_NO_FLUSH)
-
-            if result == Z_STREAM_ERROR || result == Z_DATA_ERROR || result == Z_MEM_ERROR {
-                DLog("inflate: FAILED during decompression - result=\(result) (Z_STREAM_ERROR=\(Z_STREAM_ERROR), Z_DATA_ERROR=\(Z_DATA_ERROR), Z_MEM_ERROR=\(Z_MEM_ERROR))")
-                inflateEnd(&z)
+            let initResult = inflateInit_(&z, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))
+            if initResult != Z_OK {
+                DLog("inflate: FAILED inflateInit - result=\(initResult)")
                 return nil
             }
+            defer {
+                inflateEnd(&z)
+            }
 
-            let bytesDecompressed = bufferSize - Int(z.avail_out)
-            decompressedData.append(buffer, count: bytesDecompressed)
+            var decompressedData = Data()
+            let bufferSize = 16384
+            let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
+            defer {
+                buffer.deallocate()
+            }
 
-        } while result != Z_STREAM_END
-
-        // Clean up
-        inflateEnd(&z)
-
-        DLog("inflate: success - decompressedLength=\(decompressedData.count)")
-        return decompressedData
+            while true {
+                z.next_out = buffer
+                z.avail_out = uInt(bufferSize)
+                let result = zlib.inflate(&z, Z_NO_FLUSH)
+                switch result {
+                case Z_OK, Z_STREAM_END:
+                    let bytesDecompressed = bufferSize - Int(z.avail_out)
+                    if decompressedData.count + bytesDecompressed > limit {
+                        RLog("inflate: FAILED - output exceeds \(limit) bytes")
+                        inflateExceededLimit = true
+                        return nil
+                    }
+                    decompressedData.append(buffer, count: bytesDecompressed)
+                    if result == Z_STREAM_END {
+                        DLog("inflate: success - decompressedLength=\(decompressedData.count)")
+                        return decompressedData
+                    }
+                case Z_BUF_ERROR:
+                    // No progress was possible. The output buffer is always empty here, so the
+                    // input ran out before the stream ended: it was truncated. Calling again
+                    // would return Z_BUF_ERROR forever.
+                    DLog("inflate: FAILED - stream truncated (avail_in=\(z.avail_in))")
+                    return nil
+                default:
+                    // Z_NEED_DICT, Z_STREAM_ERROR, Z_DATA_ERROR, Z_MEM_ERROR: not a usable stream.
+                    DLog("inflate: FAILED during decompression - result=\(result)")
+                    return nil
+                }
+            }
+        }
     }
 
     private func decompressAndDecode(_ payload: String) -> Data? {
@@ -835,9 +943,17 @@ class KittyImageController: NSObject {
                              payload: String,
                              query: Bool) -> String? {
         DLog("executeTransmitFile: id=\(command.identifier) (0x\(String(command.identifier, radix: 16))) payloadLength=\(payload.count)")
-        let fileURL = URL(fileURLWithPath: payload.base64Decoded ?? "").resolvingSymlinksInPath().standardizedFileURL.absoluteURL
+        let fileURL = Self.resolvedFileTransmissionURL(payload.base64Decoded ?? "")
         DLog("executeTransmitFile: fileURL=\(fileURL.path)")
         return handle(command: command, fileURL: fileURL, query: query)
+    }
+
+    // Resolves the path named by a t=f command: symlinks are followed and "." and ".." removed.
+    // For a path that exists this also gives each component the case it has on disk and
+    // removes a leading /private (so /private/etc/hosts and /tmp/../etc/hosts both become
+    // /etc/hosts).
+    static func resolvedFileTransmissionURL(_ path: String) -> URL {
+        return URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.absoluteURL
     }
 
     func executeTransmitTemporaryFile(_ command: KittyImageCommand.ImageTransmission,
@@ -855,41 +971,78 @@ class KittyImageController: NSObject {
             RLog("executeTransmitTemporaryFile: ERROR - bad filename (missing tty-graphics-protocol)")
             return "EBADF:Bad filename"
         }
-        defer {
-            try? FileManager.default.removeItem(at: fileURL)
+        // Read through a descriptor opened without following a symlink, check that it is a regular
+        // file, and only then delete it. Deleting by path before checking would remove a
+        // directory with a matching name, recursively.
+        let fd = open(fileURL.path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else {
+            RLog("executeTransmitTemporaryFile: ERROR - could not open: \(String(cString: strerror(errno)))")
+            return "EBADF:Could not open file"
         }
-        return handle(command: command, fileURL: fileURL, query: query)
+        defer {
+            close(fd)
+        }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            RLog("executeTransmitTemporaryFile: ERROR - not a regular file")
+            return "EBADF:Not a file"
+        }
+        // It is a regular file transmitted for us to consume, so it is deleted whatever happens
+        // next. unlink never removes a directory.
+        unlink(fileURL.path)
+        guard Int64(st.st_size) <= Int64(maximumDataSize) else {
+            RLog("executeTransmitTemporaryFile: ERROR - file is \(st.st_size) bytes, more than \(maximumDataSize)")
+            return Self.dataTooLargeError
+        }
+        guard let content = try? FileHandle(fileDescriptor: fd, closeOnDealloc: false).readToEnd() else {
+            RLog("executeTransmitTemporaryFile: ERROR - read failed")
+            return "EBADF:Could not read file"
+        }
+        return handle(command: command, data: content, query: query)
     }
 
     private func filenameIsSafe(fileURL: URL) -> Bool {
-        let path = fileURL.path
-
-        // Sensitive directories - block the directory itself and anything inside it.
-        // The path has already been canonicalized via resolvingSymlinksInPath().standardizedFileURL
-        // so we don't need to worry about /usr/../dev or //dev tricks.
-        let sensitiveDirs = [
-            "/dev",
-            "/System",
-            "/private/var/db",
-            "/private/etc",
-            "/private/var/root",
-            "/Library/Keychains"
-        ]
-
-        for dir in sensitiveDirs {
-            // Block /dev, /dev/, and /dev/anything but not /developer
-            if path == dir || path.hasPrefix(dir + "/") {
-                return false
-            }
-        }
-
-        // .ssh can appear anywhere in user home directories (e.g., /Users/foo/.ssh/)
-        if path.contains("/.ssh/") || path.hasSuffix("/.ssh") {
-            return false
-        }
-
-        return true
+        return !Self.fileTransmissionPathIsDenied(fileURL.path)
     }
+
+    // Directories that t=f refuses to read from, with everything inside them. Written as
+    // resolvedFileTransmissionURL spells them, without /private.
+    private static let deniedFileTransmissionDirectories: [[String]] = [
+        ["dev"],
+        ["system"],
+        ["var", "db"],
+        ["etc"],
+        ["var", "root"],
+        ["library", "keychains"],
+    ]
+
+    // Whether a t=f path, already resolved by resolvedFileTransmissionURL, lies in a part of the
+    // filesystem that file transmission refuses to read. Static so tests can pass paths as data.
+    //
+    // Resolution removes "." and "..", follows symlinks, gives an existing path the case it has on
+    // disk and removes a leading /private. This check also accepts the other spellings a path
+    // can have on macOS so that it does not depend on that: it compares whole components (so
+    // /etcetera is not /etc), ignores empty and "." components, ignores case (the startup volume
+    // is case-insensitive), and treats /private/etc, /private/var and /private/tmp as /etc, /var
+    // and /tmp, which are symlinks to them.
+    static func fileTransmissionPathIsDenied(_ path: String) -> Bool {
+        var components = path.lowercased().split(separator: "/").map(String.init).filter { $0 != "." }
+        if components.count > 1 && components[0] == "private" && ["etc", "var", "tmp"].contains(components[1]) {
+            components.removeFirst()
+        }
+        for dir in deniedFileTransmissionDirectories where components.starts(with: dir) {
+            return true
+        }
+        // .ssh can appear anywhere in user home directories (e.g., /Users/foo/.ssh/)
+        return components.contains(".ssh")
+    }
+
+    // The kitty specification: “all failures to read an image file, be it because the file does
+    // not exist, is not readable, is not a regular file, lies in a sensitive location or is
+    // smaller than the client claimed, must be reported with a single, identical, error
+    // response.” Otherwise a program, perhaps on a remote host, could learn which paths exist.
+    // The real reason goes to the log only.
+    private static let fileReadFailedError = "EBADF:Failed to read image file"
 
     private func handle(command: KittyImageCommand.ImageTransmission,
                         fileURL: URL,
@@ -899,19 +1052,32 @@ class KittyImageController: NSObject {
             let values = try fileURL.resourceValues(forKeys: [.isRegularFileKey])
             guard values.isRegularFile == true else {
                 DLog("handle(fileURL): ERROR - not a regular file")
-                return "EBADF:Not a file"
+                return Self.fileReadFailedError
             }
             guard filenameIsSafe(fileURL: fileURL) else {
                 RLog("handle(fileURL): ERROR - unsafe filename")
-                return "EBADF:Invalid path"
+                return Self.fileReadFailedError
+            }
+            if let size = try fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+               size > maximumDataSize {
+                RLog("handle(fileURL): ERROR - file is \(size) bytes, more than \(maximumDataSize)")
+                return Self.fileReadFailedError
             }
             let content = try Data(contentsOf: fileURL)
             DLog("handle(fileURL): read \(content.count) bytes from file")
-            return handle(command: command, data: content, query: query)
+            if let error = handle(command: command, data: content, query: query) {
+                RLog("handle(fileURL): ERROR - \(error)")
+                return Self.fileReadFailedError
+            }
+            return nil
         } catch {
             RLog("handle(fileURL): ERROR - \(error.localizedDescription)")
-            return "EBADF:\(error.localizedDescription)"
+            return Self.fileReadFailedError
         }
+    }
+
+    private enum SharedMemoryError: Error {
+        case tooLarge
     }
 
     func executeTransmitSharedMemory(_ command: KittyImageCommand.ImageTransmission,
@@ -927,9 +1093,14 @@ class KittyImageController: NSObject {
             let data = try readPOSIXSharedMemory(named: name)
             DLog("executeTransmitSharedMemory: read \(data.count) bytes from shared memory")
             return handle(command: command, data: data, query: query)
+        } catch SharedMemoryError.tooLarge {
+            RLog("executeTransmitSharedMemory: ERROR - object is larger than \(maximumDataSize) bytes")
+            return Self.dataTooLargeError
         } catch {
+            // The reply is written to the PTY's input, so it must never contain error text,
+            // which can quote attacker-chosen names. The real reason goes to the log only.
             RLog("executeTransmitSharedMemory: ERROR - \(error.localizedDescription)")
-            return "EBADF:\(error.localizedDescription)"
+            return "EBADF:Failed to read shared memory"
         }
     }
 
@@ -960,6 +1131,11 @@ class KittyImageController: NSObject {
         }
 
         let size = Int(st.st_size)
+        if size > maximumDataSize {
+            _ = shm_unlink(name)
+            unlinkDone = true
+            throw SharedMemoryError.tooLarge
+        }
         if size == 0 {
             _ = shm_unlink(name)
             unlinkDone = true
@@ -985,6 +1161,18 @@ class KittyImageController: NSObject {
 
         return data
     }
+    // Removes control characters from a free-text status/error message before it
+    // is embedded in a Kitty graphics protocol response. The response is written
+    // to the PTY's input stream, so any attacker-influenced message (notably
+    // error strings derived from NSError.localizedDescription, which can contain
+    // a literal newline when the offending file path does) must not carry a
+    // control character: a raw newline would be delivered to the shell as if
+    // typed, allowing command injection. Error strings are fixed text, so
+    // stripping shell metacharacters as title reports do is unnecessary here.
+    private static func sanitizedResponseMessage(_ string: String) -> String {
+        return (string as NSString).replacingControlCharactersWithSpace()
+    }
+
     func respondToTransmit(_ imageTransmission: KittyImageCommand.ImageTransmission,
                             display: KittyImageCommand.ImageDisplay?,
                             error: String?) {
@@ -1003,7 +1191,7 @@ class KittyImageController: NSObject {
             args.append("p=\(p)")
         }
         let semi = args.isEmpty ? "" : ";"
-        let payload = args.joined(separator: ",") + semi + (error ?? "OK")
+        let payload = args.joined(separator: ",") + semi + (error.map { Self.sanitizedResponseMessage($0) } ?? "OK")
         let message = "\u{1B}_G\(payload)\u{1B}\\"
 
         switch imageTransmission.verbosity {
@@ -1038,12 +1226,40 @@ class KittyImageController: NSObject {
                 DLog("executeDisplay: executeDisplay(command, image:) returned error=\(String(describing: displayError))")
                 respondToDisplay(error: displayError,
                                  identifier: command.identifier,
+                                 imageNumber: 0,
                                  placement: command.placement,
                                  q: command.q)
             } else {
                 RLog("executeDisplay: NO IMAGE FOUND for identifier=\(command.identifier) (0x\(String(command.identifier, radix: 16))) - available keys: \(_images.keys.map { "0x\(String($0, radix: 16))" })")
-                respondToDisplay(error: "ENOENT:Put command refers to non-existent image with id: \(command.identifier) and number: 0",
+                respondToDisplay(error: "ENOENT:Put command refers to non-existent image",
                                  identifier: command.identifier,
+                                 imageNumber: 0,
+                                 placement: command.placement,
+                                 q: command.q)
+            }
+        } else if command.number != 0 {
+            // The image is named by its number (I=). Several images can have the same number, and the
+            // newest of them is meant. An image sent with a number and no id was given an id when it
+            // was transmitted, and the reply names that id so the program can learn it.
+            let newestKey = _images.keys.filter {
+                _images.peek($0)?.metadata.imageNumber == command.number
+            }.max { lhs, rhs in
+                _images.peek(lhs)!.sequence < _images.peek(rhs)!.sequence
+            }
+            if let newestKey, let image = _images[newestKey] {
+                DLog("executeDisplay: found image for number=\(command.number) under key=0x\(String(newestKey, radix: 16))")
+                let displayError = executeDisplay(command, image: image)
+                DLog("executeDisplay: executeDisplay(command, image:) returned error=\(String(describing: displayError))")
+                respondToDisplay(error: displayError,
+                                 identifier: image.metadata.identifier,
+                                 imageNumber: command.number,
+                                 placement: command.placement,
+                                 q: command.q)
+            } else {
+                RLog("executeDisplay: NO IMAGE FOUND for number=\(command.number)")
+                respondToDisplay(error: "ENOENT:Put command refers to non-existent image",
+                                 identifier: 0,
+                                 imageNumber: command.number,
                                  placement: command.placement,
                                  q: command.q)
             }
@@ -1053,6 +1269,7 @@ class KittyImageController: NSObject {
             DLog("executeDisplay: executeDisplay(command, image:) returned error=\(String(describing: displayError))")
             respondToDisplay(error: displayError,
                              identifier: command.identifier,
+                             imageNumber: 0,
                              placement: command.placement,
                              q: command.q)
         } else {
@@ -1215,8 +1432,8 @@ class KittyImageController: NSObject {
         return true
     }
 
-    private func respondToDisplay(error: String?, identifier: UInt32, placement: UInt32, q: UInt32) {
-        DLog("respondToDisplay: identifier=\(identifier) (0x\(String(identifier, radix: 16))) placement=\(placement) q=\(q) error=\(String(describing: error))")
+    private func respondToDisplay(error: String?, identifier: UInt32, imageNumber: UInt32, placement: UInt32, q: UInt32) {
+        DLog("respondToDisplay: identifier=\(identifier) (0x\(String(identifier, radix: 16))) imageNumber=\(imageNumber) placement=\(placement) q=\(q) error=\(String(describing: error))")
         if q == 2 {
             DLog("respondToDisplay: q=2 (quiet), NOT sending response (error would have been: \(String(describing: error)))")
             return
@@ -1225,21 +1442,15 @@ class KittyImageController: NSObject {
             DLog("respondToDisplay: q=1 and no error, NOT sending response")
             return
         }
-        let parameters = {
-            let dict = ["i": identifier, "p": placement]
-            return dict.keys.compactMap { key in
-                guard let value = dict[key] else {
-                    return nil
-                }
-                if value == 0 {
-                    return nil
-                }
-                return "\(key)=\(value)"
-            }.joined(separator: ",")
-        }()
+        // The keys are written in a fixed order, i then I then p, and a key whose value is 0 is left
+        // out, as kitty does.
+        let keys: [(String, UInt32)] = [("i", identifier), ("I", imageNumber), ("p", placement)]
+        let parameters = keys.compactMap { key, value in
+            value == 0 ? nil : "\(key)=\(value)"
+        }.joined(separator: ",")
         let pre = "\u{1B}_G"
         let post = "\u{1B}\\"
-        let errorOrOK = error ?? "OK"
+        let errorOrOK = error.map { Self.sanitizedResponseMessage($0) } ?? "OK"
         let message =
             if parameters.isEmpty {
                 errorOrOK
@@ -1319,10 +1530,10 @@ class KittyImageController: NSObject {
             // specify a p key for the placement id as well, then only the placement with the 
             // specified number and placement id will be deleted.
             let candidates = _images.keys.filter {
-                _images[$0]?.metadata.imageNumber == command.I
+                _images.peek($0)?.metadata.imageNumber == command.I
             }
             let identifier = candidates.max { lhs, rhs in
-                _images[lhs]!.sequence < _images[rhs]!.sequence
+                _images.peek(lhs)!.sequence < _images.peek(rhs)!.sequence
             }
             if let identifier {
                 if command.placementId == 0 {
@@ -1360,8 +1571,9 @@ class KittyImageController: NSObject {
             // Delete all placements that intersect a specific cell having a specific z-index. 
             // The cell and z-index is specified using the x, y and z keys.
             let offset = delegate.kittyImageControllerScreenAbsLine()
-            let coord = VT100GridAbsCoord(x: Int32(clamping: command.x),
-                                          y: Int64(command.y) + offset)
+            // Like d=p, x and y are cursor positions, so x=1,y=1 is the top-left cell.
+            let coord = VT100GridAbsCoord(x: Int32(clamping: command.x) - 1,
+                                          y: Int64(command.y) - 1 + offset)
             let cellSize = delegate.kittyImageControllerCellSize()
 
             removePlacements { placement in
@@ -1454,7 +1666,7 @@ class KittyImageController: NSObject {
     // deleting the image from the cache, since it reads the current occupant.
     private func matchesImage(underKey key: UInt64) -> (Placement) -> Bool {
         if key == Self.lastImageKey {
-            let uniqueId = _images[key]?.uniqueId
+            let uniqueId = _images.peek(key)?.uniqueId
             return { $0.image.uniqueId == uniqueId }
         }
         return { $0.imageKey == key }

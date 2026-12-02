@@ -16,7 +16,6 @@ NAME=$(shell echo $(VERSION) | sed -e "s/\\./_/g")
 HOMEBREW_PREFIX ?= $(shell brew --prefix 2>/dev/null || echo /opt/homebrew)
 CMAKE ?= $(HOMEBREW_PREFIX)/bin/cmake
 PKG_CONFIG ?= $(HOMEBREW_PREFIX)/bin/pkg-config
-RUSTUP ?= $(shell PATH="$(ORIG_PATH):$(HOME)/.cargo/bin" which rustup 2>/dev/null)
 DEPLOYMENT_TARGET=13.0
 
 # Build product directory: defaults to xcodebuild's SYMROOT.
@@ -56,13 +55,6 @@ ifdef UNIVERSAL
   CMAKE_ARCHS = x86_64;arm64
 else
   CMAKE_ARCHS = $(NATIVE_ARCH)
-endif
-
-# Rust target triple for the native architecture.
-ifeq ($(NATIVE_ARCH),arm64)
-  RUST_NATIVE_TARGET = aarch64-apple-darwin
-else
-  RUST_NATIVE_TARGET = x86_64-apple-darwin
 endif
 
 .PHONY: clean all backup-old-iterm restart setup dangerous-setup _setup-main help doctor companion-bump-build companion-bump-build-upload
@@ -216,15 +208,6 @@ _setup-main:
 	else \
 		sudo PATH="$(ORIG_PATH)" xcodebuild -license accept 2>/dev/null || true; \
 	fi
-	@if [ -z "$(RUSTUP)" ]; then \
-		echo "rustup is not installed."; \
-		if [ "$(SKIP_CONFIRM)" != "1" ]; then \
-			printf "Install rustup via 'curl https://sh.rustup.rs | sh'? [y/N] "; \
-			read ans </dev/tty; case "$$ans" in [yY]) ;; *) echo "Aborted."; exit 1;; esac; \
-		fi; \
-		curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y; \
-		export PATH="$$HOME/.cargo/bin:$$PATH"; \
-	fi
 	@test -f plists/iTerm2.plist || cp plists/dev-iTerm2.plist plists/iTerm2.plist
 	@PATH="$(ORIG_PATH)" brew list cmake >/dev/null 2>&1 || PATH="$(ORIG_PATH)" brew install cmake
 	@PATH="$(ORIG_PATH)" brew list pkg-config >/dev/null 2>&1 || PATH="$(ORIG_PATH)" brew install pkg-config
@@ -257,9 +240,6 @@ _setup-main:
 		fi; \
 	fi
 	@$(HOMEBREW_PREFIX)/bin/python3 -c "import objc" 2>/dev/null || $(HOMEBREW_PREFIX)/bin/pip3 install --break-system-packages pyobjc
-	@PATH="$(ORIG_PATH):$$HOME/.cargo/bin" command -v cbindgen >/dev/null || $(or $(RUSTUP),$$HOME/.cargo/bin/rustup) run stable cargo install cbindgen
-	# Note: this installs arm tooling as well
-	$(or $(RUSTUP),$$HOME/.cargo/bin/rustup) target add x86_64-apple-darwin
 	git submodule update --init --recursive
 	PATH="$(ORIG_PATH)" xcodebuild -downloadComponent MetalToolchain || \
 		echo "WARNING: Metal Toolchain download failed. You can retry later with: xcodebuild -downloadComponent MetalToolchain"
@@ -283,8 +263,6 @@ doctor:
 		elif echo "$$ver" | grep -q "^Python 3"; then echo "$$ver"; \
 		else echo "$$ver (WARNING: needs Python 3)"; fi
 	@printf "  %-18s" "pyobjc:"; ($(HOMEBREW_PREFIX)/bin/python3 -c "import objc; print('installed')" 2>/dev/null) || echo "NOT FOUND"
-	@printf "  %-18s" "rustup:"; (PATH="$(ORIG_PATH):$(HOME)/.cargo/bin" rustup --version 2>/dev/null) || echo "NOT FOUND"
-	@printf "  %-18s" "cbindgen:"; (PATH="$(ORIG_PATH):$(HOME)/.cargo/bin" cbindgen --version 2>/dev/null) || echo "NOT FOUND"
 	@printf "  %-18s" "sf-symbols:"; (PATH="$(ORIG_PATH)" brew list --cask sf-symbols >/dev/null 2>&1 && echo "installed") || echo "NOT FOUND"
 
 TAGS:
@@ -309,7 +287,9 @@ Development Beta Deployment Nightly: ingest-catalogs
 
 # Enable the repo's git hooks (tracked in tools/git-hooks). The pre-commit hook
 # blocks committing a newly-added string in xcstrings/Localizable.xcstrings that
-# isn't translated into every language the catalog uses. Run once per clone.
+# isn't translated into every language the catalog uses, and an added or changed
+# @synchronized whose lock is not self, a class object, or ITNonnilLock(...)
+# (tools/check_nonnil_locks.py). Run once per clone.
 .PHONY: install-hooks
 install-hooks:
 	git config core.hooksPath tools/git-hooks
@@ -365,6 +345,11 @@ run: Development
 # since macOS kills a signed app that is exec'd directly.
 run-deployment: ingest-catalogs
 	cp plists/dev-iTerm2.plist plists/iTerm2.plist
+	xcodebuild -scheme iTerm2 -configuration Deployment -destination 'platform=macOS' -skipPackagePluginValidation $(ARCH_FLAGS) SYMROOT="$(BUILD_DIR)" OBJROOT="$(call intermediates,Deployment)" ENABLE_ADDRESS_SANITIZER=NO
+	open -W -n "$(BUILD_DIR)/Deployment/iTerm2.app" --args -suite $(SUITE) $(if $(LANGUAGE),-AppleLanguages '($(LANGUAGE))')
+
+run-deployment-release: ingest-catalogs
+	cp plists/release-iTerm2.plist plists/iTerm2.plist
 	xcodebuild -scheme iTerm2 -configuration Deployment -destination 'platform=macOS' -skipPackagePluginValidation $(ARCH_FLAGS) SYMROOT="$(BUILD_DIR)" OBJROOT="$(call intermediates,Deployment)" ENABLE_ADDRESS_SANITIZER=NO
 	open -W -n "$(BUILD_DIR)/Deployment/iTerm2.app" --args -suite $(SUITE) $(if $(LANGUAGE),-AppleLanguages '($(LANGUAGE))')
 
@@ -554,7 +539,7 @@ fatopenssl: force
 	cd submodules/openssl/ && lipo -create -output libssl.a build-x86/libssl.a build-arm/libssl.a
 	cd submodules/openssl; rm -rf build-fat; mkdir build-fat; mkdir build-fat/lib; cp -R include/ build-fat/include/
 	cp submodules/openssl/libcrypto.a submodules/openssl/libssl.a submodules/NMSSH/NMSSH-OSX/Libraries/lib
-	cp submodules/openssl/*a submodules/openssl/build-fat/lib
+	cp submodules/openssl/*.a submodules/openssl/build-fat/lib
 else
 fatopenssl: force
 	echo Begin building openssl for $(NATIVE_ARCH)
@@ -618,17 +603,6 @@ NMSSH: force fatlibssh2
 paranoid-NMSSH: force
 	/usr/bin/sandbox-exec -f deps.sb $(MAKE) BUILD_DIR="$(BUILD_DIR)" NMSSH
 
-ifdef UNIVERSAL
-librailroad_dsl: force
-	$(RUSTUP) target add x86_64-apple-darwin
-	$(RUSTUP) target add aarch64-apple-darwin
-	cd submodules/railroad_dsl && MACOSX_DEPLOYMENT_TARGET=$(DEPLOYMENT_TARGET) $(RUSTUP) run stable cargo build --release --target aarch64-apple-darwin && MACOSX_DEPLOYMENT_TARGET=$(DEPLOYMENT_TARGET) $(RUSTUP) run stable cargo build --release --target x86_64-apple-darwin && lipo -create target/aarch64-apple-darwin/release/librailroad_dsl.dylib target/x86_64-apple-darwin/release/librailroad_dsl.dylib -output ../../ThirdParty/librailroad_dsl/lib/librailroad_dsl.dylib && cp include/railroad_dsl.h ../../ThirdParty/librailroad_dsl/include && install_name_tool -id @rpath/librailroad_dsl.dylib ../../ThirdParty/librailroad_dsl/lib/librailroad_dsl.dylib
-else
-librailroad_dsl: force
-	$(RUSTUP) target add $(RUST_NATIVE_TARGET)
-	cd submodules/railroad_dsl && MACOSX_DEPLOYMENT_TARGET=$(DEPLOYMENT_TARGET) $(RUSTUP) run stable cargo build --release --target $(RUST_NATIVE_TARGET) && cp target/$(RUST_NATIVE_TARGET)/release/librailroad_dsl.dylib ../../ThirdParty/librailroad_dsl/lib/librailroad_dsl.dylib && cp include/railroad_dsl.h ../../ThirdParty/librailroad_dsl/include && install_name_tool -id @rpath/librailroad_dsl.dylib ../../ThirdParty/librailroad_dsl/lib/librailroad_dsl.dylib
-endif
-
 pwmadapters: force
 	cd pwmplugin/ && UNIVERSAL=$(UNIVERSAL) ./build.sh
 
@@ -668,16 +642,18 @@ cc-status: force
 
 libgit2: force
 	mkdir -p submodules/libgit2/build
-	PATH=/usr/local/bin:${PATH} cd submodules/libgit2/build && ${CMAKE} -DBUILD_CLAR=OFF -DCMAKE_IGNORE_PREFIX_PATH=/opt/homebrew -DBUILD_SHARED_LIBS=OFF -DCMAKE_OSX_ARCHITECTURES="$(CMAKE_ARCHS)" -DCMAKE_OSX_DEPLOYMENT_TARGET="$(DEPLOYMENT_TARGET)" -DCMAKE_INSTALL_PREFIX=../../../ThirdParty/libgit2 -DUSE_SSH=OFF -DUSE_ICONV=OFF ..
+	PATH=/usr/local/bin:${PATH} cd submodules/libgit2/build && ${CMAKE} -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF -DBUILD_CLI=OFF -DUSE_HTTPS=SecureTransport -DCMAKE_IGNORE_PREFIX_PATH=/opt/homebrew -DBUILD_SHARED_LIBS=OFF -DCMAKE_OSX_ARCHITECTURES="$(CMAKE_ARCHS)" -DCMAKE_OSX_DEPLOYMENT_TARGET="$(DEPLOYMENT_TARGET)" -DCMAKE_INSTALL_PREFIX=../../../ThirdParty/libgit2 -DUSE_SSH=OFF -DUSE_ICONV=OFF ..
 	PATH=/usr/local/bin:${PATH} cd submodules/libgit2/build && ${CMAKE} --build . --target install --parallel "$$(sysctl -n hw.ncpu)"
+	rm -rf ThirdParty/libgit2/lib/cmake
 
 sparkle: force
 	rm -rf ThirdParty/Sparkle.framework
 	cd submodules/Sparkle && xcodebuild -scheme Sparkle -configuration Release 'CONFIGURATION_BUILD_DIR=$$(SRCROOT)/Build/$$(CONFIGURATION)' $(SIGNING_FLAGS) $(ARCH_FLAGS)
 	mv submodules/Sparkle/Build/Release/Sparkle.framework ThirdParty/Sparkle.framework
-# The Sparkle subbuild signs its nested Autoupdate.app helpers ad-hoc, which
-# fails notarization once embedded (CodeSignOnCopy does not re-sign them). When
-# signing, re-sign them with Developer ID. See tools/sign_sparkle_helpers.sh.
+# The Sparkle subbuild signs its nested helpers (the Autoupdate tool and the
+# Updater.app agent) ad-hoc, which fails notarization once embedded
+# (CodeSignOnCopy does not re-sign them). When signing, re-sign them with
+# Developer ID. See tools/sign_sparkle_helpers.sh.
 ifdef SIGNED
 	tools/sign_sparkle_helpers.sh ThirdParty/Sparkle.framework
 endif
@@ -690,6 +666,9 @@ paranoid-CoreParse: force
 
 paranoid-SwiftyMarkdown: force
 	/usr/bin/sandbox-exec -f deps.sb $(MAKE) BUILD_DIR="$(BUILD_DIR)" SwiftyMarkdown
+
+paranoid-Highlightr: force
+	/usr/bin/sandbox-exec -f deps.sb $(MAKE) BUILD_DIR="$(BUILD_DIR)" Highlightr
 
 paranoid-deps: force
 	tools/check-submodule-cleanliness
@@ -714,9 +693,6 @@ paranoid-sparkle: force
 paranoid-fatlibsixel: force
 	/usr/bin/sandbox-exec -f deps.sb $(MAKE) BUILD_DIR="$(BUILD_DIR)" fatlibsixel
 
-paranoid-librailroad_dsl: force
-	/usr/bin/sandbox-exec -f deps.sb $(MAKE) BUILD_DIR="$(BUILD_DIR)" librailroad_dsl
-
 paranoid-ColorPicker: force
 	/usr/bin/sandbox-exec -f deps.sb $(MAKE) BUILD_DIR="$(BUILD_DIR)" ColorPicker
 
@@ -727,7 +703,7 @@ paranoid-pwmadapters: force
 	/usr/bin/sandbox-exec -f deps.sb $(MAKE) BUILD_DIR="$(BUILD_DIR)" pwmadapters
 
 # You probably want make paranoid-deps to avoid depending on Homebrew stuff.
-deps: force fatlibsixel CoreParse NMSSH bindeps libgit2 sparkle librailroad_dsl sfsymbolenum pwmadapters
+deps: force fatlibsixel CoreParse NMSSH bindeps libgit2 sparkle sfsymbolenum pwmadapters
 
 sfsymbolenum:
 	cp submodules/SFSymbolEnum/Sources/SFSymbolEnum/* ThirdParty/SFSymbolEnum

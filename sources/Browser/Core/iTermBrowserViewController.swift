@@ -123,7 +123,7 @@ class iTermBrowserViewController: NSViewController {
     private let shadeView = ShadeView()
     private var instantReplayMovieBuilder: InstantReplayMovieBuilder?
     private var videoWindowController: VideoPlaybackWindowController?
-    private let profileObserver: iTermProfilePreferenceObserver
+    private let profileObserver: any iTermBrowserProfileObserving
     private let indicatorsHelper: iTermIndicatorsHelper
 
     // API
@@ -197,7 +197,8 @@ class iTermBrowserViewController: NSViewController {
 
     init(configuration: WKWebViewConfiguration?,
          sessionGuid: String,
-         profileObserver: iTermProfilePreferenceObserver,
+         profileObserver: any iTermBrowserProfileObserving,
+         sharedStateProfileObserver: iTermProfilePreferenceObserver,
          profileMutator: iTermProfilePreferenceMutator,
          indicatorsHelper: iTermIndicatorsHelper)  {
         self.sessionGuid = sessionGuid
@@ -206,7 +207,7 @@ class iTermBrowserViewController: NSViewController {
         let user: iTermBrowserUser = if profileObserver.value(KEY_BROWSER_DEV_NULL) == true {
             .devNull
         } else {
-            .regular(id: UUID(uuidString: "AC0E9812-7F88-478B-B361-5526082EDDB3")!)
+            .regular(id: iTermBrowserEngineDefaults.regularUserStoreID)
         }
         historyController = iTermBrowserHistoryController(user: user,
                                                           sessionGuid: sessionGuid,
@@ -217,6 +218,7 @@ class iTermBrowserViewController: NSViewController {
                                              historyController: historyController,
                                              navigationState: navigationState,
                                              profileObserver: profileObserver,
+                                             sharedStateProfileObserver: sharedStateProfileObserver,
                                              profileMutator: profileMutator,
                                              pointerController: pointerController)
         suggestionsController = iTermBrowserSuggestionsController(user: user,
@@ -1073,12 +1075,6 @@ extension iTermBrowserViewController: iTermBrowserToolbarDelegate {
             }
         }
     }
-
-#if DEBUG
-    func browserToolbarDidTapDebugAutofill() {
-        browserManager.debugAutofillFields()
-    }
-#endif
 
     func browserToolbarShouldOfferReaderMode() async -> Bool {
         return await (browserManager.pageContent()?.content ?? "").count > 10

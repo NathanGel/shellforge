@@ -18,6 +18,7 @@
 #import "PSMTabBarControl.h"
 #import <objc/runtime.h>
 #import "SFSymbolEnum/SFSymbolEnum.h"
+#import "iTerm2SharedARC-Swift.h"
 
 #define kPSMMetalObjectCounterRadius 7.0
 #define kPSMMetalCounterMinWidth 20
@@ -120,6 +121,15 @@
     return nil;
 }
 
+// The tab color fills the cell, selected or not, and textColorForCell: picks
+// black or white to stand out from it.
+- (NSAppearance *)richLineColorAppearanceForCell:(PSMTabBarCell *)cell {
+    if (!cell.tabColor) {
+        return self.accessoryAppearance;
+    }
+    return [PSMTabRichContentRenderer colorAppearanceContrastingWithTextColor:[self textColorForCell:cell]];
+}
+
 #pragma mark - Control Specific
 
 - (float)leftMarginForTabBarControl {
@@ -220,10 +230,13 @@
     NSRect result;
     result.size = NSMakeSize(kPSMTabBarIconWidth, kPSMTabBarIconWidth);
     result.origin.x = minX - kPSMTabBarCellIconPadding - kPSMTabBarIconWidth;
-    result.origin.y = cellFrame.origin.y + floor((cellFrame.size.height - result.size.height) / 2.0) - 1;
+    CGFloat centeredMinY = cellFrame.origin.y + floor((cellFrame.size.height - result.size.height) / 2.0) - 1;
     if (cell.controlView.window.backingScaleFactor > 1) {
-        result.origin.y += 0.5;
+        centeredMinY += 0.5;
     }
+    result.origin.y = [self minYForAccessoryOfHeight:result.size.height
+                                              inCell:cell
+                                        centeredMinY:centeredMinY];
 
     return result;
 }
@@ -258,9 +271,27 @@
     NSRect result;
     result.size = NSMakeSize(kPSMTabBarIndicatorWidth, kPSMTabBarIndicatorWidth);
     result.origin.x = minX - kPSMTabBarCellIconPadding - kPSMTabBarIndicatorWidth;
-    result.origin.y = cellFrame.origin.y + floor((cellFrame.size.height - result.size.height) / 2.0);
+    result.origin.y = [self minYForAccessoryOfHeight:result.size.height
+                                              inCell:cell
+                                        centeredMinY:cellFrame.origin.y + floor((cellFrame.size.height - result.size.height) / 2.0)];
 
     return result;
+}
+
+// A tab with rich content lines puts its icons and activity indicator on its
+// first line instead of in its middle, which in a tall tab is between lines.
+// Other tabs use centeredMinY, so they look as they always have.
+- (CGFloat)minYForAccessoryOfHeight:(CGFloat)height
+                             inCell:(PSMTabBarCell *)cell
+                       centeredMinY:(CGFloat)centeredMinY {
+    NSArray<PSMTabRichLine *> *richLines = [self drawnRichLinesForCell:cell];
+    if (!richLines) {
+        return centeredMinY;
+    }
+    const CGFloat midY = [PSMTabRichContentRenderer firstLineMidYForLines:richLines
+                                                                   inRect:cell.frame
+                                                                 baseFont:[NSFont systemFontOfSize:self.fontSize]];
+    return round(midY - height / 2.0);
 }
 
 - (NSRect)progressBarRectForTabCell:(PSMTabBarCell *)cell {
@@ -425,8 +456,13 @@
     if (cell.isPinned) {
         return self.tabBar.pinnedTabWidth;
     }
+    // Rich content replaces the title, so fit its widest line instead.
+    NSArray<PSMTabRichLine *> *richLines = [self richLinesForCell:cell];
+    const CGFloat labelWidth = richLines
+        ? [PSMTabRichContentRenderer preferredWidthForLines:richLines baseFont:[NSFont systemFontOfSize:self.fontSize]]
+        : [self widthOfAttributedStringInCell:cell];
     return ceil([self widthOfLeftMatterInCell:cell] +
-                [self widthOfAttributedStringInCell:cell] +
+                labelWidth +
                 [self widthOfRightMatterInCell:cell]);
 }
 
@@ -555,7 +591,10 @@
 }
 
 - (CGFloat)fontSize {
-    NSNumber *override = [_tabBar.delegate tabView:_tabBar valueOfOption:PSMTabBarControlOptionFontSizeOverride];
+    // A style not attached to a tab bar has no delegate to ask; the message to the nil
+    // delegate gave no override. The delegate's tabView parameter is nonnull.
+    PSMTabBarControl *tabBar = _tabBar;
+    NSNumber *override = tabBar ? [tabBar.delegate tabView:tabBar valueOfOption:PSMTabBarControlOptionFontSizeOverride] : nil;
     if (override) {
         return override.doubleValue;
     }
@@ -912,15 +951,22 @@ const void *PSMTabStyleDarkColorKey = "dark";
                         fraction:closeButtonAlpha];
 
     }
-    // Draw pin indicator for pinned tabs (skip when graphic icon is present to avoid overlap).
-    if (cell.isPinned && _pinImage && !cachedTitle.inputs.graphic) {
+    // Draw pin indicator for pinned tabs. A compact one has room for only one
+    // of its pin and graphic, and prefers the graphic. In a vertical bar the
+    // pin goes before the graphic.
+    const BOOL compactPinned = [self isCompactPinnedCell:cell];
+    const BOOL showsPin = cell.isPinned && _pinImage && (!compactPinned || !cachedTitle.inputs.graphic);
+    if (showsPin) {
         NSImage *pinIcon = [_pinImage it_cachingImageWithTintColor:closeButtonTintColor
                                                                key:colorKey];
         NSSize pinSize = [pinIcon size];
         NSRect pinRect;
         pinRect.size = pinSize;
         pinRect.origin.x = cellFrame.origin.x + kSPMTabBarCellInternalXMargin;
-        pinRect.origin.y = cellFrame.origin.y + floor((cellFrame.size.height - pinSize.height) / 2.0);
+        // A rich tab puts it on its first line, like its other accessories.
+        pinRect.origin.y = [self minYForAccessoryOfHeight:pinSize.height
+                                                   inCell:cell
+                                             centeredMinY:cellFrame.origin.y + floor((cellFrame.size.height - pinSize.height) / 2.0)];
         CGFloat pinAlpha = self.windowIsMainAndAppIsActive ? 0.6 : 0.3;
         [pinIcon drawInRect:pinRect
                    fromRect:NSZeroRect
@@ -931,10 +977,16 @@ const void *PSMTabStyleDarkColorKey = "dark";
     }
     // Draw graphic icon (i.e., the app icon, not new-output indicator icon) over close button.
     if (cachedTitle.inputs.graphic) {
-        const CGFloat width = [self drawGraphicWithCellFrame:cellFrame
-                                                       image:cachedTitle.inputs.graphic
-                                                       alpha:1 - closeButtonAlpha];
-        if (_orientation == PSMTabBarHorizontalOrientation) {
+        // Normally the graphic takes the close button's place. A pinned tab
+        // that shows its pin puts the graphic after the pin instead.
+        const CGFloat graphicX = showsPin ? labelPosition : NSMinX(cellFrame) + 6;
+        const CGFloat width = [self drawGraphicForCell:cell
+                                                 image:cachedTitle.inputs.graphic
+                                                     x:graphicX
+                                                 alpha:1 - closeButtonAlpha];
+        if (showsPin) {
+            labelPosition = graphicX + width;
+        } else if (_orientation == PSMTabBarHorizontalOrientation) {
             reservedSpace = MAX(reservedSpace, width);
         } else {
             labelPosition = MAX(labelPosition, width + kPSMTabBarCellPadding);
@@ -992,12 +1044,34 @@ const void *PSMTabStyleDarkColorKey = "dark";
         [counterString drawInRect:counterStringRect];
     }
 
+    // Rich content replaces the title and subtitle.
+    NSArray<PSMTabRichLine *> *richLines = [self drawnRichLinesForCell:cell];
+    if (richLines) {
+        const NSRect richRect = [self richContentRectForCell:cell
+                                               labelPosition:labelPosition
+                                                     hasIcon:drewIcon
+                                                    iconRect:iconRect
+                                               reservedSpace:reservedSpace];
+        NSColor *textColor = [self textColorForCell:cell];
+        [PSMTabRichContentRenderer drawLines:richLines
+                                      inRect:richRect
+                                    baseFont:[NSFont systemFontOfSize:self.fontSize]
+                                   textColor:textColor
+                              secondaryColor:[textColor colorWithAlphaComponent:textColor.alphaComponent * 0.7]
+                                   alignment:NSTextAlignmentLeft
+                             colorAppearance:[self richLineColorAppearanceForCell:cell]
+                                   highlight:self.tabBar.searchHighlightQuery];
+        return;
+    }
+
     // label rect
     CGFloat mainLabelHeight = 0;
     PSMCachedTitle *cachedSubtitle = cell.cachedSubtitle;
     const CGFloat labelOffset = [self willDrawSubtitle:cachedSubtitle] ? [self verticalOffsetForTitleWhenSubtitlePresent] : 0;
-    // For pinned tabs: skip title if a graphic icon is present, otherwise show first character only.
-    BOOL skipLabel = cell.isPinned && cachedTitle.inputs.graphic != nil;
+    // A compact pinned tab skips its title if a graphic icon is present, shows
+    // only the title's first character otherwise, and never shows its
+    // subtitle. In a vertical bar a pinned tab shows all of them.
+    BOOL skipLabel = compactPinned && cachedTitle.inputs.graphic != nil;
     if (!cachedTitle.isEmpty && !skipLabel) {
         NSRect labelRect;
         labelRect.origin.x = labelPosition;
@@ -1015,8 +1089,8 @@ const void *PSMTabStyleDarkColorKey = "dark";
         labelRect.size.height = boundingSize.height;
 
         NSAttributedString *attributedString;
-        if (cell.isPinned && _orientation == PSMTabBarHorizontalOrientation) {
-            // For pinned tabs, show only the first character to keep the tab compact.
+        if (compactPinned) {
+            // Show only the first character to keep the tab compact.
             NSString *title = cachedTitle.inputs.title;
             NSString *firstChar = @"";
             if (title.length > 0) {
@@ -1037,11 +1111,13 @@ const void *PSMTabStyleDarkColorKey = "dark";
             labelRect.origin.x += reservedSpace;
         }
 
+        attributedString = [PSMTabSearchHighlight highlightingAttributedString:attributedString
+                                                                         query:self.tabBar.searchHighlightQuery];
         [attributedString drawInRect:labelRect];
         mainLabelHeight = NSHeight(labelRect);
     }
 
-    if ([self supportsMultiLineLabels] && !skipLabel && !cell.isPinned) {
+    if ([self supportsMultiLineLabels] && !skipLabel && !compactPinned) {
         [self drawSubtitle:cachedSubtitle
                          x:labelPosition
                       cell:cell
@@ -1052,6 +1128,56 @@ const void *PSMTabStyleDarkColorKey = "dark";
                labelOffset:labelOffset
            mainLabelHeight:mainLabelHeight];
     }
+}
+
+- (NSRect)richContentRectForCell:(PSMTabBarCell *)cell
+                   labelPosition:(CGFloat)labelPosition
+                         hasIcon:(BOOL)hasIcon
+                        iconRect:(NSRect)iconRect
+                   reservedSpace:(CGFloat)reservedSpace {
+    // Pass no title: the classic title isn't drawn, and its length would
+    // otherwise decide whether reservedSpace is taken out of the width.
+    const CGFloat width = [self widthForLabelInCell:cell
+                                      labelPosition:labelPosition
+                                            hasIcon:hasIcon
+                                           iconRect:iconRect
+                                        cachedTitle:nil
+                                      reservedSpace:0
+                                       boundingSize:NULL
+                                           truncate:NULL];
+    // Stay clear of the close button even while it's hidden, since the lines
+    // are left-aligned rather than centered around it like a single title.
+    const NSRect cellFrame = cell.frame;
+    return NSMakeRect(labelPosition + reservedSpace,
+                      NSMinY(cellFrame),
+                      MAX(0, width - reservedSpace),
+                      NSHeight(cellFrame));
+}
+
+// The rich lines this tab draws. A pinned tab in a horizontal bar is too narrow
+// for them and shows only its title's first character, but in a vertical bar
+// it is as wide as any other tab, so it draws them.
+- (NSArray<PSMTabRichLine *> *)drawnRichLinesForCell:(PSMTabBarCell *)cell {
+    if ([self isCompactPinnedCell:cell]) {
+        return nil;
+    }
+    return [self richLinesForCell:cell];
+}
+
+// A pinned tab in a horizontal bar is narrow, so it shows little more than its
+// pin. In a vertical bar it is as wide as any other tab.
+- (BOOL)isCompactPinnedCell:(PSMTabBarCell *)cell {
+    return cell.isPinned && _orientation == PSMTabBarHorizontalOrientation;
+}
+
+- (NSArray<PSMTabRichLine *> *)richLinesForCell:(PSMTabBarCell *)cell {
+    id tab = [(id)[cell representedObject] identifier];
+    if (![tab respondsToSelector:@selector(psmTabRichLines)]) {
+        return nil;
+    }
+    // No lines draws nothing, so treat it as no rich content.
+    NSArray<PSMTabRichLine *> *lines = [tab psmTabRichLines];
+    return lines.count > 0 ? lines : nil;
 }
 
 - (CGFloat)verticalOffsetForTitleWhenSubtitlePresent {
@@ -1079,7 +1205,10 @@ const void *PSMTabStyleDarkColorKey = "dark";
            cellFrame:(NSRect)cellFrame
          labelOffset:(CGFloat)labelOffset
      mainLabelHeight:(CGFloat)mainLabelHeight {
-    if (cachedSubtitle.isEmpty) {
+    // A tab with no subtitle has a nil cachedSubtitle, as -willDrawSubtitle: knows. Going on
+    // would only measure and draw nil, and pass the nil string to PSMTabSearchHighlight, whose
+    // parameter is non-optional Swift.
+    if (!cachedSubtitle || cachedSubtitle.isEmpty) {
         return;
     }
     NSRect labelRect;
@@ -1103,14 +1232,20 @@ const void *PSMTabStyleDarkColorKey = "dark";
         labelRect.origin.x += reservedSpace;
     }
 
+    attributedString = [PSMTabSearchHighlight highlightingAttributedString:attributedString
+                                                                     query:self.tabBar.searchHighlightQuery];
     [attributedString drawInRect:labelRect];
 }
 
-- (CGFloat)drawGraphicWithCellFrame:(NSRect)cellFrame
-                              image:(NSImage *)image
-                              alpha:(CGFloat)alpha {
-    NSRect rect = NSMakeRect(NSMinX(cellFrame) + 6,
-                             NSMinY(cellFrame) + (NSHeight(cellFrame) - kPSMTabBarIconWidth) / 2.0,
+- (CGFloat)drawGraphicForCell:(PSMTabBarCell *)cell
+                        image:(NSImage *)image
+                            x:(CGFloat)x
+                        alpha:(CGFloat)alpha {
+    const NSRect cellFrame = cell.frame;
+    NSRect rect = NSMakeRect(x,
+                             [self minYForAccessoryOfHeight:kPSMTabBarIconWidth
+                                                     inCell:cell
+                                               centeredMinY:NSMinY(cellFrame) + (NSHeight(cellFrame) - kPSMTabBarIconWidth) / 2.0],
                              kPSMTabBarIconWidth,
                              kPSMTabBarIconWidth);
     [image drawInRect:rect fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:alpha respectFlipped:YES hints:nil];
@@ -1292,7 +1427,7 @@ const void *PSMTabStyleDarkColorKey = "dark";
             // A collapsed member is normally skipped, but while a collapse/expand
             // slide is shrinking/growing its width it must draw (width > 0
             // mid-slide; exactly 0 when fully collapsed, skipped again then).
-            const BOOL hiddenByCollapse = (cell.isCollapsedHidden && NSWidth(cell.frame) <= 0);
+            const BOOL hiddenByCollapse = cell.isHiddenByCollapse;
             if (![cell isInOverflowMenu] && !hiddenByCollapse &&
                 NSIntersectsRect(NSInsetRect([cell frame], -1, -1), clipRect)) {
                 if (cell.state == stateToDraw) {
@@ -1335,7 +1470,7 @@ const void *PSMTabStyleDarkColorKey = "dark";
     [self drawDividerBetweenTabBarAndContent:rect bar:bar];
 
     for (PSMTabBarCell *cell in [bar cells]) {
-        const BOOL hiddenByCollapse = (cell.isCollapsedHidden && NSWidth(cell.frame) <= 0);
+        const BOOL hiddenByCollapse = cell.isHiddenByCollapse;
         if (![cell isInOverflowMenu] && !hiddenByCollapse &&
             NSIntersectsRect([cell frame], clipRect) && cell.state == NSControlStateValueOn) {
             [cell drawPostHocDecorationsOnSelectedCell:cell tabBarControl:bar];
@@ -1355,6 +1490,29 @@ static const CGFloat kPSMSquaredGroupNameVPad = 6;   // vertical padding (vertic
 static const CGFloat kPSMSquaredGroupBArea = 6;      // colored area between the name and the first tab
 static const CGFloat kPSMSquaredGroupOutset = 1;     // outline sits this far outside the tabs
 static const CGFloat kPSMSquaredCollapsedChevron = 14;  // room for the collapse chevron on a collapsed chip
+static const CGFloat kPSMSquaredSubgroupInset = 3;   // how far a sub-group's box sits inside its parent's
+
+// A sub-group's box would otherwise share its parent's edges across the bar and
+// at the trailing end (both use the same outset), so the two outlines would
+// merge. Pull it in on those sides so it reads as nested, leaving a 2pt gap
+// inside the parent's outline. The leading edge is the sub-group's chip, which
+// the parent's outline never runs along.
+static NSRect PSMSquaredSubgroupBox(NSRect box, BOOL horizontal) {
+    const CGFloat inset = kPSMSquaredSubgroupInset;
+    if (horizontal) {
+        box.origin.y += inset;
+        box.size.height = MAX(0, NSHeight(box) - 2 * inset);
+        box.size.width = MAX(0, NSWidth(box) - inset);
+    } else {
+        box.origin.x += inset;
+        box.size.width = MAX(0, NSWidth(box) - 2 * inset);
+        box.size.height = MAX(0, NSHeight(box) - inset);
+    }
+    return box;
+}
+static const CGFloat kPSMSquaredCollapsedAttention = 20;  // room for the attention icon on a collapsed chip
+static const CGFloat kPSMSquaredCollapsedNameBandPad = 4;  // above and below the name, and below the lines, on a collapsed chip with rich content
+static const CGFloat kPSMCollapsedAttentionIconSize = 16;  // side of the attention icon (drawn at the size tabs use)
 
 - (BOOL)usesExternalTabGroupDecoration {
     return YES;
@@ -1408,6 +1566,8 @@ static const CGFloat kPSMSquaredCollapsedChevron = 14;  // room for the collapse
     }];
     // A fully collapsed run has no visible members, so the block above never
     // fires for it; draw the collapsed chip's self-contained affordance.
+    // nil when no drop is aimed at a collapsed group. -isEqualToString: is declared nonnull
+    // and returns NO for nil.
     NSString *dropTargetGID = [bar collapsedTabGroupDropTargetIdentifier];
     [bar enumerateCollapsedTabGroupChipsWithBlock:^(PSMTabBarCell *chip,
                                                     NSInteger memberCount,
@@ -1416,7 +1576,7 @@ static const CGFloat kPSMSquaredCollapsedChevron = 14;  // room for the collapse
                                    memberCount:memberCount
                                        groupID:gid
                                          inBar:bar
-                                  isDropTarget:[gid isEqualToString:dropTargetGID]];
+                                  isDropTarget:(dropTargetGID && [gid isEqualToString:dropTargetGID])];
     }];
 }
 
@@ -1428,10 +1588,28 @@ static const CGFloat kPSMSquaredCollapsedChevron = 14;  // room for the collapse
     return [@(count) stringValue];
 }
 
-- (CGFloat)tabGroupCollapsedChipCellWidthForName:(NSString *)name memberCount:(NSInteger)count {
+- (CGFloat)tabGroupCollapsedChipCellWidthForName:(NSString *)name
+                                     memberCount:(NSInteger)count
+                                          nested:(BOOL)nested {
     NSString *label = [self collapsedLabelForName:name count:count];
     const CGFloat textWidth = ceil([label sizeWithAttributes:@{ NSFontAttributeName: [self squaredGroupNameFont] }].width);
-    return textWidth + kPSMSquaredGroupNamePad * 2 + kPSMSquaredCollapsedChevron;
+    // A sub-group's box gives up its trailing inset (PSMSquaredSubgroupBox), so
+    // reserve it or the label is truncated.
+    const CGFloat inset = nested ? kPSMSquaredSubgroupInset : 0;
+    return textWidth + kPSMSquaredGroupNamePad * 2 + kPSMSquaredCollapsedAttention + kPSMSquaredCollapsedChevron + inset;
+}
+
+// The name band is as tall as an expanded group's header, so the name stays
+// put when the group collapses.
+- (CGFloat)tabGroupCollapsedChipHeightForRichLines:(NSArray<PSMTabRichLine *> *)lines
+                                      headerHeight:(CGFloat)headerHeight {
+    return headerHeight + [PSMTabRichContentRenderer contentHeightForLines:lines
+                                                                  baseFont:[NSFont systemFontOfSize:self.fontSize]] + kPSMSquaredCollapsedNameBandPad;
+}
+
+- (CGFloat)tabGroupCollapsedChipWidthForRichLines:(NSArray<PSMTabRichLine *> *)lines {
+    return kPSMSquaredGroupNamePad * 2 + [PSMTabRichContentRenderer preferredWidthForLines:lines
+                                                                                  baseFont:[NSFont systemFontOfSize:self.fontSize]];
 }
 
 - (void)drawSquaredCollapsedTabGroupChip:(PSMTabBarCell *)chip
@@ -1446,17 +1624,32 @@ static const CGFloat kPSMSquaredCollapsedChevron = 14;  // room for the collapse
     NSFont *font = [self squaredGroupNameFont];
     const CGFloat outset = kPSMSquaredGroupOutset;
 
-    NSRect box = NSMakeRect(NSMinX(chip.frame), NSMinY(chip.frame) - outset,
-                            NSWidth(chip.frame), NSHeight(chip.frame) + 2 * outset);
-    box = NSIntersectionRect(box, bar.bounds);
+    // The whole chip, and the part of it within the bar. They differ when a
+    // scrolled bar shows only part of the chip.
+    NSRect fullBox = NSMakeRect(NSMinX(chip.frame), NSMinY(chip.frame) - outset,
+                                NSWidth(chip.frame), NSHeight(chip.frame) + 2 * outset);
+    NSRect box = NSIntersectionRect(fullBox, bar.bounds);
     // Leave the trailing divider (see drawSquaredTabGroupRunHorizontal): the
     // bottom row on a horizontal bar, the right column on a vertical bar.
     // Reducing height on a vertical bar would drop the name band's midY half a
     // point below the expanded run's, so the name jumps at the collapse handoff.
     if (bar.orientation == PSMTabBarHorizontalOrientation) {
         box.size.height = MAX(0, NSHeight(box) - 1);
+        fullBox.size.height = MAX(0, NSHeight(fullBox) - 1);
     } else {
         box.size.width = MAX(0, NSWidth(box) - 1);
+        fullBox.size.width = MAX(0, NSWidth(fullBox) - 1);
+    }
+    // Center the label and chevron on the box as it is before a sub-group's
+    // inset. On a vertical bar the inset comes off the bottom only, which would
+    // lift them half the inset above the expanded sub-group's name band (whose
+    // top edge it doesn't move), so the name would jump on collapse.
+    const CGFloat midY = NSMidY(box);
+    if (chip.tabGroupParentIdentifier.length > 0) {
+        box = PSMSquaredSubgroupBox(box, bar.orientation == PSMTabBarHorizontalOrientation);
+        // Rich content lines are laid out in the whole chip, and must stay
+        // inside the inset block too.
+        fullBox = PSMSquaredSubgroupBox(fullBox, bar.orientation == PSMTabBarHorizontalOrientation);
     }
     if (NSWidth(box) <= 0 || NSHeight(box) <= 0) {
         return;
@@ -1477,15 +1670,90 @@ static const CGFloat kPSMSquaredCollapsedChevron = 14;  // room for the collapse
     const CGFloat textHeight = ceil(font.ascender - font.descender);
     const CGFloat pad = kPSMSquaredGroupNamePad;
     const CGFloat chevronW = kPSMSquaredCollapsedChevron;
-    NSRect textRect = NSMakeRect(NSMinX(box) + pad,
-                                 NSMidY(box) - textHeight / 2.0,
-                                 MAX(0, NSWidth(box) - pad * 2 - chevronW),
+    const CGFloat attentionW = kPSMSquaredCollapsedAttention;
+    // With rich content, the members' combined lines go below a band with the
+    // name. On a vertical bar the band is as tall as an expanded group's
+    // header, so the name doesn't move when the group collapses. These are
+    // laid out in the whole chip, so they scroll with it, and clipped to the
+    // part that's showing.
+    NSArray<PSMTabRichLine *> *richLines = [bar richLinesForTabGroupIdentifier:gid];
+    NSRect nameBand = box;
+    if (richLines) {
+        const CGFloat preferred = (bar.orientation == PSMTabBarHorizontalOrientation
+                                   ? textHeight + kPSMSquaredCollapsedNameBandPad * 2
+                                   : [bar heightOfTabGroupChipCell:chip collapsed:NO]);
+        // Give up some of the name's padding before dropping a line. A
+        // vertical chip is made tall enough not to need to (see
+        // -tabGroupCollapsedChipHeightForRichLines:headerHeight:).
+        const CGFloat bandHeight =
+            [PSMTabRichContentRenderer nameBandHeightWithPreferred:preferred
+                                                           minimum:textHeight
+                                                         available:NSMaxY(fullBox) - MAX(NSMinY(chip.frame), NSMinY(fullBox))
+                                                             lines:richLines
+                                                          baseFont:[NSFont systemFontOfSize:self.fontSize]
+                                                     bottomPadding:kPSMSquaredCollapsedNameBandPad];
+        // A sub-group's inset can move the box's top edge below the chip's.
+        const CGFloat bandTop = MAX(NSMinY(chip.frame), NSMinY(fullBox));
+        nameBand = NSMakeRect(NSMinX(fullBox), bandTop, NSWidth(fullBox), MIN(bandHeight, NSMaxY(fullBox) - bandTop));
+    }
+    // Without lines, the name and chevron center on the box as it was before
+    // a sub-group's inset (see midY).
+    const CGFloat nameMidY = richLines ? NSMidY(nameBand) : midY;
+    [NSGraphicsContext saveGraphicsState];
+    NSRectClip(box);
+    NSRect textRect = NSMakeRect(NSMinX(nameBand) + pad,
+                                 nameMidY - textHeight / 2.0,
+                                 MAX(0, NSWidth(nameBand) - pad * 2 - attentionW - chevronW),
                                  textHeight);
-    [label drawInRect:textRect withAttributes:attrs];
+    [[PSMTabSearchHighlight highlightingAttributedString:[[NSAttributedString alloc] initWithString:label attributes:attrs]
+                                                query:bar.searchHighlightQuery] drawInRect:textRect];
+
+    if (richLines) {
+        // Lines sit on the group's color, so they use the label's contrasting
+        // color rather than their own.
+        NSMutableArray<PSMTabRichLine *> *plainLines = [NSMutableArray arrayWithCapacity:richLines.count];
+        for (PSMTabRichLine *line in richLines) {
+            [plainLines addObject:line.lineWithoutColor];
+        }
+        const NSRect linesRect = NSMakeRect(NSMinX(fullBox) + pad,
+                                            NSMaxY(nameBand),
+                                            MAX(0, NSWidth(fullBox) - pad * 2),
+                                            MAX(0, NSMaxY(fullBox) - NSMaxY(nameBand) - kPSMSquaredCollapsedNameBandPad));
+        [PSMTabRichContentRenderer drawLines:plainLines
+                                      inRect:linesRect
+                                    baseFont:[NSFont systemFontOfSize:self.fontSize]
+                                   textColor:textColor
+                              secondaryColor:[textColor colorWithAlphaComponent:textColor.alphaComponent * 0.7]
+                                   alignment:NSTextAlignmentLeft
+                             colorAppearance:nil];
+    }
+
+    // Attention icon for the hidden members, in a slot reserved between the
+    // label and the chevron whether or not there is an icon to show.
+    NSImage *attention = [bar attentionImageForTabGroupIdentifier:gid];
+    if (attention) {
+        const CGFloat side = kPSMCollapsedAttentionIconSize;
+        // Center what's drawn, not the canvas: some icons (new output, bell)
+        // sit off center in theirs.
+        const NSPoint slotCenter = NSMakePoint(NSMaxX(nameBand) - pad - chevronW - attentionW / 2.0, nameMidY);
+        const NSRect iconRect = [PSMIconContentBounds rectCenteringVisibleContentOfImage:attention
+                                                                                 atPoint:slotCenter
+                                                                                    size:side];
+        // The chip is a solid block of the group's color, which can match the
+        // icon (a blue status dot on a blue group) or swamp a glyph chosen for
+        // the window's appearance. A 1pt outline in the window background
+        // color, following the icon's shape, keeps it legible.
+        // Clipped to the chip (above): when a scrolled bar shows only part
+        // of it, the icon must not spill onto the neighboring cell.
+        [PSMIconContentBounds drawImage:attention
+                                 inRect:iconRect
+                           outlineColor:[NSColor windowBackgroundColor]
+                                  width:1];
+    }
 
     // Downward chevron: the collapse affordance.
-    const CGFloat cx = NSMaxX(box) - pad - chevronW / 2.0;
-    const CGFloat cy = NSMidY(box);
+    const CGFloat cx = NSMaxX(nameBand) - pad - chevronW / 2.0;
+    const CGFloat cy = nameMidY;
     const CGFloat half = 3;
     NSBezierPath *chevron = [NSBezierPath bezierPath];
     [chevron moveToPoint:NSMakePoint(cx - half, cy + half / 2.0)];
@@ -1496,6 +1764,7 @@ static const CGFloat kPSMSquaredCollapsedChevron = 14;  // room for the collapse
     chevron.lineJoinStyle = NSLineJoinStyleRound;
     [textColor setStroke];
     [chevron stroke];
+    [NSGraphicsContext restoreGraphicsState];
 
     // Squared enclosing outline.
     [groupColor set];
@@ -1559,6 +1828,9 @@ static const CGFloat kPSMSquaredCollapsedChevron = 14;  // room for the collapse
     } else {
         box.size.width = MAX(0, NSWidth(box) - 1);
     }
+    if (chip.tabGroupParentIdentifier.length > 0) {
+        box = PSMSquaredSubgroupBox(box, horizontal);
+    }
 
     // Solid group-color block: the chip name area up to the first tab, sized to
     // the box so the divider reads identically under the chip and under the tabs.
@@ -1585,11 +1857,19 @@ static const CGFloat kPSMSquaredCollapsedChevron = 14;  // room for the collapse
                                  NSParagraphStyleAttributeName: para };
         const CGFloat textHeight = ceil(font.ascender - font.descender);
         const CGFloat pad = kPSMSquaredGroupNamePad;
-        NSRect textRect = NSMakeRect(NSMinX(solid) + pad,
-                                     NSMidY(solid) - textHeight / 2.0,
-                                     MAX(0, NSWidth(solid) - pad * 2),
+        // On a vertical bar, center the name in a header-sized band at the
+        // top. Mid-slide the chip's slot animates between header and
+        // collapsed heights, and the name must not ride along.
+        NSRect nameRect = solid;
+        if (!horizontal) {
+            nameRect.size.height = MIN(NSHeight(solid), [bar heightOfTabGroupChipCell:chip collapsed:NO]);
+        }
+        NSRect textRect = NSMakeRect(NSMinX(nameRect) + pad,
+                                     NSMidY(nameRect) - textHeight / 2.0,
+                                     MAX(0, NSWidth(nameRect) - pad * 2),
                                      textHeight);
-        [name drawInRect:textRect withAttributes:attrs];
+        [[PSMTabSearchHighlight highlightingAttributedString:[[NSAttributedString alloc] initWithString:name attributes:attrs]
+                                                query:bar.searchHighlightQuery] drawInRect:textRect];
     }
 
     // Squared enclosing outline (1pt) on the trailing-inset box computed above.

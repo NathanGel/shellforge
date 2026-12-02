@@ -9,9 +9,7 @@
 #import "SFSymbolEnum/SFSymbolEnum.h"
 
 #import "ITAddressBookMgr.h"
-#import "iTermFocusablePanel.h"
 #import "iTermHighlightLineTrigger.h"
-#import "iTermOptionallyBordered.h"
 #import "iTerm2SharedARC-Swift.h"
 #import "iTermTuple.h"
 #import "iTermUserDefaults.h"
@@ -1467,7 +1465,7 @@ typedef NS_ENUM(NSInteger, iTermAddTriggerField) {
 }
 
 - (__kindof Trigger *)prototypeOfClass:(Class)theClass {
-    return [_prototypes objectPassingTest:^BOOL(Trigger *element, NSUInteger index, BOOL *stop) {
+    return [_prototypes it_objectPassingTest:^BOOL(Trigger *element, NSUInteger index, BOOL *stop) {
         return [element isKindOfClass:theClass];
     }];
 }

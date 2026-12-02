@@ -1,6 +1,8 @@
 #import "IntervalTree.h"
 #import "DebugLogging.h"
 #import "iTermEncoderAdapter.h"
+#import "iTermGeneration.h"
+#import <stdatomic.h>
 #import "iTermGraphEncoder.h"
 #import "iTermLargeContentObject.h"
 #import "iTerm2SharedARC-Swift.h"
@@ -466,6 +468,8 @@ static NSString *const kIntervalTreeObjectsKey = @"objects";
 @implementation IntervalTree {
     AATree *_tree;
     int _count;
+    // Atomic because -noteContentsChanged may be called from any thread.
+    _Atomic(NSInteger) _generation;
 }
 
 - (instancetype)initWithDictionary:(NSDictionary *)dict {
@@ -484,8 +488,17 @@ static NSString *const kIntervalTreeObjectsKey = @"objects";
         }];
         assert(_tree);
         _tree.delegate = self;
+        atomic_store(&_generation, iTermGenerationNext());
     }
     return self;
+}
+
+- (NSInteger)generation {
+    return atomic_load(&_generation);
+}
+
+- (void)noteContentsChanged {
+    atomic_store(&_generation, iTermGenerationNext());
 }
 
 - (void)dealloc {
@@ -515,6 +528,13 @@ static NSString *const kIntervalTreeObjectsKey = @"objects";
         NSString *className = entry[kIntervalTreeClassNameKey];
         if (intervalDict && objectDict && className) {
             Class theClass = NSClassFromString(className);
+            // Saved state names the class. Many unrelated classes respond to
+            // -initWithDictionary:, so accept only interval tree objects, as
+            // -restoreFromGraphRecord:offset:largeContentProvider: does.
+            if (theClass && ![theClass conformsToProtocol:@protocol(IntervalTreeObject)]) {
+                DLog(@"Skipping saved interval tree entry of class %@: it does not conform to IntervalTreeObject", className);
+                continue;
+            }
             if ([theClass instancesRespondToSelector:@selector(initWithDictionary:)]) {
                 id<IntervalTreeObject> object = [[[theClass alloc] initWithDictionary:objectDict] autorelease];
                 if (object) {
@@ -530,6 +550,7 @@ static NSString *const kIntervalTreeObjectsKey = @"objects";
 
 - (void)removeAllObjects {
     DLog(@"%p: removeAllObjects", self);
+    [self noteContentsChanged];
     for (id<IntervalTreeObject> obj in [self objectsInInterval:[Interval maxInterval]]) {
         obj.entry = nil;
     }
@@ -563,6 +584,7 @@ static NSString *const kIntervalTreeObjectsKey = @"objects";
     }
     object.entry = entry;
     ++_count;
+    [self noteContentsChanged];
 #if DEBUG
     [self sanityCheck];
 #endif
@@ -595,6 +617,7 @@ static NSString *const kIntervalTreeObjectsKey = @"objects";
             [_tree notifyValueChangedForKey:@(theLocation)];
         }
         --_count;
+        [self noteContentsChanged];
         return YES;
     } else {
         DLog(@"Failed to remove object not in tree");
@@ -1030,13 +1053,16 @@ static NSString *const kIntervalTreeObjectsKey = @"objects";
     }
     long long bestLimit = MIN(MIN(selfLimit, leftLimit), rightLimit);
     NSMutableArray *result = [NSMutableArray array];
-    if (selfLimit == bestLimit) {
+    // A subtree that was not searched, or a node with no object at the best
+    // limit, has a nil array. -addObjectsFromArray: is declared nonnull and
+    // does nothing with nil.
+    if (selfLimit == bestLimit && myObjects) {
         [result addObjectsFromArray:myObjects];
     }
-    if (leftLimit == bestLimit) {
+    if (leftLimit == bestLimit && leftObjects) {
         [result addObjectsFromArray:leftObjects];
     }
-    if (rightLimit == bestLimit) {
+    if (rightLimit == bestLimit && rightObjects) {
         [result addObjectsFromArray:rightObjects];
     }
 
@@ -1117,13 +1143,16 @@ static NSString *const kIntervalTreeObjectsKey = @"objects";
     long long bestLimit = MAX(MAX(leftLimit, rightLimit), myLimit);
 
     NSMutableArray *result = [NSMutableArray array];
-    if (myLimit == bestLimit) {
+    // A subtree that was not searched, or a node with no object at the best
+    // limit, has a nil array. -addObjectsFromArray: is declared nonnull and
+    // does nothing with nil.
+    if (myLimit == bestLimit && myObjects) {
         [result addObjectsFromArray:myObjects];
     }
-    if (leftLimit == bestLimit) {
+    if (leftLimit == bestLimit && leftObjects) {
         [result addObjectsFromArray:leftObjects];
     }
-    if (rightLimit == bestLimit) {
+    if (rightLimit == bestLimit && rightObjects) {
         [result addObjectsFromArray:rightObjects];
     }
     return result.count ? result : nil;
@@ -1197,7 +1226,9 @@ static NSString *const kIntervalTreeObjectsKey = @"objects";
         return NO;
     }
     IntervalTreeValue *value = node.data;
-    if (value.maxLimit < minimumLimit) {
+    // Prune on the subtree's limit, not this node's own: entries that end before minimumLimit
+    // can sit above newer ones that end after it.
+    if (value.maxLimitAtSubtree < minimumLimit) {
         return NO;
     }
     for (IntervalTreeEntry *entry in value.entries) {
@@ -1355,9 +1386,10 @@ static NSString *const kIntervalTreeObjectsKey = @"objects";
             kIntervalTreeClassNameKey: NSStringFromClass(object.class)
         }];
 
-        // Content - use generation if available (e.g., FoldMark), otherwise always encode.
-        // Objects with a generation property (like FoldMark) have immutable content, so we only
-        // need to encode them once; the delta encoder will skip subsequent saves.
+        // Content - use generation if available, otherwise always encode. An object with a
+        // generation promises it changes whenever the content may have: FoldMark's content is
+        // immutable so it is constant, and VT100ScreenMark tracks changes (see iTermGeneration.h).
+        // The delta encoder skips re-encoding content whose generation matches the saved record.
         NSInteger gen = iTermGenerationAlwaysEncode;
         if ([object respondsToSelector:@selector(generation)]) {
             gen = [(id)object generation];
@@ -1503,6 +1535,10 @@ static NSString *const kIntervalTreeObjectsKey = @"objects";
 
 - (NSString *)debugString {
     return [_source debugString];
+}
+
+- (NSInteger)generation {
+    return [_source generation];
 }
 
 - (NSArray<id<IntervalTreeImmutableObject>> *)objectsInInterval:(Interval *)interval {

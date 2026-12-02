@@ -30,6 +30,7 @@
 
 @class CRunStorage;
 @class iTermAction;
+@class iTermAnnouncementViewController;
 @class iTermBidiDisplayInfo;
 @class iTermKittyDnDBridge;
 @class iTermExpect;
@@ -265,6 +266,8 @@ extern const CGFloat PTYTextViewMarginClickGraceWidth;
 
 // Describes the current user, host, and path.
 - (NSURL *)textViewCurrentLocation;
+// The local working directory the session already knows, without blocking or polling.
+- (NSString *)textViewKnownLocalWorkingDirectory;
 - (void)textViewBurySession;
 // anchor is a visual range
 - (BOOL)textViewShowHoverURL:(NSString *)url anchor:(VT100GridWindowedRange)anchor;
@@ -311,6 +314,8 @@ extern const CGFloat PTYTextViewMarginClickGraceWidth;
 - (void)textViewFloatingPaneMoveMouseUp:(NSEvent *)event;
 - (BOOL)textViewCanDockFloatingPane;
 - (void)textViewDockFloatingPane;
+- (BOOL)textViewCanFloatPane;
+- (void)textViewFloatPane;
 - (void)textViewRaiseFloatingPaneToFront:(BOOL)toFront;
 - (void)textViewFindOnPageLocationsDidChange;
 - (void)textViewFindOnPageSelectedResultDidChange;
@@ -401,7 +406,8 @@ extern const CGFloat PTYTextViewMarginClickGraceWidth;
 - (CGFloat)textViewRightExtra;
 - (CGFloat)textViewPanelReservation;
 - (void)textViewLiveSelectionDidEnd;
-- (void)textViewShowJSONPromotion;
+// Returns YES if the promotion was shown.
+- (BOOL)textViewShowJSONPromotion;
 - (void)textViewUserDidClickPathMark:(id<iTermPathMarkReading>)pathMark;
 - (void)textViewCancelSingleClick;
 - (void)textViewRevealChannelWithUID:(NSString *)uid;
@@ -413,6 +419,9 @@ extern const CGFloat PTYTextViewMarginClickGraceWidth;
 - (void)textViewSaveArchive:(iTermSavePanelItem *)location;
 - (void)textViewSendCustomButtonCode:(int)code;
 - (void)textViewToggleBufferInput;
+// Shows an announcement in the session, replacing any with the same identifier.
+- (void)textViewQueueAnnouncement:(iTermAnnouncementViewController *)announcement
+                       identifier:(NSString *)identifier;
 @end
 
 @interface iTermHighlightedRow : NSObject
@@ -499,6 +508,8 @@ extern const CGFloat PTYTextViewMarginClickGraceWidth;
 @property(nonatomic, assign) BOOL useSmartCursorColor;
 @property(nonatomic, assign) BOOL hdrCursorEnabled;
 @property(nonatomic, assign) CGFloat hdrCursorBrightness;
+@property(nonatomic, assign) BOOL hdrTextEnabled;
+@property(nonatomic, assign) CGFloat hdrTextBrightness;
 
 // Transparency level. 0 to 1.
 @property(nonatomic, assign) double transparency;
@@ -842,6 +853,10 @@ extendResultsAcrossSoftBoundaries:(BOOL)extendResultsAcrossSoftBoundaries;
 // A text badge shown in the top right of the window
 - (void)setBadgeLabel:(NSString *)badgeLabel;
 
+// Re-renders the badge if its text, colors, or available size changed. Call after the delegate's
+// badge color changes, since the badge image caches it.
+- (void)recomputeBadgeLabel;
+
 // Menu for session title bar hamburger button
 - (NSMenu *)titleBarMenu;
 
@@ -871,6 +886,12 @@ extendResultsAcrossSoftBoundaries:(BOOL)extendResultsAcrossSoftBoundaries;
 // or the column is past the mapped cells. Exposed for testing.
 + (int)accessibilityLogicalXForVisualX:(int)visualX
                               bidiInfo:(iTermBidiDisplayInfo *)bidiInfo;
+
+// The coordinate to send in a mouse report when the mouse is over `visualCoord`,
+// a column and a row of the live screen. A program that tracks the mouse knows
+// only the cells it wrote, so on a bidi-reordered line it gets the cell that is
+// drawn under the mouse, not the column the mouse is in.
+- (VT100GridCoord)mouseReportCoordForVisualCoord:(VT100GridCoord)visualCoord;
 
 // Best-effort VISUAL column span for a LOGICAL column range on one line, for
 // accessibility bounds. A logical range can be visually discontiguous on a bidi

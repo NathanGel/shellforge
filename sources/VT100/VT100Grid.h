@@ -24,6 +24,13 @@
 - (iTermUnicodeNormalization)gridUnicodeNormalizationForm;
 - (void)gridCursorDidChangeLineFrom:(int)previuos;
 - (void)gridDidResize;
+// The attribute for cells filled with the grid's defaultChar when its colors are
+// dual-mode (ColorModeExternal). Only consulted in that case.
+- (iTermExternalAttribute *)gridDefaultExternalAttribute;
+// Called with the codes of the inline images that had a cell in the lines just appended to
+// lineBuffer. Not called when there are none. lineBuffer may be a temporary copy made only to
+// read the grid's contents.
+- (void)gridDidAppendImageCodes:(NSIndexSet *)codes toLineBuffer:(LineBuffer *)lineBuffer;
 @end
 
 @protocol VT100GridReading<NSCopying, NSObject>
@@ -226,6 +233,11 @@ makeCursorLineSoft:(BOOL)makeCursorLineSoft;
 // Did the whole screen scroll up? Won't be reflected in dirty bits.
 @property(nonatomic, assign) BOOL haveScrolled;
 
+// The external attribute cells filled with `c` need so their dual-mode colors
+// resolve. Nil unless `c` has ColorModeExternal colors equal to defaultChar's,
+// so the normal case costs only a color-mode check.
+- (iTermExternalAttribute *)externalAttributeForFillChar:(const screen_char_t *)c;
+
 // Serialized state, but excludes screen contents.
 // DEPRECATED - use encode: instead.
 @property(nonatomic, readonly) NSDictionary *dictionaryValue;
@@ -341,8 +353,20 @@ makeCursorLineSoft:(BOOL)makeCursorLineSoft;
 // Same as above, but for runs.
 - (void)setCharsInRun:(VT100GridRun)run toChar:(unichar)c externalAttributes:(iTermExternalAttribute *)ea;
 
-// Copy everything from another grid if needed.
-- (void)copyDirtyFromGrid:(VT100Grid *)otherGrid didScroll:(BOOL)didScroll;
+// Copy everything from another grid if needed. Returns whether this grid's
+// lines may have changed: a line was dirty, the size changed, or the content
+// changed since the previous copy.
+- (BOOL)copyDirtyFromGrid:(VT100Grid *)otherGrid didScroll:(BOOL)didScroll;
+
+// Codes of the inline images with a cell on screen. Only lines whose mayContainImage is set are
+// examined.
+- (NSIndexSet *)imageCodesOnScreen;
+
+// Sets each line's mayContainImage from its contents, for use after writing lines directly.
+- (void)updateMayContainImageOnAllLines;
+
+// Sets one line's mayContainImage, for a caller that knows what it wrote there.
+- (void)setMayContainImage:(BOOL)mayContainImage onLine:(int)lineNumber;
 
 // Per-line RTL state, for writes that edit a line without going through
 // appendCharsAtCursor (a combining mark merged into its predecessor) and for the

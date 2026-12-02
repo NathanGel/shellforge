@@ -7,13 +7,13 @@
 #import "iTermEncoderAdapter.h"
 #import "iTermFindDriver.h"
 #import "iTermFileDescriptorClient.h"
+#import "iTermActivityInfo.h"
 #import "iTermMetalUnavailableReason.h"
 #import "iTermWeakReference.h"
 #import "ITAddressBookMgr.h"
 #import "iTermPopupWindowController.h"
 #import "iTermSessionNameController.h"
 
-#import "GPBEnumArray+iTerm.h"
 #import "LineBuffer.h"
 #import "PTYTask.h"
 #import "PTYTextView.h"
@@ -64,6 +64,8 @@ extern NSString *const PTYCommandDidExitUserInfoKeyDirectory;
 extern NSString *const PTYCommandDidExitUserInfoKeyDataSource;
 extern NSString *const PTYCommandDidExitUserInfoKeyStartLine;
 extern NSString *const PTYCommandDidExitUserInfoKeyLineCount;
+// NSNumber: how many of the output's leading lines were left out of the data source. Present with the data source.
+extern NSString *const PTYCommandDidExitUserInfoKeyDroppedLineCount;
 extern NSString *const PTYCommandDidExitUserInfoKeyURL;
 extern NSString *const PTYSessionArrangementOptionsForDuplication;
 // Transient launch option (not serialized): when set, restoration starts the session in its saved
@@ -79,6 +81,9 @@ extern NSString *const PTYSessionArrangementOptionsLargeContentProvider;
 extern NSString *const PTYSessionArrangementOptionsInhibitRelaunch;
 
 @class CapturedOutput;
+@class PSMTabRichLine;
+@class iTermTabContentConfiguration;
+@class iTermTabContentSnapshot;
 @class iTermByteBudget;
 @protocol ExternalSearchResultsController;
 @class FakeWindow;
@@ -90,6 +95,7 @@ extern NSString *const PTYSessionArrangementOptionsInhibitRelaunch;
 @class iTermAutomaticProfileSwitchingSession;
 @class iTermChannelClient;
 @class iTermConductor;
+@class iTermAgentConversationRecord;
 @protocol iTermContentSubscriber;
 @class iTermEchoProbe;
 @class iTermExpect;
@@ -392,6 +398,10 @@ backgroundColor:(nullable NSColor *)backgroundColor;
 - (BOOL)sessionPasswordManagerWindowIsOpen;
 - (BOOL)sessionShouldDragWindowByPaneTitleBar:(PTYSession *)session;
 - (void)sessionSubtitleDidChange:(PTYSession *)session;
+// The evaluated rich tab content lines changed (see -tabContentLines).
+- (void)sessionTabContentDidChange:(PTYSession *)session;
+// The rich tab content settings of the window the session is in.
+- (nullable iTermTabContentConfiguration *)sessionTabContentConfiguration;
 - (void)sessionTabStatusDidChange:(PTYSession *)session;
 - (void)sessionActivate:(PTYSession *)session;
 
@@ -430,6 +440,9 @@ backgroundColor:(nullable NSColor *)backgroundColor;
 // update the tab and window titles, stop "tail find" (searching the live session repeatedly
 // because the find window is open), and evaluating partial-line triggers.
 @property(nonatomic, assign) BOOL active;
+
+// When this session last sent a newline and last had activity, as time since boot.
+@property(nonatomic, readonly) iTermActivityInfo activityInfo;
 
 @property(nonatomic, assign) BOOL alertOnNextMark;
 // Prevents the pane from being dragged or detached.
@@ -661,6 +674,15 @@ backgroundColor:(nullable NSColor *)backgroundColor;
 // The computed label
 @property(nonatomic, readonly, nullable) NSString *badgeLabel;
 @property(nonatomic, readonly, nullable) NSString *subtitle;
+// Evaluated rich tab content lines, or nil when rich tab content is off.
+@property(nonatomic, readonly, nullable) NSArray<PSMTabRichLine *> *tabContentLines;
+// The same lines segment by segment, for combining a collapsed tab group's
+// members. nil when rich tab content is off.
+@property(nonatomic, readonly, nullable) iTermTabContentSnapshot *tabContentSnapshot;
+
+// Makes rich tab content match the settings of the session's window. Call when
+// they change.
+- (void)updateTabContent;
 @property(nonatomic, readonly, nullable) iTermSessionTabStatus *tabStatus;
 // True while a status from a saved arrangement is being adopted, so the change is a
 // restoration rather than news.
@@ -708,6 +730,12 @@ backgroundColor:(nullable NSColor *)backgroundColor;
 // starts. Cleared after the notice is displayed. Issue 12955.
 @property(nonatomic, nullable, copy) NSString *unavailableWorkingDirectory;
 
+// The session's directory without blocking: the path variable, or else
+// the last directory the session is known to have been in. When neither is
+// known, this starts finding out and returns nil, and a later call returns
+// what it found. Nil for a browser session.
+- (nullable NSString *)knownWorkingDirectory;
+
 // Async version of currentLocalWorkingDirectory.
 - (void)asyncCurrentLocalWorkingDirectory:(void (^)(NSString * _Nullable pwd))completion;
 
@@ -717,6 +745,11 @@ backgroundColor:(nullable NSColor *)backgroundColor;
 // If newSessionSSHIdentity is non-nil, only returns a directory if it came from the same SSH host.
 - (void)asyncInitialDirectoryForNewSessionBasedOnCurrentDirectoryWithSSHIdentity:(nullable SSHIdentity *)newSessionSSHIdentity
                                                                        completion:(void (^)(NSString * _Nullable pwd))completion;
+
+// Like asyncInitialDirectoryForNewSessionBasedOnCurrentDirectory: but looks up the shell's (or,
+// for a tmux client, the pane's) directory now instead of using a cached result, which can
+// predate a recent cd.
+- (void)asyncFreshInitialDirectoryForNewSession:(void (^)(NSString * _Nullable pwd))completion NS_SWIFT_NAME(asyncFreshInitialDirectoryForNewSession(_:));
 
 // Gets the local directory as URL. Weirdly, combines the remote hostname and the local path because this is really only used for the proxy icon.
 - (void)asyncGetCurrentLocationWithCompletion:(void (^)(NSURL * _Nullable url))completion;
@@ -809,6 +842,10 @@ backgroundColor:(nullable NSColor *)backgroundColor;
 // The conductor for the host this session's shell runs on: its own, or for a tmux pane, the
 // gateway's, since a pane never owns one. nil for a session on this Mac.
 @property(nonatomic, readonly, nullable) iTermConductor *hostConductor;
+// The AI coding agent conversation last reported running here, kept in restorable state so a
+// restart that ends the agent can offer to resume it. Set through
+// iTermAgentConversationResumeOffers, which also withdraws a stale offer.
+@property(nonatomic, strong, nullable) iTermAgentConversationRecord *agentConversation;
 
 // A framer pane (a workgroup peer running as a pane of its leader's framer) started running
 // `command` (its launch command, which a restart reuses) as `pid` on the leader's host. A pane
@@ -968,12 +1005,15 @@ backgroundColor:(nullable NSColor *)backgroundColor;
                                  forObjectType:(iTermObjectType)objectType
                             partialAttachments:(nullable NSDictionary *)partialAttachments
                                        options:(nullable NSDictionary *)options;
++ (BOOL)arrangementHasSavedProgramData:(NSDictionary *)arrangement;
 
 - (nullable PTYSession *)newSessionForChannelID:(NSString *)channelID command:(NSString *)command;
 
+// tmuxController is nil when PTYTab only resizes views for a new layout; the
+// arrangement then has no font or key mapping overrides.
 + (NSDictionary *)arrangementFromTmuxParsedLayout:(NSDictionary *)parseNode
                                          bookmark:(Profile *)bookmark
-                                   tmuxController:(TmuxController *)tmuxController
+                                   tmuxController:(nullable TmuxController *)tmuxController
                                            window:(int)window;
 + (NSDictionary *)arrangementForChannelID:(NSString *)channelID
                                   profile:(Profile *)profile
@@ -1199,7 +1239,7 @@ webViewConfiguration:(nullable WKWebViewConfiguration *)webViewConfiguration
 // Display timer stuff
 - (void)updateDisplayBecause:(NSString *)reason;
 - (void)doAntiIdle;
-- (nullable NSString*)ansiColorsMatchingForeground:(NSDictionary*)fg andBackground:(NSDictionary*)bg inBookmark:(Profile*)aDict;
+- (nullable NSString*)ansiColorsMatchingForeground:(nullable NSDictionary*)fg andBackground:(nullable NSDictionary*)bg inBookmark:(Profile*)aDict;
 
 - (void)changeFontSizeDirection:(int)dir;
 - (void)setFontTable:(iTermFontTable *)fontTable
@@ -1290,7 +1330,7 @@ webViewConfiguration:(nullable WKWebViewConfiguration *)webViewConfiguration
 - (void)revealPromptMarkWithID:(NSString *)guid;
 - (void)saveScrollPositionWithName:(nullable NSString *)name;
 - (void)renameMark:(id<iTermGenericNamedMarkReading>)mark to:(nullable NSString *)newName;
-- (NSArray<id<iTermGenericNamedMarkReading>> *)namedMarks;
+- (nullable NSArray<id<iTermGenericNamedMarkReading>> *)namedMarks;
 - (void)removeNamedMark:(id<iTermGenericNamedMarkReading>)mark;
 - (BOOL)canAddNamedMark;
 
@@ -1439,7 +1479,7 @@ webViewConfiguration:(nullable WKWebViewConfiguration *)webViewConfiguration
 // Whether a program-set OSC 0/1/2 title should enable TemporarySessionName.
 // Exposed for testing.
 + (BOOL)programOSCTitleShouldEnableTemporaryNameForComponents:(NSUInteger)components;
-- (void)profileNameDidChangeTo:(NSString *)name;
+- (void)profileNameDidChangeTo:(nullable NSString *)name;
 - (void)profileDidChangeToProfileWithName:(NSString *)name;
 - (void)updateStatusBarStyle;
 - (BOOL)checkForCyclesInSwiftyStrings;
@@ -1467,7 +1507,7 @@ webViewConfiguration:(nullable WKWebViewConfiguration *)webViewConfiguration
 - (BOOL)handleKeyUpWithBuckyBits:(NSEvent *)event;
 - (BOOL)handleFlagsChangedWithBuckyBits:(NSEvent *)event;
 - (CGFloat)desiredRightExtra;
-+ (CGFloat)desiredRightExtraForProfile:(Profile *)profile
++ (CGFloat)desiredRightExtraForProfile:(nullable Profile *)profile
                                session:(nullable PTYSession *)session;
 
 // Portion of desiredRightExtra contributed by right-gutter panels (the rest
@@ -1475,11 +1515,14 @@ webViewConfiguration:(nullable WKWebViewConfiguration *)webViewConfiguration
 // timestamps at the inner edge of the panel area instead of all the way at
 // PTYTextView's right edge.
 - (CGFloat)desiredPanelReservation;
-+ (CGFloat)desiredPanelReservationForProfile:(Profile *)profile
++ (CGFloat)desiredPanelReservationForProfile:(nullable Profile *)profile
                                      session:(nullable PTYSession *)session;
 - (void)showError:(NSString *)message suppressionKey:(NSString *)key identifier:(NSString *)identifier;
 - (void)dismissAnnouncementWithIdentifier:(NSString *)identifier;
 - (void)sync;
+// Syncs the screen with the mutation thread without refreshing the textview.
+- (VT100SyncResult)syncCheckingTriggers:(VT100ScreenTriggerCheckType)checkTriggers
+                          resetOverflow:(BOOL)resetOverflow;
 - (void)toggleSettingWithKey:(NSString *)key
                    isProfile:(BOOL)isProfile;
 - (void)moveToolbarTo:(PTYSession *)destination;
@@ -1489,7 +1532,7 @@ webViewConfiguration:(nullable WKWebViewConfiguration *)webViewConfiguration
 // Pure transformation: produces the protobuf cell style for a given screen_char_t
 // and its iTermExternalAttribute. Exposed as a class method for unit testing.
 + (ITMCellStyle *)protoStyleForCharacter:(screen_char_t)c
-                       externalAttributes:(iTermExternalAttribute *)ea;
+                       externalAttributes:(nullable iTermExternalAttribute *)ea;
 
 // Pure transformation: produces the text of a line plus its run-length-encoded
 // code-point counts and cell styles. Exposed as a class method for unit testing.

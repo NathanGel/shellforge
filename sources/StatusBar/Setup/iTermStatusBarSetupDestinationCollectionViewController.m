@@ -13,6 +13,7 @@
 #import "iTermStatusBarSetupKnobsViewController.h"
 #import "iTermStatusBarLayout.h"
 #import "iTermStatusBarTextComponent.h"
+#import "iTerm2SharedARC-Swift.h"
 
 #import "NSArray+iTerm.h"
 #import "NSColor+iTerm.h"
@@ -308,7 +309,7 @@ draggingImageForItemsAtIndexPaths:(NSSet<NSIndexPath *> *)indexPaths
                                  item.view.frame.size.height / 2);
     *dragImageOffset = NSMakePoint(center.x - locationInItem.x,
                                    center.y - locationInItem.y);
-    return item.view.snapshot;
+    return item.view.it_snapshot;
 }
 
 - (NSDragOperation)collectionView:(NSCollectionView *)collectionView

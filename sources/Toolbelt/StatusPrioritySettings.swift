@@ -3,12 +3,31 @@ import Foundation
 struct StatusPriorityEntry: Codable, Equatable {
     var pattern: String
     var notify: Bool = false
+    // Colors to draw a matching status in instead of the ones the program
+    // sent, as sRGB #rrggbb. nil keeps the program's color. Overrides change
+    // only how a status is drawn, never what is stored for it.
+    var dotColor: String? = nil
+    var textColor: String? = nil
 }
 
 @objc(iTermStatusPrioritySettings)
 class StatusPrioritySettings: NSObject {
     @objc static let shared = StatusPrioritySettings()
-    static let didChangeNotification = Notification.Name("StatusPrioritySettingsDidChange")
+    @objc static let didChangeNotification = Notification.Name("StatusPrioritySettingsDidChange")
+    /// Posted when a color override changes, as soon as it does (at most once
+    /// per pass through the run loop), so what is drawn can follow a color
+    /// picker live. didChangeNotification follows later, once the change is
+    /// saved.
+    static let colorsDidChangeNotification = Notification.Name("StatusPriorityColorsDidChange")
+
+    /// Every notification after which a status may need drawing in different
+    /// colors. Any edit to the list can change that, not only a color edit:
+    /// undo, deleting or reordering entries, or editing a pattern changes
+    /// which entry a status matches first. Observe all of these to keep
+    /// colors current.
+    @objc static var displayColorsNotificationNames: [NSNotification.Name] {
+        [colorsDidChangeNotification, didChangeNotification]
+    }
 
     private static let defaultsKey = "StatusPriorities"
     private static let entriesDefaultsKey = "StatusPriorityEntries"
@@ -19,14 +38,20 @@ class StatusPrioritySettings: NSObject {
     // sharing the same prefs folder, which would add the patterns back to the
     // shared list there.
     private static let addedDoneAndErrorDefaultsKey = "StatusPriorityAddedDoneAndError"
+    // The same for the background pattern, added later on its own so that a
+    // list already given done and error still gets it.
+    private static let addedBackgroundDefaultsKey = "StatusPriorityAddedBackground"
 
     /// Default priority patterns. Matching is a lowercased-substring test
     /// against status text that arrives over the wire protocol, which is
     /// inherently English, so these stay stable English substrings regardless
     /// of the app's UI language. A program waiting on the user comes first,
     /// then one whose finished (or failed) result the user has not seen yet,
-    /// then one still working. Idle comes last: nothing there needs the user.
-    static let defaultPatterns = ["wait", "done", "error", "work", "idle"]
+    /// then one still working, then one whose own turn is over while work it
+    /// started keeps running in the background (it will take input, and its
+    /// results are still on the way). Idle comes last: nothing there needs the
+    /// user.
+    static let defaultPatterns = ["wait", "done", "error", "work", "background", "idle"]
 
     /// When enabled, all sessions in a workgroup collapse to a single row in
     /// the Session Status tool. Defaults to off to preserve prior behavior.
@@ -43,21 +68,36 @@ class StatusPrioritySettings: NSObject {
 
     private(set) var entries: [StatusPriorityEntry] {
         didSet {
-            save()
+            if !deferringSave {
+                save()
+            }
         }
     }
+
+    // A live color picker changes a color on every mouse move. Saving writes
+    // a synced key and posts didChangeNotification, which re-sorts the
+    // Session Status tool, so color changes are saved once the picking
+    // pauses rather than each time.
+    private var deferringSave = false
+    private var pendingColorSave: Timer?
+    private var colorsDidChangePostScheduled = false
+    private static let colorSaveDelay: TimeInterval = 0.5
 
     var patterns: [String] {
         entries.map { $0.pattern }
     }
 
     private func save() {
+        pendingColorSave?.invalidate()
+        pendingColorSave = nil
         if let data = try? JSONEncoder().encode(entries) {
             iTermUserDefaults.userDefaults().set(data, forKey: Self.entriesDefaultsKey)
         }
-        // Whatever the user saves is already a list that knows about done and
-        // error; a pattern missing from it was left out on purpose.
+        // Whatever the user saves is already a list that knows about done,
+        // error and background; a pattern missing from it was left out on
+        // purpose.
         iTermUserDefaults.userDefaults().set(true, forKey: Self.addedDoneAndErrorDefaultsKey)
+        iTermUserDefaults.userDefaults().set(true, forKey: Self.addedBackgroundDefaultsKey)
         // Remove legacy key on save
         iTermUserDefaults.userDefaults().removeObject(forKey: Self.defaultsKey)
         NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
@@ -81,19 +121,27 @@ class StatusPrioritySettings: NSObject {
         }
         var needsMigration = false
         if let loaded {
-            if userDefaults.bool(forKey: Self.addedDoneAndErrorDefaultsKey) {
-                entries = loaded
-            } else {
-                entries = Self.addingDoneAndError(to: loaded)
+            var migrated = loaded
+            if !userDefaults.bool(forKey: Self.addedDoneAndErrorDefaultsKey) {
+                migrated = Self.addingDoneAndError(to: migrated)
                 needsMigration = true
             }
+            if !userDefaults.bool(forKey: Self.addedBackgroundDefaultsKey) {
+                migrated = Self.addingBackground(to: migrated)
+                needsMigration = true
+            }
+            entries = migrated
         } else {
             // Nothing saved, so nothing to migrate and nothing to record: the
-            // defaults already include done and error, and save() records the
-            // flag along with the first list the user saves.
+            // defaults already include done, error and background, and save()
+            // records the flags along with the first list the user saves.
             entries = Self.defaultPatterns.map { StatusPriorityEntry(pattern: $0) }
         }
         super.init()
+        NotificationCenter.default.addObserver(self,
+                                               selector: #selector(applicationWillTerminate(_:)),
+                                               name: NSApplication.willTerminateNotification,
+                                               object: nil)
         if needsMigration {
             // didSet does not run during init. Write the list directly rather
             // than through save(), whose notification could reach an observer
@@ -102,18 +150,29 @@ class StatusPrioritySettings: NSObject {
         }
     }
 
-    /// Saves a list that has been given done and error, and records that it
-    /// was. Reports the change as a migration so a custom settings folder that
-    /// still holds the unmigrated list does not count it as an unsaved edit at
-    /// quit. Internal for testing.
+    /// Saves a list that has been given done, error and background, and
+    /// records that it was. Reports the change as a migration so a custom
+    /// settings folder that still holds the unmigrated list does not count it
+    /// as an unsaved edit at quit. Internal for testing.
     static func writeMigratedEntries(_ entries: [StatusPriorityEntry], to userDefaults: UserDefaults) {
-        iTermUserDefaults.migrateKeys([entriesDefaultsKey, defaultsKey, addedDoneAndErrorDefaultsKey],
+        iTermUserDefaults.migrateKeys([entriesDefaultsKey, defaultsKey, addedDoneAndErrorDefaultsKey,
+                                       addedBackgroundDefaultsKey],
                                       in: userDefaults) {
             if let data = try? JSONEncoder().encode(entries) {
                 userDefaults.set(data, forKey: entriesDefaultsKey)
                 userDefaults.removeObject(forKey: defaultsKey)
             }
             userDefaults.set(true, forKey: addedDoneAndErrorDefaultsKey)
+            userDefaults.set(true, forKey: addedBackgroundDefaultsKey)
+        }
+    }
+
+    /// The first entry whose pattern matches `status` under the same
+    /// lowercased-substring rule priority(for:) applies.
+    private static func index(matching status: String, in entries: [StatusPriorityEntry]) -> Int? {
+        return entries.firstIndex { entry in
+            let pattern = entry.pattern.lowercased()
+            return !pattern.isEmpty && status.contains(pattern)
         }
     }
 
@@ -122,12 +181,6 @@ class StatusPrioritySettings: NSObject {
     /// whatever matches “waiting” (or first, if nothing does), unless the list
     /// already has a pattern that matches them.
     static func addingDoneAndError(to saved: [StatusPriorityEntry]) -> [StatusPriorityEntry] {
-        func index(matching status: String, in entries: [StatusPriorityEntry]) -> Int? {
-            return entries.firstIndex { entry in
-                let pattern = entry.pattern.lowercased()
-                return !pattern.isEmpty && status.contains(pattern)
-            }
-        }
         // Before done and error existed, a finished or failed turn reported
         // idle, so whoever asked to be notified about that keeps being
         // notified about the same moment under its new name.
@@ -143,6 +196,25 @@ class StatusPrioritySettings: NSObject {
                 DLog("Saved status priorities already match \(status)")
             }
         }
+        return result
+    }
+
+    /// Lists saved before the background status existed rank it below
+    /// everything the user listed. Puts it where the defaults do, just after
+    /// whatever matches “working”, or else just before whatever matches
+    /// “idle”, or else last, unless the list already has a pattern that
+    /// matches it. It does not notify: until it existed this moment was still
+    /// “working”, which changed nothing anyone could be notified about.
+    static func addingBackground(to saved: [StatusPriorityEntry]) -> [StatusPriorityEntry] {
+        guard index(matching: "background", in: saved) == nil else {
+            DLog("Saved status priorities already match background")
+            return saved
+        }
+        let insertionIndex = index(matching: "working", in: saved).map { $0 + 1 }
+            ?? index(matching: "idle", in: saved)
+            ?? saved.count
+        var result = saved
+        result.insert(StatusPriorityEntry(pattern: "background"), at: insertionIndex)
         return result
     }
 
@@ -168,6 +240,60 @@ class StatusPrioritySettings: NSObject {
             }
         }
         return entries.count
+    }
+
+    /// The first entry whose pattern matches the status text, under the same
+    /// lowercased-substring rule as priority(for:).
+    private func entry(matching statusText: String?) -> StatusPriorityEntry? {
+        guard let statusText else {
+            return nil
+        }
+        let lower = statusText.lowercased()
+        return entries.first { entry in
+            let pattern = entry.pattern.lowercased()
+            return !pattern.isEmpty && lower.contains(pattern)
+        }
+    }
+
+    /// The dot color the user chose for statuses like this one, or nil to
+    /// draw the color the program sent. Only the first matching entry counts,
+    /// so a status that matches an entry without a color is not colored by a
+    /// later entry.
+    func dotColorOverride(for statusText: String?) -> iTermSRGBColor? {
+        return entry(matching: statusText)?.dotColor.flatMap(Self.srgbColor(hex:))
+    }
+
+    /// The status text color the user chose for statuses like this one, or
+    /// nil to draw the color the program sent.
+    func textColorOverride(for statusText: String?) -> iTermSRGBColor? {
+        return entry(matching: statusText)?.textColor.flatMap(Self.srgbColor(hex:))
+    }
+
+    /// Parses #rrggbb. Internal for testing.
+    static func srgbColor(hex: String) -> iTermSRGBColor? {
+        guard hex.hasPrefix("#"), hex.count == 7,
+              let value = UInt32(hex.dropFirst(), radix: 16) else {
+            return nil
+        }
+        return iTermSRGBColor(r: Double((value >> 16) & 0xff) / 255.0,
+                              g: Double((value >> 8) & 0xff) / 255.0,
+                              b: Double(value & 0xff) / 255.0)
+    }
+
+    /// Formats a color as sRGB #rrggbb, or nil for no color. Internal for
+    /// testing.
+    static func hexString(_ color: NSColor?) -> String? {
+        guard let srgb = color?.usingColorSpace(.sRGB) else {
+            return nil
+        }
+        func component(_ value: CGFloat) -> Int {
+            return Int((min(1, max(0, value)) * 255).rounded())
+        }
+        // Localization unneeded
+        return String(format: "#%02x%02x%02x",
+                      component(srgb.redComponent),
+                      component(srgb.greenComponent),
+                      component(srgb.blueComponent))
     }
 
     /// Returns whether a notification should be posted for the given status text.
@@ -212,6 +338,55 @@ class StatusPrioritySettings: NSObject {
         entries = updated
     }
 
+    func setDotColor(_ color: String?, at index: Int) {
+        updateColors { $0[index].dotColor = color }
+    }
+
+    func setTextColor(_ color: String?, at index: Int) {
+        updateColors { $0[index].textColor = color }
+    }
+
+    /// Writes a color change the save of which is still pending. Internal for
+    /// testing.
+    func flushPendingColorSave() {
+        guard pendingColorSave != nil else {
+            return
+        }
+        save()
+    }
+
+    private func updateColors(_ mutate: (inout [StatusPriorityEntry]) -> ()) {
+        var updated = entries
+        mutate(&updated)
+        guard updated != entries else {
+            return
+        }
+        deferringSave = true
+        entries = updated
+        deferringSave = false
+
+        pendingColorSave?.invalidate()
+        pendingColorSave = Timer.scheduledTimer(withTimeInterval: Self.colorSaveDelay,
+                                                repeats: false) { [weak self] _ in
+            self?.flushPendingColorSave()
+        }
+        guard !colorsDidChangePostScheduled else {
+            return
+        }
+        colorsDidChangePostScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else {
+                return
+            }
+            colorsDidChangePostScheduled = false
+            NotificationCenter.default.post(name: Self.colorsDidChangeNotification, object: self)
+        }
+    }
+
+    @objc private func applicationWillTerminate(_ notification: Notification) {
+        flushPendingColorSave()
+    }
+
     func reorder(from sourceIndex: Int, to destinationIndex: Int) {
         var updated = entries
         let item = updated.remove(at: sourceIndex)
@@ -242,9 +417,20 @@ private struct PriorityRow: CRUDRow {
             return .string(entry.pattern)
         case 1:
             return .boolean(entry.notify)
+        case 2:
+            return .color(Self.color(entry.dotColor))
+        case 3:
+            return .color(Self.color(entry.textColor))
         default:
             return .string("")
         }
+    }
+
+    private static func color(_ hex: String?) -> NSColor? {
+        guard let srgb = hex.flatMap(StatusPrioritySettings.srgbColor(hex:)) else {
+            return nil
+        }
+        return NSColor(srgbRed: srgb.r, green: srgb.g, blue: srgb.b, alpha: 1)
     }
 }
 
@@ -321,38 +507,60 @@ private final class StatusPriorityPopover: NSObject {
 }
 
 /// Sizes the priority popover to fit its localized titles. English fits the
-/// minimum size; longer translations widen the popover, the Notify column, or
-/// the instructions. Internal for testing.
+/// minimum size; longer translations widen the popover, the fixed-width
+/// columns, or the instructions. Internal for testing.
 struct StatusPriorityPopoverLayout {
-    static let minimumWidth: CGFloat = 280
+    static let minimumWidth: CGFloat = 320
     static let minimumHeight: CGFloat = 322
     static let margin: CGFloat = 10
     static let minimumNotifyColumnWidth: CGFloat = 44
+    static let minimumColorColumnWidth: CGFloat = 36
+    static let minimumPatternColumnWidth: CGFloat = 120
     static let minimumLabelHeight: CGFloat = 48
     // Room a table header cell needs around its text.
     private static let headerPadding: CGFloat = 10
+    // Generous allowance for the table's intercell spacing and scroller.
+    private static let tableChrome: CGFloat = 24
 
     let width: CGFloat
     let height: CGFloat
     let notifyColumnWidth: CGFloat
+    let colorColumnWidths: [CGFloat]
     let labelHeight: CGFloat
 
-    init(notifyTitle: String, checkboxTitles: [String], instructions: String) {
+    /// The fixed-width columns' total, which is what the pattern column
+    /// does not get.
+    var fixedColumnsWidth: CGFloat {
+        notifyColumnWidth + colorColumnWidths.reduce(0, +)
+    }
+
+    init(notifyTitle: String, colorTitles: [String], checkboxTitles: [String], instructions: String) {
         let widestCheckbox = checkboxTitles.map {
             ceil(NSButton(checkboxWithTitle: $0, target: nil, action: nil).fittingSize.width)
         }.max() ?? 0
-        width = max(Self.minimumWidth, widestCheckbox + 2 * Self.margin)
 
-        let headerCell = NSTableHeaderCell(textCell: notifyTitle)
-        let headerFont = headerCell.font ?? NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
-        let headerTextWidth = (notifyTitle as NSString).size(withAttributes: [.font: headerFont]).width
-        notifyColumnWidth = max(Self.minimumNotifyColumnWidth, ceil(headerTextWidth + Self.headerPadding))
+        notifyColumnWidth = max(Self.minimumNotifyColumnWidth, Self.headerWidth(notifyTitle))
+        colorColumnWidths = colorTitles.map {
+            max(Self.minimumColorColumnWidth, Self.headerWidth($0))
+        }
+        let columnsWidth = Self.minimumPatternColumnWidth + notifyColumnWidth +
+            colorColumnWidths.reduce(0, +) + Self.tableChrome
+        width = max(Self.minimumWidth,
+                    widestCheckbox + 2 * Self.margin,
+                    ceil(columnsWidth + 2 * Self.margin))
 
         let label = Self.makeInstructionsLabel(instructions)
         label.preferredMaxLayoutWidth = width - 2 * Self.margin
         labelHeight = max(Self.minimumLabelHeight, ceil(label.fittingSize.height))
 
         height = Self.minimumHeight + labelHeight - Self.minimumLabelHeight
+    }
+
+    private static func headerWidth(_ title: String) -> CGFloat {
+        let headerCell = NSTableHeaderCell(textCell: title)
+        let headerFont = headerCell.font ?? NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
+        let textWidth = (title as NSString).size(withAttributes: [.font: headerFont]).width
+        return ceil(textWidth + headerPadding)
     }
 
     static func makeInstructionsLabel(_ text: String) -> NSTextField {
@@ -370,17 +578,21 @@ final class StatusPriorityViewController: NSViewController, CRUDTableViewControl
         var showStatusOnTabs: String
         var mergeWorkgroups: String
         var notify: String
+        var dotColor: String
+        var textColor: String
 
         static var localized: Titles {
             Titles(instructions: String(localized: "StatusPriority.InstructionsLabel", defaultValue: "Statuses are sorted by priority. Items near the top have higher priority. Drag to reorder. Click to edit.", comment: "Instructional label at the top of the status priority settings"),
                    showStatusOnTabs: String(localized: "StatusPriority.ShowStatusOnTabs", defaultValue: "Show status on tabs", comment: "Checkbox in the Session Status settings popover. When on, a session’s status appears on its tab, both as a colored dot and as text in the tab subtitle."),
                    mergeWorkgroups: String(localized: "StatusPriority.MergeWorkgroups", defaultValue: "Merge workgroup statuses", comment: "Checkbox to merge workgroup statuses"),
-                   notify: String(localized: "StatusPriority.NotifyColumn", defaultValue: "Notify", comment: "Title of the Notify table column"))
+                   notify: String(localized: "StatusPriority.NotifyColumn", defaultValue: "Notify", comment: "Title of the Notify table column"),
+                   dotColor: String(localized: "StatusPriority.DotColorColumn", defaultValue: "Dot", comment: "Title of a table column of color wells in the Session Status settings popover. Each well sets the color of the dot drawn next to a status that matches the row’s pattern, in place of the color the program sent. Keep it short: the column is narrow."),
+                   textColor: String(localized: "StatusPriority.TextColorColumn", defaultValue: "Text", comment: "Title of a table column of color wells in the Session Status settings popover. Each well sets the color of the status text for a status that matches the row’s pattern, in place of the color the program sent. Keep it short: the column is narrow."))
         }
     }
 
     private let titles: Titles
-    private var notifyColumnWidth = StatusPriorityPopoverLayout.minimumNotifyColumnWidth
+    private var fixedColumnsWidth = StatusPriorityPopoverLayout.minimumNotifyColumnWidth
 
     init(titles: Titles = .localized) {
         self.titles = titles
@@ -408,10 +620,13 @@ final class StatusPriorityViewController: NSViewController, CRUDTableViewControl
         let subtitleTitle = titles.showStatusOnTabs
         let mergeTitle = titles.mergeWorkgroups
         let notifyTitle = titles.notify
+        let colorTitles = [titles.dotColor, titles.textColor]
         let layout = StatusPriorityPopoverLayout(notifyTitle: notifyTitle,
+                                                 colorTitles: colorTitles,
                                                  checkboxTitles: [subtitleTitle, mergeTitle],
                                                  instructions: instructions)
-        notifyColumnWidth = layout.notifyColumnWidth
+        let notifyColumnWidth = layout.notifyColumnWidth
+        fixedColumnsWidth = layout.fixedColumnsWidth
 
         let width = layout.width
         let height = layout.height
@@ -500,6 +715,22 @@ final class StatusPriorityViewController: NSViewController, CRUDTableViewControl
         notifyColumn.maxWidth = notifyColumnWidth
         tv.addTableColumn(notifyColumn)
 
+        let colorTooltips = [
+            String(localized: "StatusPriority.DotColorTooltip", defaultValue: "Color of the dot for statuses that match this pattern. Leave it empty to use the color the program chose.", comment: "Tooltip for the Dot column of color wells in the Session Status settings popover"),
+            String(localized: "StatusPriority.TextColorTooltip", defaultValue: "Color of the status text for statuses that match this pattern. Leave it empty to use the color the program chose.", comment: "Tooltip for the Text column of color wells in the Session Status settings popover")
+        ]
+        // Localization unneeded
+        let colorIdentifiers = ["DotColor", "TextColor"]
+        for i in 0..<colorTitles.count {
+            let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(colorIdentifiers[i]))
+            column.title = colorTitles[i]
+            column.headerToolTip = colorTooltips[i]
+            column.width = layout.colorColumnWidths[i]
+            column.minWidth = layout.colorColumnWidths[i]
+            column.maxWidth = layout.colorColumnWidths[i]
+            tv.addTableColumn(column)
+        }
+
         scrollView.documentView = tv
         self.tableView = tv
         container.addSubview(scrollView)
@@ -507,7 +738,9 @@ final class StatusPriorityViewController: NSViewController, CRUDTableViewControl
         let dataProvider = PriorityDataProvider()
         dataProvider.viewController = self
         let schema = CRUDSchema(columns: [CRUDColumn(type: .string),
-                                          CRUDColumn(type: .boolean)],
+                                          CRUDColumn(type: .boolean),
+                                          CRUDColumn(type: .color),
+                                          CRUDColumn(type: .color)],
                                 dataProvider: dataProvider)
         crudController = CRUDTableViewController(tableView: tv,
                                                   addRemove: addRemove,
@@ -522,12 +755,17 @@ final class StatusPriorityViewController: NSViewController, CRUDTableViewControl
         crudController?.reload()
     }
 
+    override func viewWillDisappear() {
+        super.viewWillDisappear()
+        StatusPrioritySettings.shared.flushPendingColorSave()
+    }
+
     override func viewDidLayout() {
         super.viewDidLayout()
         guard let tv = tableView, let scrollView = tv.enclosingScrollView else { return }
         let patternColumn = tv.tableColumns[0]
         let spacing = tv.intercellSpacing.width * CGFloat(tv.numberOfColumns)
-        let newWidth = scrollView.contentSize.width - notifyColumnWidth - spacing
+        let newWidth = scrollView.contentSize.width - fixedColumnsWidth - spacing
         patternColumn.width = newWidth
     }
 
@@ -568,6 +806,20 @@ final class StatusPriorityViewController: NSViewController, CRUDTableViewControl
                                newValue: Bool) {
         crudController?.undoable {
             StatusPrioritySettings.shared.setNotify(newValue, at: row)
+        }
+    }
+
+    func crudColorDidChange(_ sender: CRUDTableViewController<StatusPriorityViewController>,
+                            row: Int,
+                            column: Int,
+                            newValue: NSColor?) {
+        let hex = StatusPrioritySettings.hexString(newValue)
+        crudController?.undoable {
+            if column == 2 {
+                StatusPrioritySettings.shared.setDotColor(hex, at: row)
+            } else {
+                StatusPrioritySettings.shared.setTextColor(hex, at: row)
+            }
         }
     }
 

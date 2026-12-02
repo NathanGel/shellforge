@@ -19,6 +19,7 @@
 #import "URLAction.h"
 #import "iTermAdvancedSettingsModel.h"
 #import "iTermApplication.h"
+#import "iTerm2SharedARC-Swift.h"
 #import "iTermApplicationDelegate.h"
 #import "iTermBackgroundCommandRunner.h"
 #import "iTermExpressionEvaluator.h"
@@ -113,6 +114,31 @@
                                      completion:completion];
     }];
     return canceller;
+}
+
+- (URLAction *)hypertextLinkActionAtCoord:(VT100GridCoord)visualCoord {
+    if (visualCoord.y < 0) {
+        return nil;
+    }
+    if ([self.delegate urlActionHelper:self imageInfoAt:visualCoord]) {
+        // A click opens the image rather than the link.
+        return nil;
+    }
+    iTermTextExtractor *extractor = [self.delegate urlActionHelperNewTextExtractor:self];
+    extractor.supportBidi = [iTermPreferences bidiEnabled];
+    const VT100GridCoord logicalCoord = [extractor logicalCoordForVisualCoord:visualCoord];
+    if ([extractor characterAt:logicalCoord].code == 0) {
+        return nil;
+    }
+    // Divider columns are logical, so pick the window with the logical coord.
+    [extractor restrictToLogicalWindowIncludingCoord:logicalCoord];
+    URLAction *action = [iTermURLActionFactory urlActionForHypertextLinkAtCoord:logicalCoord extractor:extractor];
+    // The cheap hyperlink check goes first; the prompt lookup runs only on a cell with a link.
+    if (action && [iTermURLActionFactory urlActionForPromptAtCoord:logicalCoord extractor:extractor]) {
+        // A click shows the prompt's command info rather than opening the link.
+        return nil;
+    }
+    return action;
 }
 
 - (NSURL *)urlForCopyAtCoord:(VT100GridCoord)visualCoord {
@@ -297,15 +323,18 @@ workingDirectory:(NSString *)workingDirectory
         return;
     }
     if ([url.scheme isEqualToString:@"file"] && url.fragment) {
-        NSArray<NSString *> *parts = [url.fragment componentsSeparatedByString:@":"];
-        NSString *lineNumber = (parts.count > 0) ? parts[0] : nil;
-        NSString *columnNumber = (parts.count > 1) ? parts[1] : nil;
+        // A fragment that isn't a line location (e.g., an HTML anchor) yields nil line and
+        // column, so it is opened with the fragment intact rather than as file:fragment.
+        iTermFileURLFragmentLocation *location = [[iTermFileURLFragmentLocation alloc] initWithFragment:url.fragment];
+        NSString *lineNumber = location.lineNumber;
+        NSString *columnNumber = location.columnNumber;
+        DLog(@"File URL fragment %@ parsed as line %@ column %@", url.fragment, lineNumber, columnNumber);
         NSDictionary *subs = [self semanticHistorySubstitutionsWithPrefix:@""
                                                                    suffix:url.path
                                                                      path:url.path
                                                          workingDirectory:workingDirectory
-                                                               lineNumber:lineNumber.isNumeric ? lineNumber : nil
-                                                             columnNumber:columnNumber.isNumeric && lineNumber.isNumeric ? columnNumber : nil];
+                                                               lineNumber:lineNumber
+                                                             columnNumber:columnNumber];
         [self.semanticHistoryController openPath:url.path
                                    orRawFilename:url.path
                                         fragment:url.fragment

@@ -169,22 +169,13 @@ final class ShellforgeHostTest: XCTestCase {
         XCTAssertEqual(info.object(forInfoDictionaryKey: "SUEnableAutomaticChecks") as? Bool, false)
     }
 
-    /// Sparkle asks its delegate before every check, scheduled or chosen, and is always refused:
-    /// iTerm2's builds are never offered. Outside tests that delegate is the app delegate; a test
-    /// host hands Sparkle iTermTestHostIsolation's instead, so both must refuse.
-    func testSparkleIsNeverAllowedToCheck() throws {
-        let appDelegate = try XCTUnwrap(NSApp.delegate as? NSObject)
-        let updaterClass = try XCTUnwrap(NSClassFromString("SUUpdater") as? NSObject.Type)
-        let updater = try XCTUnwrap(updaterClass.perform(NSSelectorFromString("sharedUpdater"))?.takeUnretainedValue() as? NSObject)
-        let sparkleDelegate = try XCTUnwrap(updater.value(forKey: "delegate") as? NSObject, "Sparkle has a delegate")
-        XCTAssertTrue(sparkleDelegate === TestHostIsolation.updaterDelegate, "a test host's Sparkle delegate is the isolation delegate")
-        let ask = NSSelectorFromString("updaterMayCheckForUpdates:")
-        typealias May = @convention(c) (AnyObject, Selector, AnyObject?) -> ObjCBool
-        for delegate in [appDelegate, sparkleDelegate] {
-            XCTAssertTrue(delegate.responds(to: ask), "\(type(of: delegate))")
-            let may = unsafeBitCast(delegate.method(for: ask), to: May.self)
-            XCTAssertFalse(may(delegate, ask, updater).boolValue, "\(type(of: delegate))")
-        }
+    /// Sparkle never starts, so it never checks iTerm2's appcasts or offers iTerm2's builds; the
+    /// backup update checker, which reads another iterm2.com appcast, never starts either.
+    @MainActor func testSparkleNeverStarts() {
+        XCTAssertTrue(iTermShellforgeUpdates.replacesSparkle)
+        SoftwareUpdater.shared.start()
+        BackupUpdateChecker.shared.start()
+        XCTAssertFalse(SoftwareUpdater.shared.canCheckForUpdates, "Sparkle did not start")
     }
 
     /// Check for Updates… is in the app menu once, and its action reaches Shellforge's controller,

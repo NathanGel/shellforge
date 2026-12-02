@@ -33,6 +33,8 @@ extern const CGFloat kPSMTabBarCellIconPadding;
 extern const CGFloat kPSMMinimumTitleWidth;
 extern const CGFloat kPSMTabBarIndicatorWidth;
 extern const CGFloat kPSMTabBarIconWidth;
+// How long after the pointer last moved over the bar it stops holding tabs.
+extern const NSTimeInterval PSMTabBarPointerHoldInterval;
 extern const CGFloat kPSMHideAnimationSteps;
 extern const CGSize PSMTabBarGraphicSize;
 extern const CGFloat PSMTabBarGraphicMargin;
@@ -45,6 +47,7 @@ extern const NSInteger kPSMStartResizeAnimation;
 
 @class PSMRolloverButton;
 @class PSMTabBarCell;
+@class PSMTabRichLine;
 @class PSMTabBarControl;
 @protocol PSMTabStyle;
 
@@ -80,6 +83,15 @@ extern PSMTabBarControlOptionKey PSMTabBarControlOptionPUAFontProvider;  // id<P
 - (NSDragOperation)tabView:(NSTabView *)tabView draggingEnteredTabBarForSender:(id<NSDraggingInfo>)sender;
 - (BOOL)tabView:(NSTabView *)tabView shouldAcceptDragFromSender:(id<NSDraggingInfo>)sender;
 - (nullable NSTabViewItem *)tabView:(NSTabView *)tabView unknownObjectWasDropped:(id <NSDraggingInfo>)sender;
+@optional
+// Outlines `tabViewItem` to show it is the one a tab switcher will select, or removes the
+// outline if it is nil.
+- (void)tabView:(NSTabView *)tabView setPreviewedTabViewItem:(nullable NSTabViewItem *)tabViewItem;
+// Where the tab bar is on screen, so a tab switcher can avoid covering it, or NSZeroRect if it is
+// not showing.
+- (NSRect)tabBarScreenFrameForTabView:(NSTabView *)tabView;
+// Closes `tabViewItem` as its close button would, including any confirmation.
+- (void)tabView:(NSTabView *)tabView closeTabViewItemWithConfirmation:(NSTabViewItem *)tabViewItem;
 @end
 
 // These methods are KVO-observed.
@@ -93,6 +105,9 @@ extern PSMTabBarControlOptionKey PSMTabBarControlOptionPUAFontProvider;  // id<P
 - (void)setObjectCount:(int)objectCount;
 - (nullable NSImage *)psmTabGraphic;
 - (nullable NSColor *)psmTabStatusSubtitleColor;
+// Rich content lines to draw in place of the title and subtitle, or nil to draw
+// those as usual.
+- (nullable NSArray<PSMTabRichLine *> *)psmTabRichLines;
 @end
 
 @protocol PSMTabBarControlDelegate<NSTabViewDelegate>
@@ -102,6 +117,11 @@ extern PSMTabBarControlOptionKey PSMTabBarControlOptionPUAFontProvider;  // id<P
 - (NSDragOperation)tabView:(NSTabView *)aTabView
     draggingEnteredTabBarForSender:(id<NSDraggingInfo>)tabView;
 - (BOOL)tabView:(NSTabView *)tabView shouldAcceptDragFromSender:(id<NSDraggingInfo>)sender;
+
+// The pointer stopped holding the tab bar (see pointerIsHoldingTabs): it left
+// the bar or stopped moving over it. A search or sort may hold back changes
+// to what the bar shows while the pointer holds it, so nothing moves under it.
+- (void)tabViewPointerDidReleaseTabBar:(NSTabView *)tabView;
 
 // Return NO to hide every tab's activity indicator, whether it would show
 // the busy state or progress. Defaults to YES. Call
@@ -124,6 +144,8 @@ extern PSMTabBarControlOptionKey PSMTabBarControlOptionPUAFontProvider;  // id<P
 // A single click on a tab group's chip: toggle the group's collapsed state
 // (checked with -respondsToSelector:).
 - (void)tabView:(NSTabView *)aTabView toggleCollapseOfTabGroup:(NSString *)tabGroupIdentifier;
+// Whether dragging a group's chip may start. YES if unimplemented.
+- (BOOL)tabView:(NSTabView *)aTabView shouldDragTabGroup:(NSString *)tabGroupIdentifier;
 
 //Drag and drop methods
 - (BOOL)tabView:(NSTabView *)aTabView shouldDragTabViewItem:(NSTabViewItem *)tabViewItem fromTabBar:(PSMTabBarControl *)tabBarControl;
@@ -140,12 +162,15 @@ extern PSMTabBarControlOptionKey PSMTabBarControlOptionPUAFontProvider;  // id<P
 // A whole tab group was dropped onto `destTabBar` (this window's or another's)
 // during a chip drag. `members` are the group's member tabs in order; insert them
 // before `anchor` (or at the end if nil), carrying the group's definition. The
-// delegate must move the whole block, not resolve per-tab membership.
+// delegate must move the whole block, not resolve per-tab membership. A non-nil
+// `parentGroupID` is the top-level group the drop landed inside, which the
+// dropped group becomes a sub-group of.
 - (void)tabView:(NSTabView*)aTabView
     dropGroupWithID:(NSString *)groupID
             members:(NSArray<NSTabViewItem *> *)members
            inTabBar:(PSMTabBarControl *)destTabBar
-  beforeTabViewItem:(nullable NSTabViewItem *)anchor;
+  beforeTabViewItem:(nullable NSTabViewItem *)anchor
+      parentGroupID:(nullable NSString *)parentGroupID;
 // A whole tab group was dropped outside any tab bar: tear it off into a new
 // window positioned at `screenPoint` (top-left), carrying the group's definition.
 - (void)tabView:(NSTabView*)aTabView
@@ -190,7 +215,11 @@ extern PSMTabBarControlOptionKey PSMTabBarControlOptionPUAFontProvider;  // id<P
 - (void)tabViewDidClickAddTabButton:(PSMTabBarControl *)tabView;
 - (BOOL)tabViewShouldDragWindow:(NSTabView *)tabView event:(NSEvent *)event;
 - (BOOL)tabViewShouldAllowDragOnAddTabButton:(NSTabView *)tabView;
-- (CGFloat)tabViewDesiredTabBarHeight:(NSTabView *)tabView;
+// tabView is nil while the bar is set up, before it has a tab view.
+- (CGFloat)tabViewDesiredTabBarHeight:(nullable NSTabView *)tabView;
+// Whether tabs show rich content (see -psmTabRichLines), which changes their
+// shape in some styles.
+- (BOOL)tabViewShowsRichTabContent:(NSTabView *)tabView;
 
 @end
 
@@ -227,6 +256,24 @@ extern const CGFloat PSMTabBarProgressBarHeight;
 // decoration (chip + enclosing outline) is left out of it. The live bar keeps
 // its decoration during the drag so groups remain visible as drop targets.
 @property(nonatomic, assign) BOOL suppressTabGroupRunDecoration;
+
+// Whether any chip may head a section (see -[PSMTabGroup isSectionHeading]).
+// When NO, the bar doesn't ask the data source while drawing.
+@property(nonatomic, assign) BOOL hasSectionHeadings;
+// How tall a section heading is: one line of text and a little room.
+@property(nonatomic, readonly) CGFloat sectionHeadingHeight;
+// The point size of section headings: that of the tab titles.
+@property(nonatomic, readonly) CGFloat sectionHeadingFontSize;
+// How far a vertical bar's tabs under a section heading sit in from its
+// leading edge.
+@property(nonatomic, readonly) CGFloat sectionTabIndent;
+// How far in from a section heading's leading edge its text starts and the
+// guide line beside its tabs runs. At most sectionTabIndent.
+@property(nonatomic, readonly) CGFloat sectionGuideOffset;
+// Set transiently while capturing a group drag image: when non-nil, only this
+// group's decoration and its sub-groups' are drawn. A sub-group's image then
+// leaves out the outline of the parent it sits in.
+@property(nonatomic, copy, nullable) NSString *onlyTabGroupRunDecorationIdentifier;
 // YES while a collapse/expand slide is running. A style can clip each cell's
 // drawing to its frame during the slide so a shrinking member's title cannot
 // overflow past the group outline.
@@ -284,6 +331,24 @@ extern const CGFloat PSMTabBarProgressBarHeight;
 // -addTabViewItem: sets up.
 - (NSMutableArray *)cells;
 
+// Multiple selection. Shift-clicking a tab selects every tab from the anchor
+// (the tab that was active when the selection began) through the clicked tab,
+// and makes the clicked tab active, as in Chrome. Any other change of the
+// active tab, a click without Shift, or moving a tab ends it. Collapsing a
+// group deselects its tabs.
+//
+// The selected tabs in bar order, including the active tab. Empty unless at
+// least two tabs are selected. A tab in the overflow menu or hidden in a
+// collapsed group never counts, so it is never acted on unseen.
+@property(nonatomic, readonly) NSArray<NSTabViewItem *> *multiSelectedTabViewItems;
+- (void)clearTabMultiSelection;
+// The tab cells from `anchor` through `target` inclusive, in bar order, leaving
+// out group chips, placeholders, and cells not drawn in the bar. Empty if either
+// cell is not in the bar.
+- (NSArray<PSMTabBarCell *> *)selectableTabCellsFromCell:(PSMTabBarCell *)anchor
+                                                  toCell:(PSMTabBarCell *)target
+    NS_SWIFT_NAME(selectableTabCells(from:to:));
+
 // special effects
 - (void)hideTabBar:(BOOL)hide animate:(BOOL)animate;
 - (BOOL)isTabBarHidden;
@@ -308,6 +373,44 @@ extern const CGFloat PSMTabBarProgressBarHeight;
 @property(nonatomic, assign) NSEdgeInsets insets;
 @property(nonatomic) CGFloat height;
 
+// A view shown at the top of a vertical bar, such as a search field. It is
+// centered in a band of topAccessoryBandHeight points at the bottom of
+// insets.top, so whoever sets the insets reserves the band by including it.
+// Hidden on a horizontal bar.
+@property(nonatomic, retain, nullable) NSView *topAccessoryView;
+@property(nonatomic) CGFloat topAccessoryBandHeight;
+
+// While a search is active, its query. Styles highlight matches in the text
+// they draw for tabs (see PSMTabSearchHighlight).
+@property(nonatomic, copy, nullable) NSString *searchHighlightQuery;
+
+// The order to show tabs in, when it isn't the tab view's, or nil. It
+// changes only where cells are drawn: the tab view's order is unchanged.
+// Items not listed are shown after the rest, in tab view order. Drags should
+// be refused while it is set, since a drop position means a tab view index.
+@property(nonatomic, copy, nullable) NSArray<NSTabViewItem *> *displayOrder;
+
+// Whether the pointer is over the bar, in a window that's frontmost there,
+// and either a mouse button is down or it has moved (or clicked, dragged, or
+// scrolled) within the last PSMTabBarPointerHoldInterval seconds. A
+// pointer resting over the bar doesn't hold tabs in place, or the bar could
+// go on showing stale state indefinitely.
+@property(nonatomic, readonly) BOOL pointerIsHoldingTabs;
+// For tests: overrides pointerIsHoldingTabs when not nil.
+@property(nonatomic, retain, nullable) NSNumber *pointerIsHoldingTabsForTesting;
+// For tests of the hold logic itself. Each replaces one input when set: the
+// hit test for whether the pointer is over the bar, NSEvent's pressed mouse
+// buttons, the clock (seconds, like systemUptime), and scheduling the idle
+// check (the block gets the delay; the test calls pointerIdleTimerDidFire).
+@property(nonatomic, retain, nullable) NSNumber *pointerIsInsideForTesting;
+@property(nonatomic, retain, nullable) NSNumber *pressedMouseButtonsForTesting;
+@property(nonatomic, copy, nullable) NSTimeInterval (^pointerClockForTesting)(void);
+@property(nonatomic, copy, nullable) void (^pointerIdleTimerSchedulerForTesting)(NSTimeInterval delay);
+// The pointer entered, moved, clicked, dragged, or scrolled over the bar.
+- (void)pointerDidMove;
+// The idle check. Public for tests.
+- (void)pointerIdleTimerDidFire;
+
 - (void)setTabColor:(nullable NSColor *)aColor forTabViewItem:(NSTabViewItem *) tabViewItem;
 - (nullable NSColor*)tabColorForTabViewItem:(NSTabViewItem*)tabViewItem;
 // Push every tab's group membership at once: identifiers[i] is the group id
@@ -320,11 +423,26 @@ extern const CGFloat PSMTabBarProgressBarHeight;
 // relaid out at most once per call.
 - (void)setTabGroupIdentifiers:(NSArray *)identifiers
                forTabViewItems:(NSArray<NSTabViewItem *> *)tabViewItems;
+// Like -setTabGroupIdentifiers:forTabViewItems:, also pushing each tab's
+// parent group (NSString, or NSNull for a top-level group or no group).
+// Nesting is one level deep: a sub-group's run, headed by its own chip, is
+// drawn inside its parent's run. A nil `parentIdentifiers` leaves parents
+// untouched.
+- (void)setTabGroupIdentifiers:(NSArray *)identifiers
+             parentIdentifiers:(nullable NSArray *)parentIdentifiers
+               forTabViewItems:(NSArray<NSTabViewItem *> *)tabViewItems;
 
 // Push per-tab collapsed state (parallel to setTabGroupIdentifiers:). A
 // collapsed member stays in the cell list and the tab view but is hidden in the
 // bar. `flags` are NSNumber booleans matched to `tabViewItems` by identity.
 - (void)setTabGroupCollapsedFlags:(NSArray<NSNumber *> *)flags
+                  forTabViewItems:(NSArray<NSTabViewItem *> *)tabViewItems;
+// Like -setTabGroupCollapsedFlags:forTabViewItems:, also pushing whether each
+// tab's PARENT group is collapsed (NSNumber booleans; a nil array leaves them
+// untouched). `flags` must already be YES for such a tab; this flag only
+// decides that the sub-group's chip is hidden along with its tabs.
+- (void)setTabGroupCollapsedFlags:(NSArray<NSNumber *> *)flags
+             parentCollapsedFlags:(nullable NSArray<NSNumber *> *)parentFlags
                   forTabViewItems:(NSArray<NSTabViewItem *> *)tabViewItems;
 
 // Enumerate each fully collapsed group's chip with its (derived) member count.
@@ -332,6 +450,19 @@ extern const CGFloat PSMTabBarProgressBarHeight;
                                                                        NSInteger memberCount,
                                                                        NSString *groupID))block
     NS_SWIFT_NAME(enumerateCollapsedTabGroupChips(block:));
+
+// The icon a collapsed group's chip shows for its hidden members, from the
+// tabGroupDataSource, or nil. Styles call this while drawing a collapsed chip.
+- (nullable NSImage *)attentionImageForTabGroupIdentifier:(NSString *)groupID;
+
+// The rich content lines a collapsed group's chip shows below its name, from
+// the tabGroupDataSource, or nil to show only the name, as when the style
+// doesn't show lines on collapsed chips.
+- (nullable NSArray<PSMTabRichLine *> *)richLinesForTabGroupIdentifier:(NSString *)groupID;
+
+// Call when the attention icon of a group may have changed (a member's icon
+// changed while the group is collapsed). Redraws the group's chip.
+- (void)tabGroupAttentionDidChangeForIdentifier:(NSString *)groupID;
 
 // The id of the collapsed group the in-flight drag would join if dropped now, or
 // nil. Styles highlight that group's chip as the drop target (a collapsed group
@@ -438,12 +569,29 @@ extern const CGFloat PSMTabBarProgressBarHeight;
 - (CGFloat)widthOfTabGroupChipCell:(PSMTabBarCell *)cell;
 // Width of a horizontal group-chip cell from explicit state, for a synthesized
 // chip (e.g. a drag chip not in the control's cells): a collapsed chip is wider
-// (member-count badge + chevron).
+// (member-count badge + chevron). `nested` is YES for a sub-group's chip.
 - (CGFloat)widthOfTabGroupChipCellForIdentifier:(NSString *)identifier
                                       collapsed:(BOOL)collapsed
-                                    memberCount:(NSInteger)memberCount;
-// Height of a vertical group-chip cell (a one-row header band).
+                                    memberCount:(NSInteger)memberCount
+                                         nested:(BOOL)nested;
+// Removes cells from the end of a vertical bar's origins until `rowHeight` is
+// free between `end` (or the last removed origin) and `available`.
++ (void)reclaimRowForOverflowButtonInOrigins:(NSMutableArray<NSNumber *> *)origins
+                                         end:(CGFloat)end
+                                   available:(CGFloat)available
+                                   rowHeight:(CGFloat)rowHeight;
+// Height of a vertical group-chip cell. An expanded group's chip is a
+// one-row header band. A collapsed chip showing rich content lines is at
+// least a tab row tall, and taller if its lines need it.
 - (CGFloat)heightOfTabGroupChipCell:(PSMTabBarCell *)cell;
+- (CGFloat)heightOfTabGroupChipCell:(PSMTabBarCell *)cell collapsed:(BOOL)collapsed;
+
+// The width a collapsed chip whose own width is `width` gets when laid out
+// among `cells` on a horizontal bar. It differs only when the chip shares the
+// tabs' width because it shows rich content lines. For paths that size a chip
+// outside a full layout, such as a drag.
+- (CGFloat)settledWidthOfCollapsedTabGroupChipWithWidth:(CGFloat)width
+                                                  cells:(NSArray<PSMTabBarCell *> *)cells;
 // Map an NSTabView index to the index of the corresponding tab cell in a
 // cell list that includes chip cells (returns cells.count if past the end).
 + (NSInteger)cellIndexForTabIndex:(NSInteger)tabIndex inCells:(NSArray<PSMTabBarCell *> *)cells;
@@ -487,6 +635,12 @@ extern const CGFloat PSMTabBarProgressBarHeight;
 - (void)setIcon:(nullable NSImage *)icon forTabWithIdentifier:(nullable id)identifier;
 - (void)setObjectCount:(NSInteger)objectCount forTabWithIdentifier:(nullable id)identifier;
 - (void)graphicDidChangeForTabWithIdentifier:(nullable id)identifier;
+// Call when a tab's rich content lines change. Redraws the tab and moves its
+// activity indicator, whose place depends on whether the tab has lines.
+- (void)richContentDidChangeForTabWithIdentifier:(nullable id)identifier;
+
+// Whether the delegate says tabs show rich content.
+@property(nonatomic, readonly) BOOL showsRichTabContent;
 
 - (void)setTabsHaveCloseButtons:(BOOL)tabsHaveCloseButtons;
 // Re-asks the delegate whether to show activity indicators and updates the

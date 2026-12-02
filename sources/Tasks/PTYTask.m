@@ -77,6 +77,9 @@ static void HandleSigChld(int n) {
     NSMutableIndexSet *_pidsHandedToReaper;
 }
 
+// The getter is in the ProcessInfo category (PTYTask+ProcessInfo.m).
+@dynamic processInfoPID;
+
 - (instancetype)init {
     self = [super init];
     if (self) {
@@ -203,23 +206,39 @@ static void HandleSigChld(int n) {
     return path;
 }
 
+- (pid_t)foregroundProcessGroup {
+    __block pid_t pgrp = -1;
+    [self withFileDescriptor:^(int fd) {
+        pgrp = tcgetpgrp(fd);
+    }];
+    return pgrp;
+}
+
+// Both report the directory of the shell the user is in, which may be nested below this task's
+// process. See iTermLSOF.
 - (NSString *)getWorkingDirectory {
     DLog(@"Want working directory of %@ - SYNCHRONOUS", @(self.pid));
-    if (self.pid == -1) {
-        DLog(@"Want to use the kernel to get the working directory but pid = -1");
+    // A tmux client's pid is 0: it has no process of its own on this Mac.
+    if (self.pid <= 0) {
+        DLog(@"Want to use the kernel to get the working directory but pid = %@", @(self.pid));
         return nil;
     }
-    return [iTermLSOF workingDirectoryOfProcess:self.pid];
+    return [iTermLSOF workingDirectoryOfForegroundShellWithRootPid:self.pid
+                                            foregroundProcessGroup:self.foregroundProcessGroup];
 }
 
 - (void)getWorkingDirectoryWithCompletion:(void (^)(NSString *pwd))completion {
     DLog(@"Want working directory of %@ - async", @(self.pid));
-    if (self.pid == -1) {
-        DLog(@"Want to use the kernel to get the working directory but pid = -1");
+    // A tmux client's pid is 0: it has no process of its own on this Mac.
+    if (self.pid <= 0) {
+        DLog(@"Want to use the kernel to get the working directory but pid = %@", @(self.pid));
         completion(nil);
         return;
     }
-    [iTermLSOF asyncWorkingDirectoryOfProcess:self.pid queue:dispatch_get_main_queue() block:completion];
+    [iTermLSOF asyncWorkingDirectoryOfForegroundShellWithRootPid:self.pid
+                                          foregroundProcessGroup:self.foregroundProcessGroup
+                                                           queue:dispatch_get_main_queue()
+                                                           block:completion];
 }
 
 - (Coprocess *)coprocess {
@@ -417,7 +436,11 @@ static void HandleSigChld(int n) {
     id<iTermJobManager> jobManager = self.jobManager;
     assert(!jobManager || !self.jobManager.isReadOnly);
     [writeLock lock];
-    [writeBuffer appendData:data];
+    // A session can write a nil queue (an SSH unhook with nothing queued). -appendData: is
+    // declared nonnull and does nothing with nil; the task is still unblocked, as before.
+    if (data) {
+        [writeBuffer appendData:data];
+    }
     [[TaskNotifier sharedInstance] unblockTask:self];
     [writeLock unlock];
 }

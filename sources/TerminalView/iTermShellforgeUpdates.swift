@@ -15,6 +15,9 @@ final class iTermShellforgeUpdates: NSObject {
     /// One for the app, made on first use: the running bundle's version, feed and build channel.
     private static let controller = UpdateController.live(prompter: WarningPrompter())
 
+    /// Sparkle and iTerm2's backup update checker never start: they read iTerm2's appcasts.
+    @objc nonisolated static let replacesSparkle = true
+
     /// The menu item's action. The check runs to its last alert on its own.
     @objc static func checkForUpdates() {
         Task { await controller.checkForUpdates() }

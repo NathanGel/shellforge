@@ -43,7 +43,6 @@
 #import "NSAttributedString+PSM.h"
 #import "NSData+iTerm.h"
 #import "NSDictionary+iTerm.h"
-#import "NSLocale+iTerm.h"
 #import "NSMutableAttributedString+iTerm.h"
 #import "NSStringITerm.h"
 #import "NSCharacterSet+iTerm.h"
@@ -62,7 +61,42 @@
 
 #import "iTermCharacterWidth.h"
 
+BOOL iTermObjectIsEqualToString(id object, NSString *string) {
+    if (!string && (!object || [object isKindOfClass:[NSString class]])) {
+        return NO;
+    }
+    return [object isEqualToString:string];
+}
+
 @implementation NSString (iTerm)
+
++ (NSArray<NSNumber *> *)it_sortedAvailableStringEncodings {
+    static NSArray<NSNumber *> *sorted;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSMutableArray<NSDictionary *> *pairs = [NSMutableArray array];
+        for (const NSStringEncoding *ptr = [NSString availableStringEncodings]; *ptr; ++ptr) {
+            [pairs addObject:@{ @"encoding": @(*ptr),
+                                @"name": [NSString localizedNameOfStringEncoding:*ptr] }];
+        }
+        [pairs sortUsingComparator:^NSComparisonResult(NSDictionary *lhs, NSDictionary *rhs) {
+            return [lhs[@"name"] caseInsensitiveCompare:rhs[@"name"]];
+        }];
+        sorted = [pairs mapWithBlock:^id(NSDictionary *pair) {
+            return pair[@"encoding"];
+        }];
+    });
+    return sorted;
+}
+
++ (BOOL)it_isAvailableStringEncoding:(NSStringEncoding)encoding {
+    for (const NSStringEncoding *ptr = [NSString availableStringEncodings]; *ptr; ++ptr) {
+        if (*ptr == encoding) {
+            return YES;
+        }
+    }
+    return NO;
+}
 
 + (NSString *)stringWithInt:(int)num {
     return [NSString stringWithFormat:@"%d", num];
@@ -988,7 +1022,7 @@ int decode_utf8_char(const unsigned char *datap,
     return s;
 }
 
-- (NSString*)stringByTrimmingLeadingWhitespace {
+- (NSString*)it_stringByTrimmingLeadingWhitespace {
     int i = 0;
 
     while ((i < self.length) &&
@@ -1014,11 +1048,13 @@ int decode_utf8_char(const unsigned char *datap,
 }
 
 - (NSString *)stringByBase64DecodingStringWithEncoding:(NSStringEncoding)encoding {
-    return [[NSString alloc] initWithData:[NSData dataWithBase64EncodedString:self]
+    // The data is nil when nothing decodes. -initWithData:encoding: is declared nonnull and
+    // gives the same empty string for nil as for empty data.
+    return [[NSString alloc] initWithData:[NSData dataWithBase64EncodedString:self] ?: [NSData data]
                                  encoding:encoding];
 }
 
-- (NSString *)stringByTrimmingTrailingWhitespace {
+- (NSString *)it_stringByTrimmingTrailingWhitespace {
     return [self stringByTrimmingTrailingCharactersFromCharacterSet:[NSCharacterSet whitespaceCharacterSet]];
 }
 
@@ -1083,7 +1119,17 @@ int decode_utf8_char(const unsigned char *datap,
     NSDictionary *wrappers = @{ @('('): @")",
                                 @('[') : @"]",
                                 @('"'): @"\"",
-                                @('\''): @"'" };
+                                @('\''): @"'",
+                                @((unichar)0xFF08): @"）",
+                                @((unichar)0xFF3B): @"］",
+                                @((unichar)0xFF5B): @"｝",
+                                @((unichar)0x3010): @"】",
+                                @((unichar)0x300A): @"》",
+                                @((unichar)0x3008): @"〉",
+                                @((unichar)0x300C): @"」",
+                                @((unichar)0x300E): @"』",
+                                @((unichar)0x201C): @"”",
+                                @((unichar)0x2018): @"’" };
     unichar c = [self characterAtIndex:0];
     NSString *closingString = wrappers[@(c)];
     NSString *string = self;
@@ -1161,7 +1207,9 @@ int decode_utf8_char(const unsigned char *datap,
 }
 
 - (NSString *)stringByRemovingTerminatingPunctuation {
-    NSCharacterSet *punctuationCharacterSet = [NSCharacterSet characterSetWithCharactersInString:[iTermAdvancedSettingsModel trailingPunctuationMarks]];
+    // Full-width CJK marks are always trimmed, independent of the user-configurable ASCII marks.
+    NSString *marks = [[iTermAdvancedSettingsModel trailingPunctuationMarks] stringByAppendingString:@"。，、；：！？）］｝」』】》〉”’"];
+    NSCharacterSet *punctuationCharacterSet = [NSCharacterSet characterSetWithCharactersInString:marks];
     NSRange range = [self rangeOfCharacterFromSet:punctuationCharacterSet options:(NSBackwardsSearch | NSAnchoredSearch)];
     if (range.length > 0 && range.location != NSNotFound) {
         return [self substringToIndex:range.location];
@@ -1729,6 +1777,63 @@ static TECObjectRef CreateTECConverterForUTF8Variants(TextEncodingVariant varian
     }];
 }
 
++ (NSCharacterSet *)it_reportUnsafeControlCharacterSet {
+    // Deliberately not +[NSCharacterSet controlCharacterSet], which is Cc plus Cf.
+    // Cf (ZWJ, bidi marks, soft hyphen, tag characters) is harmless to a shell,
+    // and stripping it would mangle emoji sequences and RTL text.
+    static NSCharacterSet *set;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSMutableCharacterSet *mutableSet = [NSMutableCharacterSet characterSetWithRange:NSMakeRange(0, 0x20)];
+        [mutableSet addCharactersInRange:NSMakeRange(0x7F, 0x21)];
+        set = [mutableSet copy];
+    });
+    return set;
+}
+
+// Replaces each character in unsafeSet with exactly one space, so a run of
+// unsafe characters becomes the same number of spaces.
+static NSString *iTermStringByReplacingCharactersInSetWithSpace(NSString *string,
+                                                                NSCharacterSet *unsafeSet) {
+    if ([string rangeOfCharacterFromSet:unsafeSet].location == NSNotFound) {
+        return string;
+    }
+    return [[string componentsSeparatedByCharactersInSet:unsafeSet] componentsJoinedByString:@" "];
+}
+
+- (NSString *)stringByReplacingControlCharactersWithSpace {
+    return iTermStringByReplacingCharactersInSetWithSpace(self, [NSString it_reportUnsafeControlCharacterSet]);
+}
+
++ (NSCharacterSet *)it_reportUnsafeShellMetacharacterSet {
+    // A report is written to the PTY input stream, i.e. to whatever is reading
+    // the terminal, which is usually a shell. Replacing control characters keeps
+    // a report from ending the line, but not from being split into several
+    // commands: a report that lands on the command line with a ; in it runs the
+    // rest as its own command when the user presses return.
+    static NSCharacterSet *set;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        set = [NSCharacterSet characterSetWithCharactersInString:@";|&$`\\\"'(){}[]<>*?~!#"];
+    });
+    return set;
+}
+
++ (NSCharacterSet *)it_reportUnsafeCharacterSet {
+    static NSCharacterSet *set;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSMutableCharacterSet *mutableSet = [[NSString it_reportUnsafeControlCharacterSet] mutableCopy];
+        [mutableSet formUnionWithCharacterSet:[NSString it_reportUnsafeShellMetacharacterSet]];
+        set = [mutableSet copy];
+    });
+    return set;
+}
+
+- (NSString *)stringByReplacingReportUnsafeCharactersWithSpace {
+    return iTermStringByReplacingCharactersInSetWithSpace(self, [NSString it_reportUnsafeCharacterSet]);
+}
+
 - (NSSet *)doubleDollarVariables {
     NSMutableSet *set = [NSMutableSet set];
     NSRange rangeToSearch = NSMakeRange(0, self.length);
@@ -1869,7 +1974,7 @@ static TECObjectRef CreateTECConverterForUTF8Variants(TextEncodingVariant varian
     return first;
 }
 
-- (NSString *)lastComposedCharacter {
+- (NSString *)it_lastComposedCharacter {
     __block NSString *substring = nil;
     [self enumerateComposedCharacters:^(NSRange range, unichar simple, NSString *complexString, BOOL *stop) {
         substring = [self substringWithRange:range];
@@ -1974,7 +2079,7 @@ static TECObjectRef CreateTECConverterForUTF8Variants(TextEncodingVariant varian
     return [[self dataUsingEncoding:NSUTF8StringEncoding] it_sha256];
 }
 
-- (UTF32Char)firstCharacter {
+- (UTF32Char)it_firstCharacter {
     if (self.length == 0) {
         return 0;
     } else {
@@ -2236,7 +2341,7 @@ static TECObjectRef CreateTECConverterForUTF8Variants(TextEncodingVariant varian
         addRange(0xFE00, 0xFE0F);    // Variation Selectors
         addRange(0x1F900, 0x1F9FF);  // Supplemental Symbols and Pictographs
     });
-    return [emojiSet longCharacterIsMember:[self firstCharacter]];
+    return [emojiSet longCharacterIsMember:[self it_firstCharacter]];
 }
 
 - (NSString *)jsonEncodedString {

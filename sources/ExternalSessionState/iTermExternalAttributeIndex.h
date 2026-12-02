@@ -63,7 +63,7 @@ isEqualToExternalAttribute:(iTermExternalAttribute * _Nullable)rhs;
                            blockIDList:(NSString * _Nullable)blocokIDList
                            controlCode:(NSNumber * _Nullable)code;
 - (instancetype _Nullable)initWithDictionary:(NSDictionary *)dict;
-- (BOOL)isEqualToExternalAttribute:(iTermExternalAttribute *)rhs;
+- (BOOL)isEqualToExternalAttribute:(iTermExternalAttribute * _Nullable)rhs;
 - (NSData *)data;
 // Returns a copy with lineAttribute set. If the receiver is nil and attr is
 // non-singleWidth, creates a new minimal attribute.
@@ -86,7 +86,7 @@ isEqualToExternalAttribute:(iTermExternalAttribute * _Nullable)rhs;
 - (iTermExternalAttributeIndex *)indexByDeletingFirst:(int)n;
 - (void)copyInto:(iTermExternalAttributeIndex *)destination;
 - (void)copyFrom:(id<iTermExternalAttributeIndexReading> _Nullable)destination startOffset:(int)startOffset;
-- (BOOL)isEqualToExternalAttributeIndex:(id<iTermExternalAttributeIndexReading>)other;
+- (BOOL)isEqualToExternalAttributeIndex:(nullable id<iTermExternalAttributeIndexReading>)other;
 - (iTermExternalAttribute * _Nullable)attributeAtIndex:(int)i;
 // Returns the lineAttribute if all entries share the same non-singleWidth
 // value, or singleWidth if empty/mixed. Efficient for uniform attrs.
@@ -127,14 +127,15 @@ isEqualToExternalAttribute:(iTermExternalAttribute * _Nullable)rhs;
 - (iTermExternalAttributeIndex *)subAttributesFromIndex:(int)index maximumLength:(int)maxLength;
 - (void)setObject:(iTermExternalAttribute * _Nullable)ea atIndexedSubscript:(NSUInteger)i;
 
-+ (iTermExternalAttributeIndex *)concatenationOf:(id<iTermExternalAttributeIndexReading>)lhs
+// A nil side has no external attributes: it contributes nothing.
++ (iTermExternalAttributeIndex *)concatenationOf:(nullable id<iTermExternalAttributeIndexReading>)lhs
                                       length:(int)lhsLength
-                                        with:(id<iTermExternalAttributeIndexReading>)rhs
+                                        with:(nullable id<iTermExternalAttributeIndexReading>)rhs
                                       length:(int)rhsLength;
 @end
 
 @interface iTermUniformExternalAttributes: iTermExternalAttributeIndex
-+ (instancetype)withAttribute:(iTermExternalAttribute *)attr;
++ (nullable instancetype)withAttribute:(nullable iTermExternalAttribute *)attr;
 
 - (void)copyFrom:(id<iTermExternalAttributeIndexReading> _Nullable)source
           source:(int)source

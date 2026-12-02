@@ -11,32 +11,36 @@
 #import "NSFileManager+iTerm.h"
 
 #import <NMSSH/NMSSH.h>
+#import <NMSSH/NMSSH-Swift.h>
 
 @implementation iTermSSHHelpers
 
-+ (NSArray<NMSSHConfig *> *)configs {
-    NSFileManager *fileManager = [NSFileManager defaultManager];
-    NSString *appSupport = [fileManager applicationSupportDirectory];
-    NSArray *paths = @[ [appSupport stringByAppendingPathComponent:@"ssh_config"] ?: @"",
-                        [@"~/.ssh/config" stringByExpandingTildeInPath] ?: @"",
-                        @"/etc/ssh/ssh_config",
-                        @"/etc/ssh_config" ];
-    NSMutableArray *configs = [NSMutableArray array];
-    for (NSString *path in paths) {
-        if (path.length == 0) {
-            DLog(@"Zero length path in configs paths %@", paths);
-            continue;
-        }
-        if ([fileManager fileExistsAtPath:path]) {
-            NMSSHConfig *config = [NMSSHConfig configFromFile:path];
-            if (config) {
-                [configs addObject:config];
-            } else {
-                XLog(@"Could not parse config file at %@", path);
-            }
-        }
++ (NSArray<NMSSHConfigFile *> *)defaultConfigFiles {
+    NSString *appSupport = [[NSFileManager defaultManager] applicationSupportDirectory];
+    NSMutableArray<NMSSHConfigFile *> *files = [NSMutableArray array];
+    NSString *iTermConfig = [appSupport stringByAppendingPathComponent:@"ssh_config"];
+    if (iTermConfig.length) {
+        [files addObject:[[NMSSHConfigFile alloc] initWithPath:iTermConfig isUserConfig:YES]];
     }
-    return configs;
+    NSString *userConfig = [@"~/.ssh/config" stringByExpandingTildeInPath];
+    if (userConfig.length) {
+        [files addObject:[[NMSSHConfigFile alloc] initWithPath:userConfig isUserConfig:YES]];
+    }
+    [files addObject:[[NMSSHConfigFile alloc] initWithPath:@"/etc/ssh/ssh_config" isUserConfig:NO]];
+    [files addObject:[[NMSSHConfigFile alloc] initWithPath:@"/etc/ssh_config" isUserConfig:NO]];
+    return files;
+}
+
++ (NMSSHConfigResolver *)resolver {
+    return [self resolverForFiles:[self defaultConfigFiles]];
+}
+
++ (NMSSHConfigResolver *)resolverForFiles:(NSArray<NMSSHConfigFile *> *)files {
+    NMSSHConfigResolver *resolver = [[NMSSHConfigResolver alloc] initWithFiles:files];
+    resolver.logHandler = ^(NSString *message) {
+        DLog(@"ssh config: %@", message);
+    };
+    return resolver;
 }
 
 @end

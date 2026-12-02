@@ -13,6 +13,7 @@
 #import "iTermSubpixelModelBuilder.h"
 #import "iTermTexturePage.h"
 #import "iTermTexturePageCollection.h"
+#import "NSColor+iTerm.h"
 #import "NSMutableData+iTerm.h"
 
 #include <map>
@@ -46,6 +47,16 @@ static const size_t iTermNumberOfPIUArrays = iTermASCIITextureAttributesMax * 2;
 
     // Set per-row to suppress underlines on DECDHL top-half lines.
     BOOL _suppressUnderlineForDHL;
+
+    // Columns covered by a filled box cursor, and their normal text colors.
+    int _cursorRow;
+    int _cursorFirstColumn;
+    int _cursorColumnCount;
+    vector_float4 _cursorNormalTextColors[iTermBoxCursorMaxColumns];
+
+    // Set per-row to the number of covered columns on the row being added (0
+    // when the cursor is not on it).
+    int _cursorColumnCountOnRow;
 }
 
 // Carrier struct for moving PIUArrays to background deallocation queue.
@@ -401,7 +412,8 @@ NS_INLINE iTermTextPIU *iTermTextRendererTransientStateAddASCIIPart(iTermTextPIU
                                                                     iTermASCIITextureOffset offset,
                                                                     vector_float4 textColor,
                                                                     iTermMetalGlyphAttributesUnderline underlineStyle,
-                                                                    vector_float4 underlineColor) {
+                                                                    vector_float4 underlineColor,
+                                                                    float hdrEligible) {
     piu->offset = simd_make_float2(visualColumn * cellWidth + asciiOffset.width,
                                    asciiOffset.height);
     const int index = iTermASCIITextureIndexOfCode(code, offset);
@@ -410,6 +422,7 @@ NS_INLINE iTermTextPIU *iTermTextRendererTransientStateAddASCIIPart(iTermTextPIU
     piu->textColor = textColor;
     piu->underlineStyle = underlineStyle;
     piu->underlineColor = underlineColor;
+    piu->hdrEligible = hdrEligible;
     return piu;
 }
 
@@ -417,6 +430,43 @@ static inline int iTermOuterPIUIndex(const bool &annotation, const bool &underli
     const int underlineBit = (annotation || underlined) ? iTermPIUArrayIndexUnderlined : 0;
     const int emojiBit = emoji ? iTermPIUArrayIndexNotUnderlinedEmoji : 0;
     return underlineBit | emojiBit;
+}
+
+// The color a glyph's PIU is drawn in. A glyph in a column under a filled box
+// cursor gets the column's normal color; the fragment shader switches to the
+// cursor text color only inside the cursor (see cursorTextInfo). Underline
+// colors still come from the attributes, which hold the cursor text color.
+// A C function rather than a method because it runs for every glyph.
+static inline vector_float4 iTermPIUTextColor(int visualColumn,
+                                              int cursorFirstColumn,
+                                              int cursorColumnCount,
+                                              const vector_float4 *cursorNormalTextColors,
+                                              const iTermMetalGlyphAttributes *attributes) {
+    const int i = visualColumn - cursorFirstColumn;
+    if (i >= 0 && i < cursorColumnCount) {
+        return cursorNormalTextColors[i];
+    }
+    return attributes[visualColumn].foregroundColor;
+}
+
+// iTermTextPIU.hdrEligible for a glyph in `visualColumn`: HDR text only
+// brightens text over a dark cell background, using the same test as
+// -[NSColor isDark], which the legacy renderer applies per background run.
+static inline float iTermPIUHDREligible(int visualColumn,
+                                        const iTermMetalGlyphAttributes *attributes) {
+    return SIMDPerceivedBrightness(attributes[visualColumn].backgroundColor) < 0.5 ? 1 : 0;
+}
+
+- (void)setCursorRow:(int)row
+         firstColumn:(int)firstColumn
+               count:(int)count
+    normalTextColors:(const vector_float4 *)colors {
+    _cursorRow = row;
+    _cursorFirstColumn = firstColumn;
+    _cursorColumnCount = MAX(0, MIN(count, iTermBoxCursorMaxColumns));
+    for (int i = 0; i < _cursorColumnCount; i++) {
+        _cursorNormalTextColors[i] = colors[i];
+    }
 }
 
 - (void)addASCIICellToPIUsForCode:(char)code
@@ -455,7 +505,8 @@ static inline int iTermOuterPIUIndex(const bool &annotation, const bool &underli
     }
 
     iTermMetalGlyphAttributesUnderline underlineStyle = suppressUnderlines ? iTermMetalGlyphAttributesUnderlineNone : attributes[visualColumn].underlineStyle;
-    vector_float4 textColor = attributes[visualColumn].foregroundColor;
+    const vector_float4 textColor = iTermPIUTextColor(visualColumn, _cursorFirstColumn, _cursorColumnCountOnRow, _cursorNormalTextColors, attributes);
+    const float hdrEligible = iTermPIUHDREligible(visualColumn, attributes);
     if (!suppressUnderlines && inMarkedRange) {
         // Marked range gets a yellow underline.
         underlineStyle = iTermMetalGlyphAttributesUnderlineSingle;
@@ -474,7 +525,8 @@ static inline int iTermOuterPIUIndex(const bool &annotation, const bool &underli
                                                     iTermASCIITextureOffsetCenter,
                                                     textColor,
                                                     underlineStyle,
-                                                    underlineColor);
+                                                    underlineColor,
+                                                    hdrEligible);
         return;
     }
     // Pre-10.14, ASCII glyphs can get chopped up into multiple parts. This is necessary so subpixel AA will work right.
@@ -492,7 +544,8 @@ static inline int iTermOuterPIUIndex(const bool &annotation, const bool &underli
                                                     iTermASCIITextureOffsetLeft,
                                                     textColor,
                                                     iTermMetalGlyphAttributesUnderlineNone,
-                                                    underlineColor);
+                                                    underlineColor,
+                                                    hdrEligible);
     }
 
     // Add PIU for center part, which is always present
@@ -507,7 +560,8 @@ static inline int iTermOuterPIUIndex(const bool &annotation, const bool &underli
                                                 iTermASCIITextureOffsetCenter,
                                                 textColor,
                                                 underlineStyle,
-                                                underlineColor);
+                                                underlineColor,
+                                                hdrEligible);
     // Add PIU for right overflow
     if (parts & iTermASCIITexturePartsRight) {
 
@@ -520,9 +574,10 @@ static inline int iTermOuterPIUIndex(const bool &annotation, const bool &underli
                                                     visualColumn + 1,
                                                     asciiOffset,
                                                     iTermASCIITextureOffsetRight,
-                                                    attributes[visualColumn].foregroundColor,
+                                                    textColor,
                                                     iTermMetalGlyphAttributesUnderlineNone,
-                                                    underlineColor);
+                                                    underlineColor,
+                                                    hdrEligible);
     }
 }
 
@@ -590,6 +645,7 @@ typedef struct {
     // on the bottom half, below the text).
     _suppressUnderlineForDHL = (glyphKeyCount > 0 &&
                                 glyphKeys[0].lineAttribute == iTermLineAttributeDoubleHeightTop);
+    _cursorColumnCountOnRow = (_cursorTextInfo.enabled && row == _cursorRow) ? _cursorColumnCount : 0;
     int previousLogicalIndex = -1;
     for (state.i = 0; state.i < glyphKeyCount; state.i++) {
         const int logicalIndex = glyphKeys[state.i].logicalIndex;
@@ -685,7 +741,8 @@ typedef struct {
         vector_float2 reciprocal_atlas_size = entry->_page->get_reciprocal_atlas_size();
         piu->textureOffset = simd_make_float2(origin.x * reciprocal_atlas_size.x,
                                               origin.y * reciprocal_atlas_size.y);
-        piu->textColor = attributes[visualIndex].foregroundColor;
+        piu->textColor = iTermPIUTextColor(visualIndex, _cursorFirstColumn, _cursorColumnCountOnRow, _cursorNormalTextColors, attributes);
+        piu->hdrEligible = iTermPIUHDREligible(visualIndex, attributes);
         if (suppressUnderlines) {
             piu->underlineStyle = iTermMetalGlyphAttributesUnderlineNone;
             piu->underlineColor = simd_make_float4(0, 0, 0, 0);
@@ -694,13 +751,13 @@ typedef struct {
             piu->underlineColor = iTermAnnotationUnderlineColor;
         } else if (state->inMarkedRange) {
             piu->underlineStyle = iTermMetalGlyphAttributesUnderlineSingle;
-            piu->underlineColor = _nonAsciiUnderlineDescriptor.color.w > 0 ? _nonAsciiUnderlineDescriptor.color : piu->textColor;
+            piu->underlineColor = _nonAsciiUnderlineDescriptor.color.w > 0 ? _nonAsciiUnderlineDescriptor.color : attributes[visualIndex].foregroundColor;
         } else {
             piu->underlineStyle = attributes[visualIndex].underlineStyle;
             if (attributes[visualIndex].hasUnderlineColor) {
                 piu->underlineColor = attributes[visualIndex].underlineColor;
             } else {
-                piu->underlineColor = _nonAsciiUnderlineDescriptor.color.w > 0 ? _nonAsciiUnderlineDescriptor.color : piu->textColor;
+                piu->underlineColor = _nonAsciiUnderlineDescriptor.color.w > 0 ? _nonAsciiUnderlineDescriptor.color : attributes[visualIndex].foregroundColor;
             }
         }
         if (part != iTermTextureMapMiddleCharacterPart &&

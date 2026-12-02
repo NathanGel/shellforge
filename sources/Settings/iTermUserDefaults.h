@@ -33,6 +33,19 @@ extern NSString *const iTermUserDefaultsMigrationValuesAfterKey;
 // main.m sets on every launch and which should never be shown to the user.
 + (nullable NSString *)userVisibleSuiteName;
 
+// The name to use in place of the suite name for this instance's folders on disk (its
+// Application Support folder, dot directory, and secure settings fallback) and for IT2_SUITE,
+// which clients use to find those folders. Returns nil when no custom suite was set.
+//
+// Usually this is the suite name itself. But the main app's folders are named iTerm2 and
+// iterm2, and the default macOS file system is case-insensitive, so a suite named iterm2 in any
+// case (as a checkout at ~/git/iterm2 gets) would share them. A development build would then
+// adopt the main app's session servers and use its sockets. Such a suite gets a distinct name.
++ (nullable NSString *)customSuiteDirectoryName;
+
+// The pure form of customSuiteDirectoryName, for testing.
++ (nullable NSString *)directoryNameForSuiteName:(nullable NSString *)suiteName;
+
 // Returns the custom suite if set, otherwise standardUserDefaults.
 + (NSUserDefaults *)userDefaults;
 
@@ -81,6 +94,8 @@ typedef NS_ENUM(NSUInteger, iTermAppleWindowTabbingMode) {
 // signal so we can detect when something else (e.g. Claude Code
 // rewriting ~/.claude/settings.json) silently strips our hook.
 @property (class, nonatomic) BOOL claudeCodeIntegrationCompleted;
+// Whether existing Claude Code integration users were offered browser navigation setup.
+@property (class, nonatomic) BOOL claudeCodeBrowserNavigationOffered;
 
 // Whether session status (from cc-status, OSC 21337, OSC 7501, the
 // SetTabStatus trigger, or iterm2.set_status) appears on the tab at all: the
@@ -140,6 +155,12 @@ typedef NS_ENUM(NSUInteger, iTermAppleWindowTabbingMode) {
 // When Idle toolbar item to the Claude Code workgroup's main (root)
 // session has run. NoSync for the same reason as workgroupShortcutsBackfilled.
 @property (class, nonatomic) BOOL claudeCodeAutoRequestReviewBackfilled;
+
+// Latched once the one-time migration that adds the Code Review Model
+// toolbar item (and the matching command variable) to the Claude Code
+// workgroup's Code Review peer has run. NoSync for the same reason as
+// workgroupShortcutsBackfilled.
+@property (class, nonatomic) BOOL claudeCodeReviewModelSelectorBackfilled;
 
 // Set when the user chooses “Don’t Ask Again” on the offer to interpret key
 // bindings by physical key (shown when a keystroke fails to match a binding but

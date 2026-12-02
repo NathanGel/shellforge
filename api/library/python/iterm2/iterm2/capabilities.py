@@ -191,6 +191,20 @@ def check_supports_move_session(connection: Connection) -> None:
         )
 
 
+def supports_move_session_beside(connection: Connection) -> bool:
+    """Can you use move_session_beside()?"""
+    min_ver = (1, 25)
+    return ge(connection.iterm2_protocol_version, min_ver)
+
+
+def check_supports_move_session_beside(connection: Connection) -> None:
+    if not supports_move_session_beside(connection):
+        raise AppVersionTooOld(
+            "This version of iTerm2 is too old to move sessions beside other "
+            + "sessions. You should upgrade to run this script."
+        )
+
+
 def supports_load_url(connection: Connection) -> bool:
     """Can you use load_url() in browser sessions?"""
     min_ver = (1, 12)
@@ -290,6 +304,20 @@ def check_supports_tab_groups(connection: Connection) -> None:
     if not supports_tab_groups(connection):
         raise AppVersionTooOld(
             "This version of iTerm2 is too old to control tab groups via "
+            + "the Python API. You should upgrade to run this script."
+        )
+
+
+def supports_nested_tab_groups(connection: Connection) -> bool:
+    """Can you create a tab group nested in another one?"""
+    min_ver = (1, 24)
+    return ge(connection.iterm2_protocol_version, min_ver)
+
+
+def check_supports_nested_tab_groups(connection: Connection) -> None:
+    if not supports_nested_tab_groups(connection):
+        raise AppVersionTooOld(
+            "This version of iTerm2 is too old to nest tab groups via "
             + "the Python API. You should upgrade to run this script."
         )
 

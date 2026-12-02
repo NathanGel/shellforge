@@ -60,6 +60,10 @@ NS_ASSUME_NONNULL_BEGIN
 // bidi-reordered, so left-to-right text is unaffected.
 - (VT100GridCoord)mouseHandler:(PTYMouseHandler *)handler
         logicalCoordForVisualCoord:(VT100GridCoord)visualCoord;
+// Converts the live-screen coordinate the mouse is over to the one to send in a
+// mouse report. A no-op unless the line is bidi-reordered.
+- (VT100GridCoord)mouseHandler:(PTYMouseHandler *)handler
+    reportableCoordForVisualCoord:(VT100GridCoord)visualCoord;
 
 - (NSPoint)mouseHandlerReportablePointForPointInView:(NSPoint)point;
 - (void)mouseHandlerMoveCursorToCoord:(VT100GridCoord)coord
@@ -149,7 +153,7 @@ dragSemanticHistoryWithEvent:(NSEvent *)event
 - (BOOL)mouseHandlerMouseDownAt:(NSPoint)locationInWindow;
 - (BOOL)mouseHandlerMouseUp:(NSEvent *)event;
 - (void)mouseHandler:(PTYMouseHandler *)sender handleCommandShiftClickAtCoord:(VT100GridCoord)coord;
-- (BOOL)mouseHandlerInUnderlinedRangeForEvent:(NSEvent *)event;
+- (BOOL)mouseHandlerInUnderlinedRangeForEvent:(nullable NSEvent *)event;
 - (void)mouseHandlerCancelSingleClick:(PTYMouseHandler *)sender;
 
 @end
@@ -215,7 +219,7 @@ NS_DESIGNATED_INITIALIZER;
 - (void)keyDown:(NSEvent *)event;
 - (void)selectionScrollWillStart;
 - (void)didDragSemanticHistory;
-- (BOOL)mouseReportingAllowedForEvent:(NSEvent *)event;
+- (BOOL)mouseReportingAllowedForEvent:(nullable NSEvent *)event;
 - (void)didCopyToPasteboardWithControlSequence;
 - (BOOL)wantsScrollWheelMomentumEvents;
 - (BOOL)mouseEventIsReportable:(NSEvent *)event;

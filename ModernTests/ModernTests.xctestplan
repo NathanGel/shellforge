@@ -19,28 +19,18 @@
       },
       {
         "argument" : "iterm2-tests"
+      },
+      {
+        "argument" : "-NSAutomaticWindowAnimationsEnabled"
+      },
+      {
+        "argument" : "NO"
       }
     ],
     "environmentVariableEntries" : [
       {
         "key" : "ASAN_OPTIONS",
         "value" : "malloc_context_size=0"
-      },
-      {
-        "key" : "MallocStackLogging",
-        "value" : "YES"
-      },
-      {
-        "key" : "MallocStackLoggingDirectory",
-        "value" : "\/tmp"
-      },
-      {
-        "key" : "NSZombieEnabled",
-        "value" : "YES"
-      },
-      {
-        "key" : "MallocStackLoggingNoCompact",
-        "value" : "1"
       },
       {
         "key" : "MallocGuardEdges",

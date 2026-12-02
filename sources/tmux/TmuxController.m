@@ -27,6 +27,7 @@
 #import "iTermTuple.h"
 #import "NSArray+iTerm.h"
 #import "NSData+iTerm.h"
+#import "NSDate+iTerm.h"
 #import "NSDictionary+iTerm.h"
 #import "NSFont+iTerm.h"
 #import "NSStringITerm.h"
@@ -74,6 +75,9 @@ static NSString *const iTermTmuxControllerIT2ClientOptionPrefix = @"@it2_client_
 // Where `settings` is key=value&key=value&…
 static NSString *const iTermTmuxControllerEncodingPrefixPerWindowSettings = @"w_";
 static NSString *const iTermTmuxControllerEncodingPrefixPerTabSettings = @"T_";
+// JSON; see iTermTmuxTabGroups.swift.
+static NSString *const iTermTmuxControllerEncodingPrefixTabGroups = @"g_";
+static NSString *const iTermTmuxControllerEncodingPrefixTabGroupParents = @"p_";
 
 static NSString *const iTermTmuxControllerSplitStateCompletion = @"completion";
 static NSString *const iTermTmuxControllerSplitStateInitialPanes = @"initial panes";
@@ -138,6 +142,9 @@ static const NSTimeInterval kTmuxServerLocalityRetryWindow = 10;
     // The client size to set once the initial list-windows has told us the windows' sizes, or nil.
     // See -openWindowsOfSize:.
     NSValue *_deferredInitialClientSize;
+    // Whether pinning grows windows with split panes that are smaller than
+    // _deferredInitialClientSize to it. Windows with one pane always grow.
+    BOOL _deferredInitialClientSizeGrowsSplitWindows;
     // Backs the serverIsLocal property, which has a hand-written getter below.
     BOOL _serverIsLocal;
     // Whether the serverIsLocal lookup has ever produced an answer, as opposed to failing. See
@@ -225,6 +232,8 @@ static const NSTimeInterval kTmuxServerLocalityRetryWindow = 10;
     int _paneToActivateWhenCreated;
     iTermTmuxBufferSizeMonitor *_tmuxBufferMonitor;
     NSMutableDictionary<NSNumber *, NSValue *> *_windowSizes;  // window -> NSValue cell size
+    // Refuses size requests made in response to layout changes when they ping-pong.
+    iTermTmuxResizeOscillationGuard *_resizeOscillationGuard;
     // window id -> iTermTmuxPaneBorderStatus boxed as NSNumber. Absent means off. See issue 12925.
     // Refreshed from list-windows (attach, reconnect, and runtime relists). tmux sends no
     // notification when pane-border-status is toggled mid-session, so a change is not reflected
@@ -238,6 +247,8 @@ static const NSTimeInterval kTmuxServerLocalityRetryWindow = 10;
     NSMutableSet<NSNumber *> *_panesInLayouts;
     iTermTmuxSubscriptionHandle *_paneBorderLinesSubscription;
     BOOL _versionDetected;
+    // A kill-window went out for the attached session. See -exitExpected.
+    BOOL _killedWindow;
     // terminal guid -> [(tmux window id, tab index), ...]
     NSMutableDictionary<NSString *, NSMutableArray<iTermTuple<NSNumber *, NSNumber *> *> *> *_buriedWindows;
     NSString *_lastSaveBuriedIndexesCommand;
@@ -246,7 +257,24 @@ static const NSTimeInterval kTmuxServerLocalityRetryWindow = 10;
     NSDictionary<NSString *, NSString *> *_perWindowSettings;
 
     NSString *_lastSavePerTabSettingsCommand;
+    // tmux window ID (as a string) -> its per-tab setting, as last loaded or saved.
     NSDictionary<NSString *, NSString *> *_perTabSettings;
+    // Whether the attached session's @per_tab_settings and @tab_groups have been read. Saving
+    // before then would overwrite them.
+    BOOL _perTabSettingsLoaded;
+    BOOL _tabGroupsLoaded;
+
+    NSString *_lastSaveTabGroupsCommand;
+    // tmux window ID -> its tab group membership, as last loaded or saved.
+    NSDictionary<NSNumber *, iTermTmuxTabGroupMembership *> *_tabGroups;
+    // tmux windows that closed while attached. Their tabs may linger briefly and must not be
+    // saved back into _perTabSettings or _tabGroups. tmux does not reuse window IDs, but a window
+    // can leave the session and come back with the same ID (move-window, link-window).
+    NSMutableSet<NSNumber *> *_closedWindowIDs;
+    NSString *_lastSaveTabGroupParentsCommand;
+    // sub-group ID -> its parent's definition, as last loaded or saved. See
+    // iTermTmuxTabGroups.swift for why this is separate from _tabGroups.
+    NSDictionary<NSString *, iTermTmuxTabGroupMembership *> *_tabGroupParents;
 
     // When positive do not send select-pane or select-window commands when the selected pane
     // or window changes. This is to prevent getting into a loop like this:
@@ -367,6 +395,7 @@ static NSDictionary *iTermTmuxControllerDefaultFontOverridesFromProfile(Profile 
                                                    object:nil];
 
         _windowSizes = [[NSMutableDictionary alloc] init];
+        _resizeOscillationGuard = [[iTermTmuxResizeOscillationGuard alloc] init];
         _paneBorderStatusByWindow = [[NSMutableDictionary alloc] init];
         _borderlessPanes = [[NSMutableSet alloc] init];
         _panesInLayouts = [[NSMutableSet alloc] init];
@@ -483,6 +512,9 @@ static NSDictionary *iTermTmuxControllerDefaultFontOverridesFromProfile(Profile 
     windowOpener.windowGUID = [self windowGUIDInAffinities:affinities];
     windowOpener.perWindowSettings = _perWindowSettings;
     windowOpener.perTabSettings = _perTabSettings;
+    windowOpener.tabGroups = _tabGroups;
+    windowOpener.tabGroupParents = [iTermTmuxTabGroups parentsByPruning:_tabGroupParents
+                                                  toGroupsOfMemberships:_tabGroups];
     windowOpener.shouldWorkAroundTabBug = _shouldWorkAroundTabBug;
     DLog(@"windowGUID=%@ perWindowSettings=%@ perTabSettings=%@",
          windowOpener.windowGUID, windowOpener.perWindowSettings, windowOpener.perTabSettings);
@@ -500,7 +532,7 @@ static NSDictionary *iTermTmuxControllerDefaultFontOverridesFromProfile(Profile 
 }
 
 - (NSString *)windowGUIDInAffinities:(NSSet<NSString *> *)affinities {
-    return [affinities.allObjects objectPassingTest:^BOOL(NSString *string, NSUInteger index, BOOL *stop) {
+    return [affinities.allObjects it_objectPassingTest:^BOOL(NSString *string, NSUInteger index, BOOL *stop) {
         return [string hasPrefix:@"pty-"];
     }];
 }
@@ -574,15 +606,23 @@ static NSDictionary *iTermTmuxControllerDefaultFontOverridesFromProfile(Profile 
     // the layout.
 
     DLog(@"adjustWindowSizeIfNeededForTabs: Tab's root splitter is oversize. Fit layout to windows");
-    [self fitLayoutToWindows];
+    [self fitLayoutToWindowsInResponseToLayoutChange:YES];
 }
 
 - (void)sessionChangedTo:(NSString *)newSessionName sessionId:(int)sessionid {
     self.sessionGuid = nil;
     self.sessionName = newSessionName;
     sessionId_ = sessionid;
+    _killedWindow = NO;
     _paneToActivateWhenCreated = -1;
     _tmuxCurrentWindowID = -1;
+    // The old session's saved tab state must not be written into the new session's options.
+    _perTabSettings = nil;
+    _perTabSettingsLoaded = NO;
+    _tabGroups = nil;
+    _tabGroupParents = nil;
+    _tabGroupsLoaded = NO;
+    _closedWindowIDs = nil;
     _detaching = YES;
     [self closeAllPanes];
     _detaching = NO;
@@ -688,20 +728,29 @@ static NSDictionary *iTermTmuxControllerDefaultFontOverridesFromProfile(Profile 
 }
 
 // Sends the client size deferred by -openWindowsOfSize:, after giving every listed window (hidden
-// ones too) its current size for this client, so the client size only sizes windows made later.
+// ones too) a size of its own for this client, so the client size only sizes windows made later.
 // tmux recalculates window sizes after each refresh-client. Once this client has sized any window,
 // the windows it has not sized yet take its client size, which until now is tmux's default. So the
-// client size is first set to the largest window size, which can only grow a window and never
-// clamps a floating pane, then each window is pinned at its own size. Windows iTerm2 does not open
-// (hidden ones, for example) stay pinned, so they keep their size instead of following this client's.
-- (void)pinWindowSizesThenSetDeferredClientSizeForInitialListing:(TSVDocument *)doc {
+// client size is first set to the largest pinned size, which can only grow a window and never
+// clamps a floating pane, then each window is pinned. A window is pinned at the larger of its own
+// size and the client size in each dimension: shrinking it would clamp its floats, but a window
+// smaller than the profile (such as the 80x24 one tmux -CC new makes) grows to the profile's size,
+// as it did when the client size was sent before listing. Windows iTerm2 does not open (hidden
+// ones, for example) stay pinned, so they keep their size instead of following this client's.
+// Windows with split panes don't grow when the client size comes from the window that will hold
+// them as tabs. That size is measured from the window's frame, and a tab with split panes needs a
+// larger frame than a single pane of the same size, so growing to it would widen the window on
+// every attach.
+// Returns YES if any window grows, in which case the listing is stale.
+- (BOOL)pinWindowSizesThenSetDeferredClientSizeForInitialListing:(TSVDocument *)doc {
     if (!_deferredInitialClientSize) {
-        return;
+        return NO;
     }
     const NSSize clientSize = _deferredInitialClientSize.sizeValue;
     _deferredInitialClientSize = nil;
     NSMutableArray<iTermTuple<NSString *, NSValue *> *> *windowSizes = [NSMutableArray array];
     NSSize largest = NSZeroSize;
+    BOOL anyWindowGrows = NO;
     for (NSArray *record in doc.records) {
         const int wid = [self windowIdFromString:[doc valueInRecord:record forField:@"window_id"]];
         const NSSize size = NSMakeSize([[doc valueInRecord:record forField:@"window_width"] intValue],
@@ -709,10 +758,22 @@ static NSDictionary *iTermTmuxControllerDefaultFontOverridesFromProfile(Profile 
         if (wid < 0 || size.width < 1 || size.height < 1) {
             continue;
         }
-        largest.width = MAX(largest.width, size.width);
-        largest.height = MAX(largest.height, size.height);
+        NSString *const layout = [doc valueInRecord:record forField:@"window_layout"];
+        // Floating panes don't change the frame a tab needs, so only tiled panes count.
+        NSDictionary *const parseTree = [[TmuxLayoutParser sharedInstance] parsedLayoutFromString:layout];
+        const NSInteger tiledPanes = ((NSInteger)[[TmuxLayoutParser sharedInstance] windowPanesInParseTree:parseTree].count -
+                                      (NSInteger)[(NSArray *)parseTree[kLayoutDictFloatingPanesKey] count]);
+        const BOOL hasSplits = tiledPanes > 1;
+        const BOOL grow = _deferredInitialClientSizeGrowsSplitWindows || !hasSplits;
+        const NSSize pinnedSize = grow ? NSMakeSize(MAX(size.width, clientSize.width),
+                                                    MAX(size.height, clientSize.height)) : size;
+        if (!NSEqualSizes(pinnedSize, size)) {
+            anyWindowGrows = YES;
+        }
+        largest.width = MAX(largest.width, pinnedSize.width);
+        largest.height = MAX(largest.height, pinnedSize.height);
         [windowSizes addObject:[iTermTuple tupleWithObject:[NSString stringWithInt:wid]
-                                                 andObject:[NSValue valueWithSize:size]]];
+                                                 andObject:[NSValue valueWithSize:pinnedSize]]];
     }
     DLog(@"Pin window sizes %@ then set client size to %@", windowSizes, NSStringFromSize(clientSize));
     NSMutableArray<NSDictionary *> *commands = [NSMutableArray array];
@@ -730,6 +791,34 @@ static NSDictionary *iTermTmuxControllerDefaultFontOverridesFromProfile(Profile 
     }
     [commands addObject:setClientSize(clientSize)];
     [gateway_ sendCommandList:commands];
+    return anyWindowGrows;
+}
+
+// Windows that closed while this iTerm2 was not attached left entries behind. The next save
+// writes the pruned sets.
+- (void)forgetSavedTabStateOfWindowsNotInInitialListing:(TSVDocument *)doc {
+    NSMutableSet<NSNumber *> *windowIDs = [NSMutableSet set];
+    for (NSArray *record in doc.records) {
+        [windowIDs addObject:@([self windowIdFromString:[doc valueInRecord:record forField:@"window_id"]])];
+    }
+    NSMutableDictionary<NSString *, NSString *> *perTabSettings = [NSMutableDictionary dictionary];
+    [_perTabSettings enumerateKeysAndObjectsUsingBlock:^(NSString *windowID, NSString *setting, BOOL *stop) {
+        if ([windowIDs containsObject:@(windowID.intValue)]) {
+            perTabSettings[windowID] = setting;
+        } else {
+            DLog(@"Forget per-tab setting of window %@, which no longer exists", windowID);
+        }
+    }];
+    _perTabSettings = [perTabSettings copy];
+    NSMutableDictionary<NSNumber *, iTermTmuxTabGroupMembership *> *tabGroups = [NSMutableDictionary dictionary];
+    [_tabGroups enumerateKeysAndObjectsUsingBlock:^(NSNumber *windowID, iTermTmuxTabGroupMembership *membership, BOOL *stop) {
+        if ([windowIDs containsObject:windowID]) {
+            tabGroups[windowID] = membership;
+        } else {
+            DLog(@"Forget tab group of window %@, which no longer exists", windowID);
+        }
+    }];
+    _tabGroups = [tabGroups copy];
 }
 
 - (void)initialListWindowsResponse:(NSString *)response {
@@ -740,7 +829,15 @@ static NSDictionary *iTermTmuxControllerDefaultFontOverridesFromProfile(Profile 
         [gateway_ abortWithErrorMessage:[NSString stringWithFormat:NSLocalizedStringWithDefaultValue(@"TmuxController.BadInitialListWindowsResponse", nil, [NSBundle mainBundle], @"Bad response for initial list windows request: %@", @"Error shown when tmux returns an unparseable response to the initial list-windows request; %@ is the raw response"), response]];
         return;
     }
-    [self pinWindowSizesThenSetDeferredClientSizeForInitialListing:doc];
+    if ([self pinWindowSizesThenSetDeferredClientSizeForInitialListing:doc]) {
+        // Notifications are off until the initial windows open, so the %layout-change for a window
+        // that grew is not seen. List again to open windows at their new sizes. The client size is
+        // no longer deferred, so the second listing is used as-is.
+        DLog(@"A window grew to the client size. List windows again.");
+        [self sendInitialListWindowsCommand];
+        return;
+    }
+    [self forgetSavedTabStateOfWindowsNotInInitialListing:doc];
     NSMutableArray<NSArray *> *windowsToOpen = [NSMutableArray array];
     BOOL haveHidden = NO;
     NSNumber *newWindowAffinity = nil;
@@ -855,7 +952,13 @@ static NSDictionary *iTermTmuxControllerDefaultFontOverridesFromProfile(Profile 
 }
 
 - (void)openWindowsOfSize:(VT100GridSize)size {
-    DLog(@"openWindowsOfSize: %@", VT100GridSizeDescription(size));
+    const iTermOpenTmuxWindowsMode openWindowsMode = [iTermPreferences intForKey:kPreferenceKeyOpenTmuxWindowsIn];
+    [self openWindowsOfSize:size
+growingSplitWindowsToClientSize:openWindowsMode != kOpenTmuxWindowsAsNativeTabsInExistingWindow];
+}
+
+- (void)openWindowsOfSize:(VT100GridSize)size growingSplitWindowsToClientSize:(BOOL)growSplitWindows {
+    DLog(@"openWindowsOfSize: %@ growSplitWindows=%@", VT100GridSizeDescription(size), @(growSplitWindows));
 
     // There's a (hopefully) minor race condition here. When we initially connect to
     // a session we get its @iterm2_id. If one doesn't exist, it is assigned. This
@@ -884,11 +987,13 @@ static NSDictionary *iTermTmuxControllerDefaultFontOverridesFromProfile(Profile 
     // wait for the initial list-windows and pin each window at its current size first.
     const BOOL deferSetSize = [self canPinWindowSizes];
     _deferredInitialClientSize = deferSetSize ? [NSValue valueWithSize:NSMakeSize(size.width, size.height)] : nil;
-    NSString *listWindowsCommand = [NSString stringWithFormat:@"list-windows -F %@", [self listWindowsDetailedFormat]];
+    _deferredInitialClientSizeGrowsSplitWindows = growSplitWindows;
     NSString *listSessionsCommand = @"list-sessions -F \"#{session_id} #{session_name}\"";
     NSString *getAffinitiesCommand = [NSString stringWithFormat:@"show -v -q -t $%d @affinities", sessionId_];
     NSString *getPerWindowSettingsCommand = [NSString stringWithFormat:@"show -v -q -t $%d @per_window_settings", sessionId_];
     NSString *getPerTabSettingsCommand = [NSString stringWithFormat:@"show -v -q -t $%d @per_tab_settings", sessionId_];
+    NSString *getTabGroupsCommand = [NSString stringWithFormat:@"show -v -q -t $%d @tab_groups", sessionId_];
+    NSString *getTabGroupParentsCommand = [NSString stringWithFormat:@"show -v -q -t $%d @tab_group_parents", sessionId_];
     NSString *getBuriedIndexesCommand = [NSString stringWithFormat:@"show -v -q -t $%d @buried_indexes", sessionId_];
     NSString *getOriginsCommand = [NSString stringWithFormat:@"show -v -q -t $%d @origins", sessionId_];
     NSString *getHotkeysCommand = [NSString stringWithFormat:@"show -v -q -t $%d @hotkeys", sessionId_];
@@ -930,6 +1035,16 @@ static NSDictionary *iTermTmuxControllerDefaultFontOverridesFromProfile(Profile 
                                          responseSelector:@selector(getPerTabSettingsResponse:)
                                            responseObject:nil
                                                     flags:kTmuxGatewayCommandShouldTolerateErrors],
+                           [gateway_ dictionaryForCommand:getTabGroupsCommand
+                                           responseTarget:self
+                                         responseSelector:@selector(getTabGroupsResponse:)
+                                           responseObject:nil
+                                                    flags:kTmuxGatewayCommandShouldTolerateErrors],
+                           [gateway_ dictionaryForCommand:getTabGroupParentsCommand
+                                           responseTarget:self
+                                         responseSelector:@selector(getTabGroupParentsResponse:)
+                                           responseObject:nil
+                                                    flags:kTmuxGatewayCommandShouldTolerateErrors],
                            [gateway_ dictionaryForCommand:getOriginsCommand
                                            responseTarget:self
                                          responseSelector:@selector(getOriginsResponse:)
@@ -950,14 +1065,23 @@ static NSDictionary *iTermTmuxControllerDefaultFontOverridesFromProfile(Profile 
                                          responseSelector:@selector(listSessionsResponse:)
                                            responseObject:nil
                                                     flags:0],
-                           [gateway_ dictionaryForCommand:listWindowsCommand
-                                           responseTarget:self
-                                         responseSelector:@selector(initialListWindowsResponse:)
-                                           responseObject:nil
-                                                    flags:0] ];
+                           [self initialListWindowsCommand] ];
     [gateway_ sendCommandList:[commands filteredArrayUsingBlock:^BOOL(id anObject) {
         return ![anObject isKindOfClass:[NSNull class]];
     }]];
+}
+
+- (NSDictionary *)initialListWindowsCommand {
+    NSString *command = [NSString stringWithFormat:@"list-windows -F %@", [self listWindowsDetailedFormat]];
+    return [gateway_ dictionaryForCommand:command
+                           responseTarget:self
+                         responseSelector:@selector(initialListWindowsResponse:)
+                           responseObject:nil
+                                    flags:0];
+}
+
+- (void)sendInitialListWindowsCommand {
+    [gateway_ sendCommandList:@[ [self initialListWindowsCommand] ]];
 }
 
 // Returns the mutable set of session GUIDs we're attached to.
@@ -1419,6 +1543,15 @@ static NSDictionary *iTermTmuxControllerDefaultFontOverridesFromProfile(Profile 
     }
 }
 
+- (BOOL)exitExpected {
+    if (gateway_.detachSent) {
+        return YES;
+    }
+    // Every window that isn't hidden or parked is in an iTerm2 window, so when the caller sees no
+    // windows the kills took the rest and the session is going away with them.
+    return _killedWindow && hiddenWindows_.count == 0 && _parkedWindows.count == 0;
+}
+
 - (void)detach {
     RLog(@"%@: detach", self);
     _phonyCommandOutstanding = NO;
@@ -1459,6 +1592,7 @@ static NSDictionary *iTermTmuxControllerDefaultFontOverridesFromProfile(Profile 
     if (term.closing) {
         return;
     }
+    [_resizeOscillationGuard reset];
     if (_variableWindowSize) {
         [self variableSizeWindowDidResize:term];
         return;
@@ -1507,11 +1641,20 @@ static NSDictionary *iTermTmuxControllerDefaultFontOverridesFromProfile(Profile 
 }
 
 - (void)fitLayoutToWindows {
+    [self fitLayoutToWindowsInResponseToLayoutChange:NO];
+}
+
+// A size requested in response to a layout change can provoke another layout change. Those go
+// through the oscillation guard so that iTerm2 and tmux can't resize each other forever.
+- (void)fitLayoutToWindowsInResponseToLayoutChange:(BOOL)inResponseToLayoutChange {
     if (!_windowStates.count) {
         return;
     }
+    if (!inResponseToLayoutChange) {
+        [_resizeOscillationGuard reset];
+    }
     if (_variableWindowSize) {
-        [self fitLayoutToVariableSizeWindows];
+        [self fitLayoutToVariableSizeWindowsInResponseToLayoutChange:inResponseToLayoutChange];
         return;
     }
     NSSize minSize = NSMakeSize(INFINITY, INFINITY);
@@ -1531,17 +1674,63 @@ static NSDictionary *iTermTmuxControllerDefaultFontOverridesFromProfile(Profile 
     if (NSEqualSizes(minSize, lastSize_)) {
         return;
     }
+    // The client size isn't per window. -1 is not a valid window ID.
+    if (inResponseToLayoutChange &&
+        ![_resizeOscillationGuard shouldRequestSize:minSize
+                                          forWindow:-1
+                                                now:[NSDate it_timeSinceBoot]]) {
+        [self retryFitAfterOscillationRefusal];
+        return;
+    }
     DLog(@"fitLayoutToWindows setting client size to %@", NSStringFromSize(minSize));
     [self setClientSize:minSize];
 }
 
-- (void)fitLayoutToVariableSizeWindows {
+// Once the guard's window has passed, ask again for the sizes the windows want.
+- (void)retryFitAfterOscillationRefusal {
+    if (![_resizeOscillationGuard shouldRetryAfterRefusal]) {
+        DLog(@"Not scheduling another fit after a resize refusal: already retried");
+        return;
+    }
+    DLog(@"Will fit tmux windows again after a resize refusal");
+    __weak __typeof(self) weakSelf = self;
+    // A little past the interval so the guard's history has expired.
+    const NSTimeInterval delay = _resizeOscillationGuard.interval + 0.25;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [weakSelf fitLayoutToWindowsAfterOscillationRefusal];
+    });
+}
+
+- (void)fitLayoutToWindowsAfterOscillationRefusal {
+    if (detached_ || !gateway_) {
+        DLog(@"Not fitting tmux windows after a resize refusal: detached");
+        return;
+    }
+    DLog(@"Fitting tmux windows after a resize refusal");
+    [self fitLayoutToWindowsInResponseToLayoutChange:YES];
+}
+
+- (void)fitLayoutToVariableSizeWindowsInResponseToLayoutChange:(BOOL)inResponseToLayoutChange {
+    const NSTimeInterval now = [NSDate it_timeSinceBoot];
+    __block BOOL refused = NO;
     [self setWindowSizes:[_windowStates.allKeys mapWithBlock:^iTermTuple<NSString *, NSValue *> *(NSNumber *windowNumber) {
         iTermTmuxWindowState *state = _windowStates[windowNumber];
         PTYTab *tab = state.tab;
+        NSValue *sizeValue = [NSValue valueWithSize:tab.tmuxSize];
+        if (inResponseToLayoutChange &&
+            ![_windowSizes[windowNumber] isEqual:sizeValue] &&
+            ![_resizeOscillationGuard shouldRequestSize:sizeValue.sizeValue
+                                              forWindow:windowNumber.intValue
+                                                    now:now]) {
+            refused = YES;
+            return nil;
+        }
         return [iTermTuple tupleWithObject:[NSString stringWithInt:windowNumber.intValue]
-                                 andObject:[NSValue valueWithSize:tab.tmuxSize]];
+                                 andObject:sizeValue];
     }]];
+    if (refused) {
+        [self retryFitAfterOscillationRefusal];
+    }
 }
 
 - (void)setSize:(NSSize)size window:(int)window {
@@ -3211,6 +3400,7 @@ static NSDictionary *iTermTmuxControllerDefaultFontOverridesFromProfile(Profile 
 }
 
 - (void)killWindow:(int)window {
+    _killedWindow = YES;
     [[NSNotificationCenter defaultCenter] postNotificationName:iTermTmuxControllerWillKillWindow object:@(window)];
     [gateway_ sendCommand:[NSString stringWithFormat:@"kill-window -t @%d", window]
            responseTarget:nil
@@ -3291,7 +3481,7 @@ static NSDictionary *iTermTmuxControllerDefaultFontOverridesFromProfile(Profile 
         wids = [NSMutableArray array];
         _buriedWindows[terminalGUID] = wids;
     }
-    if (![wids objectPassingTest:^BOOL(iTermTuple<NSNumber *,NSNumber *> *element, NSUInteger index, BOOL *stop) {
+    if (![wids it_objectPassingTest:^BOOL(iTermTuple<NSNumber *,NSNumber *> *element, NSUInteger index, BOOL *stop) {
         return [element.firstObject isEqual:@(wid)];
     }]) {
         [wids addObject:[iTermTuple tupleWithObject:@(wid) andObject:@(tabIndex)]];
@@ -3614,6 +3804,7 @@ static NSDictionary *iTermTmuxControllerDefaultFontOverridesFromProfile(Profile 
     }
     [self savePerWindowSettings];
     [self savePerTabSettings];
+    [self saveTabGroups];
     iTermController *cont = [iTermController sharedInstance];
     NSArray *terminals = [cont terminals];
     NSMutableArray *affinities = [NSMutableArray array];
@@ -3645,7 +3836,9 @@ static NSDictionary *iTermTmuxControllerDefaultFontOverridesFromProfile(Profile 
     NSString *command = [NSString stringWithFormat:@"set -t $%d @affinities \"%@\"",
                          sessionId_, [self encodedString:[arg stringByEscapingQuotes]
                                                   prefix:iTermTmuxControllerEncodingPrefixAffinities]];
-    if ([command isEqualToString:lastSaveAffinityCommand_]) {
+    // lastSaveAffinityCommand_ is nil before the first save. -isEqualToString: is declared nonnull and
+    // returns NO for nil.
+    if (lastSaveAffinityCommand_ && [command isEqualToString:lastSaveAffinityCommand_]) {
         return;
     }
     [self setAffinitiesFromString:arg];
@@ -3667,34 +3860,70 @@ static NSDictionary *iTermTmuxControllerDefaultFontOverridesFromProfile(Profile 
     NSString *command = [NSString stringWithFormat:@"set -t $%d @buried_indexes \"%@\"",
                          sessionId_, [self encodedString:[arg stringByEscapingQuotes]
                                                   prefix:iTermTmuxControllerEncodingPrefixBuriedIndexes]];
-    if ([command isEqualToString:_lastSaveBuriedIndexesCommand]) {
+    // _lastSaveBuriedIndexesCommand is nil before the first save. -isEqualToString: is declared nonnull and
+    // returns NO for nil.
+    if (_lastSaveBuriedIndexesCommand && [command isEqualToString:_lastSaveBuriedIndexesCommand]) {
         return;
     }
     _lastSaveBuriedIndexesCommand = command;
     [gateway_ sendCommand:command responseTarget:nil responseSelector:nil];
 }
 
-- (void)savePerTabSettings {
-    NSMutableArray<NSString *> *settings = [NSMutableArray array];
-    iTermController *cont = [iTermController sharedInstance];
-    NSArray *terminals = [cont terminals];
-    for (PseudoTerminal *term in terminals) {
-        for (PTYTab *tab in term.tabs) {
-            if (!tab.isTmuxTab) {
-                continue;
-            }
-            NSString *setting = [tab tmuxPerTabSetting];
-            if (setting) {
-                [settings addObject:[NSString stringWithFormat:@"%d:%@", tab.tmuxWindow, setting]];
-            }
+// Windows without a tab (hidden, buried, or parked) keep their saved settings. An open tab's
+// setting replaces its window's.
+- (NSDictionary<NSString *, NSString *> *)mergedPerTabSettingsForTabs:(NSArray<PTYTab *> *)tabs {
+    NSMutableDictionary<NSString *, NSString *> *settings =
+        [_perTabSettings mutableCopy] ?: [NSMutableDictionary dictionary];
+    for (PTYTab *tab in tabs) {
+        // Another session's tabs can share a window with this one's, and their window ids
+        // collide with this session's.
+        if (!tab.isTmuxTab ||
+            tab.tmuxController != self ||
+            [_closedWindowIDs containsObject:@(tab.tmuxWindow)]) {
+            continue;
         }
+        settings[[@(tab.tmuxWindow) stringValue]] = [tab tmuxPerTabSetting];
     }
-    NSString *arg = [settings componentsJoinedByString:@";"];
+    return settings;
+}
+
+- (NSString *)encodedPerTabSettings:(NSDictionary<NSString *, NSString *> *)settings {
+    NSArray<NSString *> *windowIDs = [settings.allKeys sortedArrayUsingComparator:^NSComparisonResult(NSString *lhs, NSString *rhs) {
+        return [@(lhs.intValue) compare:@(rhs.intValue)];
+    }];
+    return [[windowIDs mapWithBlock:^id(NSString *windowID) {
+        return [NSString stringWithFormat:@"%@:%@", windowID, settings[windowID]];
+    }] componentsJoinedByString:@";"];
+}
+
+- (NSString *)perTabSettingsForTabs:(NSArray<PTYTab *> *)tabs {
+    return [self encodedPerTabSettings:[self mergedPerTabSettingsForTabs:tabs]];
+}
+
+// Every tab in every window. Callers pick out this controller's.
+- (NSArray<PTYTab *> *)allTabs {
+    NSMutableArray<PTYTab *> *tabs = [NSMutableArray array];
+    for (PseudoTerminal *term in [[iTermController sharedInstance] terminals]) {
+        [tabs addObjectsFromArray:term.tabs];
+    }
+    return tabs;
+}
+
+- (void)savePerTabSettings {
+    // Until the session's settings have been read, saving would erase those of windows without
+    // a tab. Likewise while tabs close on detach or session change.
+    if (detached_ || _detaching || !_perTabSettingsLoaded) {
+        return;
+    }
+    _perTabSettings = [[self mergedPerTabSettingsForTabs:[self allTabs]] copy];
+    NSString *arg = [self encodedPerTabSettings:_perTabSettings];
     DLog(@"Save per-tab settings: %@", arg);
     NSString *command = [NSString stringWithFormat:@"set -t $%d @per_tab_settings \"%@\"",
                          sessionId_,
                          [self encodedString:arg prefix:iTermTmuxControllerEncodingPrefixPerTabSettings]];
-    if ([command isEqualToString:_lastSavePerTabSettingsCommand]) {
+    // _lastSavePerTabSettingsCommand is nil before the first save. -isEqualToString: is declared nonnull and
+    // returns NO for nil.
+    if (_lastSavePerTabSettingsCommand && [command isEqualToString:_lastSavePerTabSettingsCommand]) {
         return;
     }
     _lastSavePerTabSettingsCommand = command;
@@ -3703,6 +3932,170 @@ static NSDictionary *iTermTmuxControllerDefaultFontOverridesFromProfile(Profile 
 
 - (void)getPerTabSettingsResponse:(NSString *)result {
     [self setPerTabSettingsFromString:[self decodedString:result optionalPrefix:iTermTmuxControllerEncodingPrefixPerTabSettings]];
+    _perTabSettingsLoaded = YES;
+}
+
+- (void)saveTabGroups {
+    // Until the initial windows have opened and had their groups restored, saving would erase
+    // the groups of windows that don't have tabs yet. Likewise while tabs close on detach or
+    // session change, and before a newly attached session's groups have been read.
+    if (detached_ || _detaching || !_tabGroupsLoaded || !_haveOpenedInitialWindows || pendingWindowOpens_.count) {
+        return;
+    }
+    // Windows without a tab (hidden, buried, parked, or on their way to opening) keep their
+    // entries. An entry goes away only when its tab leaves the group or its window closes.
+    NSMutableDictionary<NSNumber *, iTermTmuxTabGroupMembership *> *tabGroups =
+        [_tabGroups mutableCopy] ?: [NSMutableDictionary dictionary];
+    // group ID -> a live member's membership, which carries the group's current definition.
+    NSMutableDictionary<NSString *, iTermTmuxTabGroupMembership *> *liveDefinitions = [NSMutableDictionary dictionary];
+    // Same idea for nesting: sub-group ID -> parent definition, and parent ID -> a live
+    // definition of the parent from any tab that carries it.
+    NSMutableDictionary<NSString *, iTermTmuxTabGroupMembership *> *parents =
+        [_tabGroupParents mutableCopy] ?: [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, iTermTmuxTabGroupMembership *> *liveParentDefinitions = [NSMutableDictionary dictionary];
+    for (PTYTab *tab in [self allTabs]) {
+        if (!tab.isTmuxTab ||
+            tab.tmuxController != self ||
+            [_closedWindowIDs containsObject:@(tab.tmuxWindow)]) {
+            continue;
+        }
+        if (tab.tabGroupID.length == 0) {
+            [tabGroups removeObjectForKey:@(tab.tmuxWindow)];
+            continue;
+        }
+        iTermTmuxTabGroupMembership *membership =
+            [[iTermTmuxTabGroupMembership alloc] initWithGroupID:tab.tabGroupID
+                                                            name:tab.tabGroupName
+                                                           color:tab.tabGroupColor
+                                                       collapsed:tab.tabGroupCollapsed];
+        tabGroups[@(tab.tmuxWindow)] = membership;
+        liveDefinitions[tab.tabGroupID] = membership;
+        NSString *parentID = tab.nestedTabGroupParentID;
+        if (parentID) {
+            iTermTmuxTabGroupMembership *parent =
+                [[iTermTmuxTabGroupMembership alloc] initWithGroupID:parentID
+                                                                name:tab.tabGroupParentName
+                                                               color:tab.tabGroupParentColor
+                                                           collapsed:tab.tabGroupParentCollapsed];
+            parents[tab.tabGroupID] = parent;
+            liveParentDefinitions[parentID] = parent;
+        } else {
+            [parents removeObjectForKey:tab.tabGroupID];
+        }
+    }
+    for (NSString *subgroupID in parents.allKeys) {
+        NSString *parentID = parents[subgroupID].groupID;
+        iTermTmuxTabGroupMembership *live = liveDefinitions[parentID] ?: liveParentDefinitions[parentID];
+        if (live) {
+            parents[subgroupID] = live;
+        }
+    }
+    // A tab-less window's entry holds its group's definition as of when it lost its tab. Bring it
+    // up to date so a rename, recolor, or collapse made since then isn't lost.
+    for (NSNumber *windowID in tabGroups.allKeys) {
+        iTermTmuxTabGroupMembership *live = liveDefinitions[tabGroups[windowID].groupID];
+        if (live) {
+            tabGroups[windowID] = live;
+        }
+    }
+    _tabGroups = [tabGroups copy];
+    [self saveTabGroupParents:parents];
+
+    NSString *arg = [iTermTmuxTabGroups encodedStringForMemberships:_tabGroups];
+    DLog(@"Save tab groups: %@", arg);
+    NSString *command = [NSString stringWithFormat:@"set -t $%d @tab_groups \"%@\"",
+                         sessionId_,
+                         [self encodedString:arg prefix:iTermTmuxControllerEncodingPrefixTabGroups]];
+    // _lastSaveTabGroupsCommand is nil before the first save. -isEqualToString: is declared nonnull and
+    // returns NO for nil.
+    if (_lastSaveTabGroupsCommand && [command isEqualToString:_lastSaveTabGroupsCommand]) {
+        return;
+    }
+    _lastSaveTabGroupsCommand = command;
+    [gateway_ sendCommand:command responseTarget:nil responseSelector:nil];
+}
+
+- (void)saveTabGroupParents:(NSDictionary<NSString *, iTermTmuxTabGroupMembership *> *)parents {
+    _tabGroupParents = [iTermTmuxTabGroups parentsByPruning:parents toGroupsOfMemberships:_tabGroups];
+    NSString *arg = [iTermTmuxTabGroups encodedStringForParents:_tabGroupParents];
+    DLog(@"Save tab group parents: %@", arg);
+    NSString *command = [NSString stringWithFormat:@"set -t $%d @tab_group_parents \"%@\"",
+                         sessionId_,
+                         [self encodedString:arg prefix:iTermTmuxControllerEncodingPrefixTabGroupParents]];
+    // _lastSaveTabGroupParentsCommand is nil before the first save. -isEqualToString: is declared nonnull and
+    // returns NO for nil.
+    if (_lastSaveTabGroupParentsCommand && [command isEqualToString:_lastSaveTabGroupParentsCommand]) {
+        return;
+    }
+    _lastSaveTabGroupParentsCommand = command;
+    [gateway_ sendCommand:command responseTarget:nil responseSelector:nil];
+}
+
+- (void)getTabGroupParentsResponse:(NSString *)result {
+    NSString *decoded = [self decodedString:result optionalPrefix:iTermTmuxControllerEncodingPrefixTabGroupParents];
+    DLog(@"Load tab group parents: %@", decoded);
+    NSDictionary<NSString *, iTermTmuxTabGroupMembership *> *saved =
+        [iTermTmuxTabGroups parentsByPruning:[iTermTmuxTabGroups parentsFromEncodedString:decoded ?: @""]
+                       toGroupsOfMemberships:_tabGroups];
+    // @tab_groups was fetched just before this in the same command list.
+    NSDictionary<NSString *, iTermTmuxTabGroupMembership *> *confined =
+        [iTermTmuxTabGroups parentsByConfiningEachParentToOneWindow:saved
+                                                        memberships:_tabGroups
+                                                          windowKey:^NSString *(NSNumber *windowID) {
+            return [self tabGroupWindowKeyForWindowID:windowID];
+        }];
+    _tabGroupParents = [iTermTmuxTabGroups parentsByAdoptingDefinitions:confined fromMemberships:_tabGroups];
+}
+
+- (void)tmuxWindowDidAdd:(int)windowID {
+    [_closedWindowIDs removeObject:@(windowID)];
+}
+
+- (void)tmuxWindowDidClose:(int)windowID {
+    if (!_closedWindowIDs) {
+        _closedWindowIDs = [NSMutableSet set];
+    }
+    [_closedWindowIDs addObject:@(windowID)];
+    NSString *windowIDString = [@(windowID) stringValue];
+    if (_perTabSettings[windowIDString]) {
+        DLog(@"Forget per-tab setting of closed window %d", windowID);
+        NSMutableDictionary<NSString *, NSString *> *perTabSettings = [_perTabSettings mutableCopy];
+        [perTabSettings removeObjectForKey:windowIDString];
+        _perTabSettings = [perTabSettings copy];
+        [self savePerTabSettings];
+    }
+    if (_tabGroups[@(windowID)]) {
+        DLog(@"Forget tab group of closed window %d", windowID);
+        NSMutableDictionary<NSNumber *, iTermTmuxTabGroupMembership *> *tabGroups = [_tabGroups mutableCopy];
+        [tabGroups removeObjectForKey:@(windowID)];
+        _tabGroups = [tabGroups copy];
+        [self saveTabGroups];
+    }
+}
+
+- (void)getTabGroupsResponse:(NSString *)result {
+    NSString *decoded = [self decodedString:result optionalPrefix:iTermTmuxControllerEncodingPrefixTabGroups];
+    DLog(@"Load tab groups: %@", decoded);
+    NSDictionary<NSNumber *, iTermTmuxTabGroupMembership *> *saved =
+        [iTermTmuxTabGroups membershipsFromEncodedString:decoded ?: @""];
+    // Affinities were fetched earlier in the same command list. Tmux windows with the same
+    // affinity class open in the same iTerm2 window.
+    _tabGroups = [iTermTmuxTabGroups membershipsConfiningEachGroupToOneWindow:saved
+                                                                    windowKey:^NSString *(NSNumber *windowID) {
+        return [self tabGroupWindowKeyForWindowID:windowID];
+    }];
+    _tabGroupsLoaded = YES;
+}
+
+// Names the iTerm2 window a tmux window will open in, or nil if unknown. Affinities were fetched
+// earlier in the same command list as the tab groups; tmux windows with the same affinity class
+// open in the same iTerm2 window.
+- (NSString *)tabGroupWindowKeyForWindowID:(NSNumber *)windowID {
+    NSSet *siblings = [affinities_ valuesEqualTo:windowID.stringValue];
+    if (siblings.count == 0) {
+        return nil;
+    }
+    return [[siblings.allObjects sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","];
 }
 
 - (void)savePerWindowSettings {
@@ -3721,7 +4114,9 @@ static NSDictionary *iTermTmuxControllerDefaultFontOverridesFromProfile(Profile 
     NSString *command = [NSString stringWithFormat:@"set -t $%d @per_window_settings \"%@\"",
                          sessionId_,
                          [self encodedString:arg prefix:iTermTmuxControllerEncodingPrefixPerWindowSettings]];
-    if ([command isEqualToString:_lastSavePerWindowSettingsCommand]) {
+    // _lastSavePerWindowSettingsCommand is nil before the first save. -isEqualToString: is declared nonnull and
+    // returns NO for nil.
+    if (_lastSavePerWindowSettingsCommand && [command isEqualToString:_lastSavePerWindowSettingsCommand]) {
         return;
     }
     _lastSavePerWindowSettingsCommand = command;
@@ -3961,11 +4356,34 @@ static NSString *iTermTmuxRelativeFlags(int columns, int rows, NSString *right, 
 }
 
 - (void)tileFloatingPane:(int)wp {
-    // join-pane with the float as its own destination tiles it. tmux refuses while zoomed.
+    // join-pane with the float as its own destination tiles it. The menu item is disabled while the
+    // window is zoomed, so what can still go wrong is a refusal, such as a modal pane.
     [gateway_ sendCommand:[NSString stringWithFormat:@"join-pane -s \"%%%d\" -t \"%%%d\"", wp, wp]
-           responseTarget:nil
-         responseSelector:nil
-           responseObject:nil
+           responseTarget:self
+         responseSelector:@selector(didChangeWhetherPaneFloats:request:)
+           responseObject:[NSString stringWithFormat:@"tile float %%%d", wp]
+                    flags:kTmuxGatewayCommandShouldTolerateErrors];
+}
+
+// The response to tiling a float or floating a tiled pane. Either is sent on its own, so the gateway
+// never fails it because an earlier command in its list failed, and a dropped connection drops the
+// queue without calling back. A nil response is tmux's error, so the user hears a beep, since
+// nothing else would change, and the always-on log says what was asked.
+- (void)didChangeWhetherPaneFloats:(NSString *)response request:(NSString *)request {
+    if (!response) {
+        RLog(@"tmux refused to %@", request);
+        NSBeep();
+    }
+}
+
+- (void)floatTiledPane:(int)wp {
+    // tmux places and sizes the float. A layout change follows. The menu item is only enabled for a
+    // server with floating panes and disabled while the window is zoomed, so what can still go wrong
+    // is a refusal: the pane is modal, or there is no room.
+    [gateway_ sendCommand:[NSString stringWithFormat:@"break-pane -W -s \"%%%d\"", wp]
+           responseTarget:self
+         responseSelector:@selector(didChangeWhetherPaneFloats:request:)
+           responseObject:[NSString stringWithFormat:@"float pane %%%d", wp]
                     flags:kTmuxGatewayCommandShouldTolerateErrors];
 }
 
@@ -3984,6 +4402,8 @@ static NSString *iTermTmuxRelativeFlags(int columns, int rows, NSString *right, 
         DLog(@"Not toggling zoom for pane %%%d because detached", pane);
         return;
     }
+    // Zooming changes which size fits, so the sizes requested next aren't a ping-pong.
+    [_resizeOscillationGuard reset];
     NSArray *commands = @[ [gateway_ dictionaryForCommand:[NSString stringWithFormat:@"resize-pane -Z -t \"%%%d\"", pane]
                                            responseTarget:nil
                                          responseSelector:NULL
@@ -4089,11 +4509,25 @@ static NSString *iTermTmuxRelativeFlags(int columns, int rows, NSString *right, 
     [self suppressActivityChanges:^{
         const BOOL shouldMakeKeyAndOrderFront = [self shouldMakeWindowKeyOnActiveWindowChange];
         PTYTab *tab = [self window:windowID];
+        if (![self activeWindowChangeShouldSelectTab:tab
+                                          currentTab:tab.realParentWindow.currentTab]) {
+            DLog(@"Not selecting %@ for %@: its window's current tab is %@", tab, self, tab.realParentWindow.currentTab);
+            return;
+        }
         [tab makeActive];
         if (shouldMakeKeyAndOrderFront) {
             [tab.realParentWindow.window makeKeyAndOrderFront:nil];
         }
     }];
+}
+
+- (BOOL)activeWindowChangeShouldSelectTab:(PTYTab *)tab currentTab:(PTYTab *)currentTab {
+    if (currentTab == nil || currentTab == tab || !currentTab.isTmuxTab) {
+        return YES;
+    }
+    // The user is working in another tmux session's tab in this window. Selecting this tab would
+    // send their keystrokes to a different session, possibly on another host.
+    return currentTab.tmuxController == self;
 }
 
 - (void)suppressActivityChanges:(void (^ NS_NOESCAPE)(void))block {
@@ -4672,6 +5106,10 @@ static NSString *iTermTmuxRelativeFlags(int columns, int rows, NSString *right, 
         [affinities_ removeValue:[@(windowOpener.windowIndex) stringValue]];
         [[iTermNotificationController sharedInstance] notify:NSLocalizedStringWithDefaultValue(@"TmuxController.ErrorOpeningTabTitle", nil, [NSBundle mainBundle], @"Error opening tmux tab", @"Notification title shown when a tmux tab fails to open")
                                              withDescription:NSLocalizedStringWithDefaultValue(@"TmuxController.ErrorOpeningTabDescription", nil, [NSBundle mainBundle], @"A tmux pane terminated immediately after creation", @"Notification body explaining that a tmux pane terminated immediately after creation")];
+        // A failed open still ends the initial attach if it was the last one outstanding.
+        if (pendingWindowOpens_.count == 0) {
+            [self sendInitialWindowsOpenedNotificationIfNeeded];
+        }
         return;
     }
     [[NSNotificationCenter defaultCenter] postNotificationName:kTmuxControllerWindowDidOpen
@@ -4697,6 +5135,12 @@ static NSString *iTermTmuxRelativeFlags(int columns, int rows, NSString *right, 
     if (!_haveOpenedInitialWindows) {
         [gateway_.delegate tmuxDidOpenInitialWindows];
         _haveOpenedInitialWindows = YES;
+        // Restored tab groups were left collapsed even when they held the active tab.
+        for (PseudoTerminal *term in [[iTermController sharedInstance] terminals]) {
+            if ([term.uniqueTmuxControllers containsObject:self]) {
+                [term settleTabGroupsAfterDeferredExpansion];
+            }
+        }
         _workgroupAttacher = [[iTermTmuxWorkgroupAttacher alloc] initWithController:self];
         [_workgroupAttacher start];
     }

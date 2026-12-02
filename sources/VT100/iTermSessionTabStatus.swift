@@ -105,6 +105,21 @@ class VT100TabStatusUpdate: NSObject {
     @objc var requiredTurnOpen: NSNumber? = nil
     @objc var requiredBackgroundTasks: NSNumber? = nil
 
+    /// What this update parks without displaying: the background-task count
+    /// and the turn flag, under the same preconditions. Everything it would
+    /// show, its expiration and its ring are left out.
+    var bookkeepingOnly: VT100TabStatusUpdate {
+        let update = VT100TabStatusUpdate()
+        update.backgroundTasksPresence = backgroundTasksPresence
+        update.backgroundTasks = backgroundTasks
+        update.backgroundTasksDelta = backgroundTasksDelta
+        update.turnOpenPresence = turnOpenPresence
+        update.turnOpen = turnOpen
+        update.requiredTurnOpen = requiredTurnOpen
+        update.requiredBackgroundTasks = requiredBackgroundTasks
+        return update
+    }
+
     override var description: String {
         var parts = [String]()
         switch indicatorPresence {
@@ -251,6 +266,15 @@ class iTermSessionTabStatus: NSObject {
             state.statusText = newValue
         }
     }
+    // The status text's color as #rrggbb, or nil when there's no status text
+    // or the program gave it no color.
+    @objc var statusTextColorHexString: String? {
+        guard hasStatusTextColor, !(statusText ?? "").isEmpty else {
+            return nil
+        }
+        return SetStatusBuiltInFunction.hexString(statusTextColor)
+    }
+
     @objc var hasStatusTextColor: Bool {
         get {
             state.hasStatusTextColor
@@ -274,6 +298,31 @@ class iTermSessionTabStatus: NSObject {
         set {
             state.detailText = newValue
         }
+    }
+
+    /// The dot color to draw: the one the user chose for statuses like this
+    /// one in the status priority settings, or else the one the program
+    /// sent. Only meaningful when hasIndicator is true. indicatorColor stays
+    /// what the program sent, so arrangements and the API see that.
+    @objc var displayIndicatorColor: iTermSRGBColor {
+        return StatusPrioritySettings.shared.dotColorOverride(for: statusText) ?? indicatorColor
+    }
+
+    /// Whether the status text is drawn in a color of its own: the program
+    /// sent one, or the user chose one for statuses like this one. Unlike
+    /// the dot, which a program that sends no dot color does not get, status
+    /// text is always drawn, so a text color override applies to it even
+    /// when the program sent only text.
+    @objc var hasDisplayStatusTextColor: Bool {
+        return hasStatusTextColor ||
+            StatusPrioritySettings.shared.textColorOverride(for: statusText) != nil
+    }
+
+    /// The status text color to draw, chosen the same way as
+    /// displayIndicatorColor. Only meaningful when hasDisplayStatusTextColor
+    /// is true.
+    @objc var displayStatusTextColor: iTermSRGBColor {
+        return StatusPrioritySettings.shared.textColorOverride(for: statusText) ?? statusTextColor
     }
 
     @objc var hasActiveStatus: Bool {
@@ -424,6 +473,13 @@ class iTermSessionTabStatus: NSObject {
         notify()
     }
 
+    /// Forgets the count and the turn flag without touching what is
+    /// displayed. They never count as a visible change, so nothing is posted.
+    func forgetBookkeeping() {
+        backgroundTasks = 0
+        turnOpen = nil
+    }
+
     @objc static let didChangeNotificationName = NSNotification.Name("iTermSessionTabStatusDidChange")
 
     private func notify() {
@@ -469,6 +525,25 @@ class iTermSessionTabStatus: NSObject {
                 gradient.draw(in: dotPath, relativeCenterPosition: .zero)
             }
 
+            return true
+        }
+    }
+
+    /// The icon a snoozed tab shows instead of its dot: a moon in the dot's
+    /// color, dimmed.
+    @objc static func snoozedImage(color: NSColor, size: CGFloat = 16) -> NSImage {
+        let configuration = NSImage.SymbolConfiguration(pointSize: size * 0.7, weight: .semibold)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [color.withAlphaComponent(0.6)]))
+        guard let symbol = NSImage(systemSymbolName: SFSymbol.moonZzz.rawValue,
+                                   accessibilityDescription: nil)?.withSymbolConfiguration(configuration) else {
+            return dotImage(color: color.withAlphaComponent(0.4), size: size)
+        }
+        return NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
+            let symbolSize = symbol.size
+            symbol.draw(in: NSRect(x: (rect.width - symbolSize.width) / 2,
+                                   y: (rect.height - symbolSize.height) / 2,
+                                   width: symbolSize.width,
+                                   height: symbolSize.height))
             return true
         }
     }
@@ -572,6 +647,9 @@ class SessionStatusController: NSObject {
     @objc
     private func sessionStatusDidChange(_ notification: Notification) {
         let status = notification.object as! iTermSessionTabStatus
+        // Any change wakes a snoozed session, before observers hear of it so
+        // they see it awake.
+        wake(status.sessionID)
         if status.hasActiveStatus {
             statuses[status.sessionID] = status
         } else {
@@ -582,7 +660,195 @@ class SessionStatusController: NSObject {
     @objc
     private func sessionWillTerminate(_ notification: Notification) {
         let session = notification.object as! PTYSession
+        wake(session.guid)
         statuses.removeValue(forKey: session.guid)
+    }
+
+    // MARK: - Snooze
+
+    /// Posted with the controller as the object when sessions are snoozed or
+    /// woken. userInfo[sessionIDsKey] is the Set<String> of sessions whose
+    /// state changed.
+    @objc static let snoozeDidChangeNotification = Notification.Name("iTermSessionStatusSnoozeDidChange")
+    @objc static let sessionIDsKey = "sessionIDs"
+    /// userInfo key: true when a status change woke the sessions, rather than
+    /// the user. Observers that already react to the status change can skip
+    /// it.
+    @objc static let wokenByStatusChangeKey = "wokenByStatusChange"
+
+    // Sessions the user snoozed, from the session status tool or the tab
+    // bar. Saved with the session's arrangement (see snoozeArrangement). A
+    // snoozed session wakes when its status next changes or goes away, or
+    // when its deadline (if it has one) passes.
+    private var snoozedSessionIDs = Set<String>()
+
+    // When each timed snooze ends. Sessions snoozed until their status
+    // changes have no entry.
+    private var snoozeDeadlines = [String: Date]()
+
+    // Fires at the earliest deadline.
+    private var snoozeTimer: Timer?
+
+    /// The clock deadlines are measured against. Tests replace it.
+    var now: () -> Date = { Date() }
+
+    @objc(isSnoozedSessionID:)
+    func isSnoozed(sessionID: String) -> Bool {
+        return snoozedSessionIDs.contains(sessionID)
+    }
+
+    /// When these sessions, taken together, stop reading as snoozed: the
+    /// earliest deadline among them. nil when any isn't snoozed or none has
+    /// a deadline.
+    @objc(snoozeDeadlineForSessionIDs:)
+    func snoozeDeadline(sessionIDs: [String]) -> Date? {
+        guard !sessionIDs.isEmpty, sessionIDs.allSatisfy({ snoozedSessionIDs.contains($0) }) else {
+            return nil
+        }
+        return sessionIDs.compactMap { snoozeDeadlines[$0] }.min()
+    }
+
+    /// Snoozes or wakes these sessions. A snooze lasts until the status
+    /// changes. A session without a status can't be snoozed, since nothing
+    /// would wake it.
+    @objc(setSnoozed:sessionIDs:)
+    func setSnoozed(_ snoozed: Bool, sessionIDs: [String]) {
+        if snoozed {
+            snooze(sessionIDs: sessionIDs, until: nil)
+            return
+        }
+        let changed = snoozedSessionIDs.intersection(sessionIDs)
+        snoozedSessionIDs.subtract(changed)
+        removeDeadlines(changed)
+        announceSnoozeChange(changed, byStatusChange: false)
+    }
+
+    /// Snoozes these sessions until `deadline` or their next status change,
+    /// whichever comes first. A nil deadline snoozes until the status
+    /// changes. Replaces the deadline of a session that's already snoozed.
+    @objc(snoozeSessionIDs:until:)
+    func snooze(sessionIDs: [String], until deadline: Date?) {
+        var changed = Set<String>()
+        for sessionID in sessionIDs where statuses[sessionID] != nil {
+            let inserted = snoozedSessionIDs.insert(sessionID).inserted
+            let oldDeadline = snoozeDeadlines[sessionID]
+            snoozeDeadlines[sessionID] = deadline
+            if inserted || oldDeadline != deadline {
+                changed.insert(sessionID)
+            }
+        }
+        rescheduleSnoozeTimer()
+        announceSnoozeChange(changed, byStatusChange: false)
+    }
+
+    /// Wakes every session whose deadline has passed. The timer calls this.
+    func wakeExpiredSnoozes() {
+        let date = now()
+        let expired = Set(snoozeDeadlines.filter { $0.value <= date }.keys)
+        snoozedSessionIDs.subtract(expired)
+        removeDeadlines(expired)
+        // Nothing else changed, so observers must redraw: unlike a wake by
+        // a status change, no status notification follows.
+        announceSnoozeChange(expired, byStatusChange: false)
+    }
+
+    // MARK: Arrangements
+
+    // Saved as seconds since 1970, so a snooze ends at the same moment
+    // however long the app was closed.
+    private static let arrangementDeadlineKey = "Deadline"  // Localization unneeded
+
+    /// This session's snooze, for its arrangement, or nil if it isn't
+    /// snoozed. Opaque to the session, which hands it back to
+    /// restoreSnooze(fromArrangement:sessionID:).
+    @objc(snoozeArrangementForSessionID:)
+    func snoozeArrangement(sessionID: String) -> NSDictionary? {
+        guard snoozedSessionIDs.contains(sessionID) else {
+            return nil
+        }
+        var dict = [String: Any]()
+        if let deadline = snoozeDeadlines[sessionID] {
+            dict[Self.arrangementDeadlineKey] = deadline.timeIntervalSince1970
+        }
+        return dict as NSDictionary
+    }
+
+    /// Snoozes a restored session as it was when saved. Call after its
+    /// status is restored: that counts as a status change, which would wake
+    /// it, and a session without a status can't be snoozed. A snooze whose
+    /// time ran out while the app was closed isn't restored.
+    @objc(restoreSnoozeFromArrangement:sessionID:)
+    func restoreSnooze(fromArrangement dict: NSDictionary, sessionID: String) {
+        var deadline: Date?
+        if let value = dict[Self.arrangementDeadlineKey] {
+            guard let seconds = (value as? NSNumber)?.doubleValue else {
+                DLog("Ignoring saved snooze with bad deadline \(value) for \(sessionID)")
+                return
+            }
+            let date = Date(timeIntervalSince1970: seconds)
+            guard date > now() else {
+                DLog("Saved snooze for \(sessionID) ended at \(date) while the app was closed")
+                return
+            }
+            deadline = date
+        }
+        DLog("Restoring snooze for \(sessionID) until \(String(describing: deadline))")
+        snooze(sessionIDs: [sessionID], until: deadline)
+    }
+
+    private func removeDeadlines(_ sessionIDs: Set<String>) {
+        guard sessionIDs.contains(where: { snoozeDeadlines[$0] != nil }) else {
+            return
+        }
+        for sessionID in sessionIDs {
+            snoozeDeadlines.removeValue(forKey: sessionID)
+        }
+        rescheduleSnoozeTimer()
+    }
+
+    private func rescheduleSnoozeTimer() {
+        snoozeTimer?.invalidate()
+        snoozeTimer = nil
+        guard let earliest = snoozeDeadlines.values.min() else {
+            return
+        }
+        let delay = max(0, earliest.timeIntervalSince(now()))
+        DLog("Next snooze deadline is in \(delay) seconds")
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            guard let self else {
+                return
+            }
+            self.snoozeTimer = nil
+            self.wakeExpiredSnoozes()
+            // A timer can fire a little early. Make sure one remains for any
+            // deadline that hasn't passed yet.
+            if self.snoozeTimer == nil {
+                self.rescheduleSnoozeTimer()
+            }
+        }
+        timer.tolerance = 1
+        // Common modes so it fires while a menu is open, too.
+        RunLoop.main.add(timer, forMode: .common)
+        snoozeTimer = timer
+    }
+
+    private func wake(_ sessionID: String) {
+        guard snoozedSessionIDs.remove(sessionID) != nil else {
+            return
+        }
+        removeDeadlines([sessionID])
+        announceSnoozeChange([sessionID], byStatusChange: true)
+    }
+
+    private func announceSnoozeChange(_ sessionIDs: Set<String>, byStatusChange: Bool) {
+        guard !sessionIDs.isEmpty else {
+            return
+        }
+        DLog("Snooze changed for \(sessionIDs). Snoozed now: \(snoozedSessionIDs)")
+        NotificationCenter.default.post(name: Self.snoozeDidChangeNotification,
+                                        object: self,
+                                        userInfo: [Self.sessionIDsKey: sessionIDs,
+                                                   Self.wokenByStatusChangeKey: byStatusChange])
     }
 
     func addObserver(_ observer: @escaping NotifyingDictionaryObserver<String, iTermSessionTabStatus>) -> NotifyingDictionaryObserverToken {

@@ -9,7 +9,7 @@
 #import "SCPFile.h"
 #import "iTermUserDefaults.h"
 #import <NMSSH/NMSSH.h>
-#import <NMSSH/NMSSHConfig.h>
+#import <NMSSH/NMSSH-Swift.h>
 #import <NMSSH/NMSSHHostConfig.h>
 #import <NMSSH/libssh2.h>
 #include <errno.h>
@@ -310,11 +310,6 @@ static NSError *SCPFileError(NSString *description) {
 
 
 // This runs in a thread
-+ (NSArray<NMSSHConfig *> *)configs {
-    return [iTermSSHHelpers configs];
-}
-
-// This runs in a thread
 - (NSString *)filenameByExpandingMetasyntacticVariables:(NSString *)filename {
     filename = [filename stringByExpandingTildeInPath];
     NSDictionary *substitutions =
@@ -388,17 +383,23 @@ static NSError *SCPFileError(NSString *description) {
         self.session.delegate = self;
         effectivePort = self.session.port.intValue;
     } else {
-        RLog(@"Create seession to hostname=%@ configs=%@ port=%@ username=%@",
-             [self hostname], [SCPFile configs], @([self port]), self.path.username);
+        // The config's User and Port take precedence over the path's, so they're passed as
+        // defaults rather than to the resolver.
+        NMSSHHostConfig *hostConfig = [[iTermSSHHelpers resolver] hostConfigForHost:[self hostname]
+                                                                               user:nil
+                                                                               port:nil];
+        RLog(@"Create session to hostname=%@ port=%@ username=%@ resolved hostname=%@ port=%@ user=%@",
+             [self hostname], @([self port]), self.path.username,
+             hostConfig.hostname, hostConfig.port, hostConfig.user);
         self.session = [[NMSSHSession alloc] initWithHost:[self hostname]
-                                                  configs:[SCPFile configs]
+                                               hostConfig:hostConfig
                                           withDefaultPort:[self port]
                                           defaultUsername:self.path.username];
         effectivePort = self.session.port.intValue;
         self.session.delegate = self;
         [self.session connect];
         if (self.stopped) {
-            XLog(@"Stop after connect");
+            RLog(@"Stop after connect");
             [self performOnMainThread:^{
                 [[FileTransferManager sharedInstance] transferrableFileDidStopTransfer:self];
             }];
@@ -460,11 +461,11 @@ static NSError *SCPFileError(NSString *description) {
         }
         for (NSString *authType in authTypes) {
             if (self.stopped) {
-                XLog(@"Break out of auth loop because stopped");
+                RLog(@"Break out of auth loop because stopped");
                 break;
             }
             if (!self.session.session) {
-                XLog(@"Break out of auth loop because disconnected");
+                RLog(@"Break out of auth loop because disconnected");
                 break;
             }
             if ([authType isEqualToString:@"password"]) {
@@ -501,7 +502,7 @@ static NSError *SCPFileError(NSString *description) {
                 for (NSString *iteratedKeyPath in keyPaths) {
                     NSString *keyPath = [self filenameByExpandingMetasyntacticVariables:iteratedKeyPath];
                     if (![fileManager fileExistsAtPath:keyPath]) {
-                        XLog(@"No key file at %@", keyPath);
+                        RLog(@"No key file at %@", keyPath);
                         continue;
                     }
                     const BOOL keyIsEncrypted = [self privateKeyIsEncrypted:keyPath];
@@ -527,10 +528,10 @@ static NSError *SCPFileError(NSString *description) {
                             firstAttempt = NO;
                         }
 
-                        XLog(@"Attempting to authenticate with key %@", keyPath);
+                        RLog(@"Attempting to authenticate with key %@", keyPath);
                         NSString *publicKeyPath = [keyPath stringByAppendingString:@".pub"];
                         if (![[NSFileManager defaultManager] fileExistsAtPath:publicKeyPath]) {
-                            XLog(@"Warning: no public key at %@. Trying to authenticate with only a private key.", publicKeyPath);
+                            RLog(@"Warning: no public key at %@. Trying to authenticate with only a private key.", publicKeyPath);
                             publicKeyPath = nil;
                         }
                         [self.session authenticateByPublicKey:publicKeyPath
@@ -538,12 +539,12 @@ static NSError *SCPFileError(NSString *description) {
                                                   andPassword:password];
 
                         if (self.session.isAuthorized) {
-                            XLog(@"Authorized!");
+                            RLog(@"Authorized!");
                             break;
                         }
 
                         if (!self.session.session) {
-                            XLog(@"Disconnected!");
+                            RLog(@"Disconnected!");
                             break;
                         }
 
@@ -552,7 +553,7 @@ static NSError *SCPFileError(NSString *description) {
                             break;
                         }
                         // For encrypted keys, loop back to ask for passphrase again
-                        XLog(@"Wrong passphrase for %@, prompting again", keyPath);
+                        RLog(@"Wrong passphrase for %@, prompting again", keyPath);
                     }
                 }
                 if (self.session.isAuthorized) {
@@ -562,7 +563,7 @@ static NSError *SCPFileError(NSString *description) {
         }
     }
     if (self.stopped) {
-        XLog(@"Stop after auth");
+        RLog(@"Stop after auth");
         [self performOnMainThread:^{
             [[FileTransferManager sharedInstance] transferrableFileDidStopTransfer:self];
         }];
@@ -635,13 +636,13 @@ static NSError *SCPFileError(NSString *description) {
             }
             self.bytesTransferred = bytes;
             self.fileSize = fileSize;
-            [self performOnMainThread:^{
+            [self performProgressUpdateOnMainThread:^{
                 if (!self.stopped) {
                     [[FileTransferManager sharedInstance] transferrableFileProgressDidChange:self];
                 }
             }];
             if (self.stopped) {
-                XLog(@"Stopping mid-download");
+                RLog(@"Stopping mid-download");
             }
             return !self.stopped;
         }];
@@ -663,10 +664,10 @@ static NSError *SCPFileError(NSString *description) {
             error = nil;
             // We determine the filename and perform the move in the main thread to avoid two
             // threads trying to determine the final destination at the same time.
-            [self performOnMainThread:^{
+            void (^moveIntoPlace)(BOOL) = ^(BOOL prompt) {
                 finalDestination = [self finalDestinationForPath:baseName
                                             destinationDirectory:downloadDirectory
-                                                          prompt:YES];
+                                                          prompt:prompt];
                 if ([[NSFileManager defaultManager] fileExistsAtPath:finalDestination]) {
                     [[NSFileManager defaultManager] replaceItemAtURL:[NSURL fileURLWithPath:finalDestination]
                                                        withItemAtURL:[NSURL fileURLWithPath:tempfile]
@@ -679,7 +680,23 @@ static NSError *SCPFileError(NSString *description) {
                                                             toPath:finalDestination
                                                              error:&error];
                 }
+            };
+            // Without a name conflict there's nothing to ask, so move the file into place even if
+            // the Downloads menu is open.
+            __block BOOL needsPrompt = NO;
+            [self performOnMainThreadEvenDuringMenuTracking:^{
+                needsPrompt = [self finalDestinationNeedsPromptForPath:baseName
+                                                  destinationDirectory:downloadDirectory];
+                if (!needsPrompt) {
+                    moveIntoPlace(NO);
+                }
             }];
+            if (needsPrompt) {
+                // Asking whether to replace the existing file waits until no menu is open.
+                [self performOnMainThread:^{
+                    moveIntoPlace(YES);
+                }];
+            }
             if (error) {
                 self.error = error.localizedDescription;
                 RLog(@"%@", error);
@@ -696,7 +713,7 @@ static NSError *SCPFileError(NSString *description) {
                 }];
             }
             if (self.stopped) {
-                [self performOnMainThread:^{
+                [self performCompletionOnMainThread:^{
                     [[FileTransferManager sharedInstance] transferrableFileDidStopTransfer:self];
                 }];
                 return;
@@ -714,7 +731,7 @@ static NSError *SCPFileError(NSString *description) {
                 error = SCPFileError(NSLocalizedStringWithDefaultValue(@"SCPFile.DownloadFailed", nil, [NSBundle mainBundle], @"Download failed", @"Error shown when an SCP download fails"));
             }
         }
-        [self performOnMainThread:^{
+        [self performCompletionOnMainThread:^{
             if (!error) {
                 self.localPath = finalDestination;
             }
@@ -737,10 +754,10 @@ static NSError *SCPFileError(NSString *description) {
                                                 to:self.path.path
                                           progress:^BOOL (NSUInteger bytes) {
             self.bytesTransferred = bytes;
-            [self performOnMainThread:^{
-                                                  if (!self.stopped) {
-                                                      [[FileTransferManager sharedInstance] transferrableFileProgressDidChange:self];
-                                                  }
+            [self performProgressUpdateOnMainThread:^{
+                if (!self.stopped) {
+                    [[FileTransferManager sharedInstance] transferrableFileProgressDidChange:self];
+                }
             }];
             return !self.stopped;
         }];
@@ -751,7 +768,7 @@ static NSError *SCPFileError(NSString *description) {
         } else {
             RLog(@"Upload failed: %@", error);
             if (self.stopped) {
-                [self performOnMainThread:^{
+                [self performCompletionOnMainThread:^{
                     [[FileTransferManager sharedInstance] transferrableFileDidStopTransfer:self];
                 }];
                 return;
@@ -765,7 +782,7 @@ static NSError *SCPFileError(NSString *description) {
                 error = SCPFileError(NSLocalizedStringWithDefaultValue(@"SCPFile.UploadFailed", nil, [NSBundle mainBundle], @"Upload failed", @"Error shown when an SCP upload fails"));
             }
         }
-        [self performOnMainThread:^{
+        [self performCompletionOnMainThread:^{
             [[FileTransferManager sharedInstance] transferrableFile:self
                                      didFinishTransmissionWithError:error];
         }];
@@ -781,13 +798,42 @@ static NSError *SCPFileError(NSString *description) {
 }
 
 - (void)performOnMainThread:(void (^ NS_NOESCAPE)(void))block {
+    [self performOnMainThread:block inMode:NSDefaultRunLoopMode];
+}
+
+// The transfer thread waits for each progress update. The Downloads or Uploads menu opens when a
+// transfer starts, and while a menu is open the run loop is in event tracking mode, where a
+// default-mode timer never fires. Run progress updates in the common modes so the transfer keeps
+// going (and the open menu shows its progress) instead of stalling until the menu closes.
+- (void)performProgressUpdateOnMainThread:(void (^ NS_NOESCAPE)(void))block {
+    [self performOnMainThreadEvenDuringMenuTracking:block];
+}
+
+// For work that never shows a prompt or a menu of its own.
+- (void)performOnMainThreadEvenDuringMenuTracking:(void (^ NS_NOESCAPE)(void))block {
+    [self performOnMainThread:block inMode:NSRunLoopCommonModes];
+}
+
+// Reports that the transfer finished or stopped, so the open menu shows the outcome right away. A
+// completion block (e.g., Upload and Paste Path's) can do anything, such as paste or open a menu,
+// so when there is one this waits until no menu is open.
+- (void)performCompletionOnMainThread:(void (^ NS_NOESCAPE)(void))block {
+    if (self.completionBlock) {
+        [self performOnMainThread:block];
+    } else {
+        [self performOnMainThreadEvenDuringMenuTracking:block];
+    }
+}
+
+- (void)performOnMainThread:(void (^ NS_NOESCAPE)(void))block inMode:(NSRunLoopMode)mode {
     dispatch_group_t group = dispatch_group_create();
     dispatch_group_enter(group);
     dispatch_async(dispatch_get_main_queue(), ^() {
-        [NSTimer scheduledTimerWithTimeInterval:0 repeats:NO block:^(NSTimer * _Nonnull timer) {
+        NSTimer *timer = [NSTimer timerWithTimeInterval:0 repeats:NO block:^(NSTimer * _Nonnull timer) {
             block();
             dispatch_group_leave(group);
         }];
+        [[NSRunLoop currentRunLoop] addTimer:timer forMode:mode];
     });
     dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
 }
@@ -951,6 +997,9 @@ static NSString *const SCPFileKnownHostsUserDefaultsKey = @"NoSyncKnownHosts";
             break;
         case NMSSHSessionHashSHA1:
             hashName = @"SHA1";
+            break;
+        case NMSSHSessionHashSHA256:
+            hashName = @"SHA256";
             break;
     }
     [self performOnMainThread:^{

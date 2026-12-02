@@ -7,11 +7,17 @@
 
 #import <Cocoa/Cocoa.h>
 
-#import "iTermStatusBarAutoRainbowController.h"
 #import "iTermStatusBarComponent.h"
 #import "iTermStatusBarLayoutAlgorithm.h"
 
 NS_ASSUME_NONNULL_BEGIN
+
+typedef NS_ENUM(NSUInteger, iTermStatusBarAutoRainbowStyle) {
+    iTermStatusBarAutoRainbowStyleDisabled,
+    iTermStatusBarAutoRainbowStyleLight,
+    iTermStatusBarAutoRainbowStyleDark,
+    iTermStatusBarAutoRainbowStyleAutomatic
+};
 
 extern NSString *const iTermStatusBarLayoutKeyComponents;
 extern NSString *const iTermStatusBarLayoutKeyAdvancedConfiguration;
@@ -38,7 +44,7 @@ extern NSString *const iTermStatusBarLayoutKeyAdvancedConfiguration;
 // edge; when on the bottom it is drawn along its top edge.
 @property (nonatomic) BOOL drawSeparatorBetweenStatusBarAndTerminal;
 
-+ (instancetype)advancedConfigurationFromDictionary:(NSDictionary *)dict;
++ (instancetype)advancedConfigurationFromDictionary:(nullable NSDictionary *)dict;
 + (NSFont *)defaultFont;
 
 - (NSDictionary *)dictionaryValue;

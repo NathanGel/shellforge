@@ -57,7 +57,6 @@
 #import "iTermStatusBarViewController.h"
 #import "iTermUserDefaults.h"
 #import "iTermVariableReference.h"
-#import "iTermVariableScope+Global.h"
 #import "iTermWarning.h"
 
 NSString *const iTermRemoveAPIServerSubscriptionsNotification = @"iTermRemoveAPIServerSubscriptionsNotification";
@@ -67,6 +66,8 @@ NSString *const iTermAPIDidRegisterStatusBarComponentNotification = @"iTermAPIDi
 NSString *const iTermAPIHelperDidStopNotification = @"iTermAPIHelperDidStopNotification";
 static NSString *const iTermAPIHelperEnablePythonAPIWarningIdentifier = @"NoSyncEnableAPIServer";
 NSString *const iTermAPIHelperErrorDomain = @"com.iterm2.api";
+// it2's AllAppsAllowedFile (it2cli/Sources/it2core/Auth/AgentHookAuth.swift) reads this file
+// itself and must agree with +noAuthStatus: and +noauthMagic. Change them together.
 static NSString *const iTermAPIHelperDisableApplescriptAuthMagic = @"61DF88DC-3423-4823-B725-22570E01C027";
 NSString *const iTermAPIHelperDidDetectChangeOfPythonAuthMethodNotification = @"iTermAPIHelperDidDetectChangeOfPythonAuthMethodNotification";
 
@@ -1529,7 +1530,7 @@ static NSString *const iTermAPIFloatingPanesFirstAwarePythonVersion = @"2.26";
 }
 
 + (ITMRPCRegistrationRequest *)registrationRequestForStatusBarComponentWithUniqueIdentifier:(NSString *)uniqueIdentifier {
-    return [[[self sharedInstance] statusBarComponentProviderRegistrationRequests] objectPassingTest:^BOOL(ITMRPCRegistrationRequest *request, NSUInteger index, BOOL *stop) {
+    return [[[self sharedInstance] statusBarComponentProviderRegistrationRequests] it_objectPassingTest:^BOOL(ITMRPCRegistrationRequest *request, NSUInteger index, BOOL *stop) {
         return [request.statusBarComponentAttributes.uniqueIdentifier isEqualToString:uniqueIdentifier];
     }];
 }
@@ -1611,7 +1612,7 @@ static NSString *const iTermAPIFloatingPanesFirstAwarePythonVersion = @"2.26";
     [entry addOutput:@"❗️ " completion:^{}];
     [entry addOutput:string completion:^{}];
     [entry addOutput:@"\n" completion:^{}];
-    XLog(@"%@", string);
+    RLog(@"%@", string);
 }
 
 #pragma mark - iTermAPIServerDelegate
@@ -1728,7 +1729,7 @@ static NSString *const iTermAPIFloatingPanesFirstAwarePythonVersion = @"2.26";
 }
 
 - (PseudoTerminal *)windowControllerWithID:(NSString *)windowID {
-    return [[[iTermController sharedInstance] terminals] objectPassingTest:^BOOL(PseudoTerminal *windowController, NSUInteger index, BOOL *stop) {
+    return [[[iTermController sharedInstance] terminals] it_objectPassingTest:^BOOL(PseudoTerminal *windowController, NSUInteger index, BOOL *stop) {
         return [windowController.terminalGuid isEqualToString:windowID];
     }];
 }
@@ -2012,7 +2013,7 @@ static NSString *const iTermAPIFloatingPanesFirstAwarePythonVersion = @"2.26";
         subscriptions = _profileChangeSubscriptions;
     } else if (request.notificationType == ITMNotificationType_NotifyOnServerOriginatedRpc) {
         if (![self rpcNotificationRequestIsValid:request connectionKey:connectionKey]) {
-            XLog(@"RPC notification request invalid: %@", request);
+            RLog(@"RPC notification request invalid: %@", request);
             response.status = ITMNotificationResponse_Status_RequestMalformed;
             return response;
         }
@@ -2178,7 +2179,7 @@ static NSString *const iTermAPIFloatingPanesFirstAwarePythonVersion = @"2.26";
         ITMNotificationRequest *requestToRemove = [request copy];
         requestToRemove.subscribe = YES;
         const NSInteger countBefore = subscriptions.count;
-        [subscriptions removeObjectsPassingTest:^BOOL(iTermAllObjectsSubscription *sub) {
+        [subscriptions it_removeObjectsPassingTest:^BOOL(iTermAllObjectsSubscription *sub) {
             return [NSObject object:sub.request isEqualToObject:requestToRemove];
         }];
         const NSInteger countAfter = subscriptions.count;
@@ -2274,10 +2275,10 @@ static NSString *const iTermAPIFloatingPanesFirstAwarePythonVersion = @"2.26";
                                         BOOL * _Nonnull stop) {
         [dict removeObjectForKey:connectionKey];
     }];
-    [_allSessionsSubscriptions removeObjectsPassingTest:^BOOL(iTermAllObjectsSubscription *sub) {
+    [_allSessionsSubscriptions it_removeObjectsPassingTest:^BOOL(iTermAllObjectsSubscription *sub) {
         return [sub.connectionKey isEqual:connectionKey];
     }];
-    [_allWindowsSubscriptions removeObjectsPassingTest:^BOOL(iTermAllObjectsSubscription *sub) {
+    [_allWindowsSubscriptions it_removeObjectsPassingTest:^BOOL(iTermAllObjectsSubscription *sub) {
         return [sub.connectionKey isEqual:connectionKey];
     }];
     if (rpcsRemoved) {
@@ -2417,7 +2418,7 @@ static NSString *const iTermAPIFloatingPanesFirstAwarePythonVersion = @"2.26";
                                                    options:NSJSONReadingAllowFragments
                                                      error:&error];
         if (!value || error) {
-            XLog(@"JSON parsing error %@ for value in request %@", error, request);
+            RLog(@"JSON parsing error %@ for value in request %@", error, request);
             error = error ?: [NSError errorWithDomain:iTermAPIHelperErrorDomain
                                                  code:iTermAPIHelperErrorCodeInvalidJSON
                                              userInfo:nil];
@@ -2516,6 +2517,12 @@ static NSString *const iTermAPIFloatingPanesFirstAwarePythonVersion = @"2.26";
                 tabMessage.tabGroupName = tab.tabGroupName ?: @"";
                 tabMessage.tabGroupColor = [(tab.tabGroupColor ?: [NSColor systemBlueColor]) hexStringPreservingColorSpace];
                 tabMessage.tabGroupCollapsed = tab.tabGroupCollapsed;
+                if (tab.tabGroupParentID.length > 0) {
+                    tabMessage.tabGroupParentId = tab.tabGroupParentID;
+                    tabMessage.tabGroupParentName = tab.tabGroupParentName ?: @"";
+                    tabMessage.tabGroupParentColor = [(tab.tabGroupParentColor ?: [NSColor systemBlueColor]) hexStringPreservingColorSpace];
+                    tabMessage.tabGroupParentCollapsed = tab.tabGroupParentCollapsed;
+                }
             }
             [windowMessage.tabsArray addObject:tabMessage];
         }
@@ -2808,7 +2815,7 @@ static NSString *const iTermAPIFloatingPanesFirstAwarePythonVersion = @"2.26";
                                                options:NSJSONReadingAllowFragments
                                                  error:&error];
     if (!value || error) {
-        XLog(@"JSON parsing error %@ for value in request %@", error, request);
+        RLog(@"JSON parsing error %@ for value in request %@", error, request);
         ITMSetPropertyResponse *response = [[ITMSetPropertyResponse alloc] init];
         response.status = ITMSetPropertyResponse_Status_InvalidValue;
         handler(response);
@@ -3169,7 +3176,7 @@ static NSString *const iTermAPIFloatingPanesFirstAwarePythonVersion = @"2.26";
             return;
         }
     } else if (request.identifierOneOfCase == ITMActivateRequest_Identifier_OneOfCase_WindowId) {
-        windowController = [[[iTermController sharedInstance] terminals] objectPassingTest:^BOOL(PseudoTerminal *element, NSUInteger index, BOOL *stop) {
+        windowController = [[[iTermController sharedInstance] terminals] it_objectPassingTest:^BOOL(PseudoTerminal *element, NSUInteger index, BOOL *stop) {
             return [element.terminalGuid isEqual:request.windowId];
         }];
         if (!windowController) {
@@ -3439,9 +3446,9 @@ static NSString *const iTermAPIFloatingPanesFirstAwarePythonVersion = @"2.26";
             handler(response);
             return;
         }
-        [[iTermController sharedInstance] saveWindowArrangementForWindow:term name:name saveItem:nil];
+        [[iTermController sharedInstance] saveWindowArrangementForWindow:term name:name saveItem:nil includingSpaces:YES];
     } else {
-        [[iTermController sharedInstance] saveWindowArrangementForAllWindows:YES name:name saveItem:nil];
+        [[iTermController sharedInstance] saveWindowArrangementForAllWindows:YES name:name saveItem:nil includingSpaces:YES];
     }
     response.status = ITMSavedArrangementResponse_Status_Ok;
     handler(response);

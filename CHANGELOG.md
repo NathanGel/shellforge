@@ -9,6 +9,15 @@ it and refuses to release a version that has none.
 
 ## 1.2.1 — unreleased
 
+### Changed
+
+- **iTerm2 brought up to date** with its latest development version (502 changes), including its
+  security fixes for terminal reports and title reports a program could fill with commands,
+  oversized Kitty, sixel and inline images, and malformed messages on the scripting API socket;
+  OpenSSL 3.5.9 and libgit2 1.9.7; and its fixes for a crash when an ssh server disconnects during
+  agent authentication, keyboard event taps slowing typing in other apps, and hangs resizing
+  zoomed tmux windows.
+
 ## 1.2.0 — 2026-11-26
 
 ### Added

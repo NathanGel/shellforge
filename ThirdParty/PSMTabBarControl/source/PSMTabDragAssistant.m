@@ -82,7 +82,20 @@ static os_log_t PSMTabDragLog(void) {
     // drag. _draggedGroupMembers are the group's member tab cells (draggedCell is
     // members.firstObject); held so the drop can restore them to the source bar.
     NSString *_draggedGroupID;
+    // The dragged group's parent when it is a sub-group (it may then be dropped
+    // inside its parent's run), else nil.
+    NSString *_draggedGroupParentID;
+    // Whether the dragged group may be dropped inside another group to become
+    // its sub-group (it has no sub-groups of its own).
+    BOOL _draggedGroupCanNest;
     NSArray<PSMTabBarCell *> *_draggedGroupMembers;
+
+    // Where the mouse was when -slotInGapAroundPlaceholder:... last chose a slot
+    // in a gap with several join slots. The choice holds until the mouse moves,
+    // because the slots open at slightly different places and a relayout alone
+    // would otherwise flip it back and forth under a still mouse.
+    NSPoint _gapChoiceMouse;
+    BOOL _haveGapChoiceMouse;
 
     // While the cursor is over a COLLAPSED group's chip during a single-tab drag,
     // the id of that group. It drives the chip highlight and the join-on-drop
@@ -164,6 +177,10 @@ static os_log_t PSMTabDragLog(void) {
     // AppKit reported the pointer leaving the source tab bar while the drag was
     // locked to it. The exit is replayed when the drag unlocks.
     BOOL _deferredSourceTabBarExit;
+    // Not retained; compared only. See -setRefusingTabBar:.
+    PSMTabBarControl *_refusingTabBar;
+    // The not-allowed cursor is up because a bar refuses the drag.
+    BOOL _showingNotAllowedCursor;
 
     NSPoint _lastPolledMouseLocation;
 
@@ -235,6 +252,7 @@ static os_log_t PSMTabDragLog(void) {
     [_sineCurveWidths release];
     [_targetCell release];
     [_draggedGroupID release];
+    [_draggedGroupParentID release];
     [_draggedGroupMembers release];
     [_temporarilyHiddenWindow release];
 #if PSM_DEBUG_DRAG_PERFORMANCE
@@ -357,6 +375,7 @@ static os_log_t PSMTabDragLog(void) {
 - (void)startDraggingCell:(PSMTabBarCell *)cell
                fromTabBar:(PSMTabBarControl *)control
        withMouseDownEvent:(NSEvent *)event {
+    _refusingTabBar = nil;
     [self setIsDragging:YES];
     [self setSourceTabBar:control];
     [self setDestinationTabBar:control];
@@ -506,10 +525,30 @@ static os_log_t PSMTabDragLog(void) {
 // unit is the group's block (chip + members): one wide placeholder (group width)
 // stands in for the run, the drag image is a snapshot of the run, and the drop is
 // handled by the group branches in -reallyPerformDragOperation:/-draggedImageEndedAt:.
+// The frame of a dragged group's whole run: its chip, its tabs, and its
+// sub-groups' chips. A collapsed sub-group's chip can end the run, past every
+// visible tab.
+- (NSRect)frameOfRunWithChip:(PSMTabBarCell *)chip
+                     members:(NSArray<PSMTabBarCell *> *)members
+                    inTabBar:(PSMTabBarControl *)control {
+    NSRect runFrame = [chip frame];
+    for (PSMTabBarCell *c in members) {
+        runFrame = NSUnionRect(runFrame, [c frame]);
+    }
+    NSString *gid = chip.tabGroupIdentifier;
+    for (PSMTabBarCell *c in [control cells]) {
+        if (c != chip && c.isTabGroupChip && [c.tabGroupParentIdentifier isEqualToString:gid]) {
+            runFrame = NSUnionRect(runFrame, [c frame]);
+        }
+    }
+    return runFrame;
+}
+
 - (void)startDraggingGroupWithChip:(PSMTabBarCell *)chip
                            members:(NSArray<PSMTabBarCell *> *)members
                         fromTabBar:(PSMTabBarControl *)control
                 withMouseDownEvent:(NSEvent *)event {
+    _refusingTabBar = nil;
     if (members.count == 0) {
         return;
     }
@@ -521,8 +560,19 @@ static os_log_t PSMTabDragLog(void) {
     [self setDraggedCell:first];
     [_draggedGroupID release];
     _draggedGroupID = [[chip tabGroupIdentifier] copy];
+    [_draggedGroupParentID release];
+    _draggedGroupParentID = [[chip tabGroupParentIdentifier] copy];
     [_draggedGroupMembers release];
     _draggedGroupMembers = [members copy];
+    // Members of the group's own sub-groups carry their sub-group's id. A group
+    // with sub-groups can't itself be nested (one level deep).
+    _draggedGroupCanNest = YES;
+    for (PSMTabBarCell *member in members) {
+        if (![member.tabGroupIdentifier isEqualToString:_draggedGroupID]) {
+            _draggedGroupCanNest = NO;
+            break;
+        }
+    }
 
     // draggedCellIndex = first member's position among non-chip cells.
     NSArray *startCells = [control cells];
@@ -533,10 +583,7 @@ static os_log_t PSMTabDragLog(void) {
     // The dragged unit is the whole run: chip + members. Its frame drives the
     // placeholder width (via the sine curve) so every drop slot opens to group
     // width, and it is the drag image.
-    NSRect runFrame = [chip frame];
-    for (PSMTabBarCell *c in members) {
-        runFrame = NSUnionRect(runFrame, [c frame]);
-    }
+    NSRect runFrame = [self frameOfRunWithChip:chip members:members inTabBar:control];
     [self addSineCurveWidthsWithOrientation:[control orientation] size:runFrame.size];
 
     [[control overflowPopUpButton] setHidden:YES];
@@ -565,7 +612,11 @@ static os_log_t PSMTabDragLog(void) {
     capture.size.height += 1;
     capture = NSIntersectionRect(capture, [control bounds]);
     NSBitmapImageRep *rep = [control bitmapImageRepForCachingDisplayInRect:capture];
+    // Only the dragged group's decoration: a sub-group's image must not carry
+    // its parent's outline.
+    control.onlyTabGroupRunDecorationIdentifier = _draggedGroupID;
     [control cacheDisplayInRect:capture toBitmapImageRep:rep];
+    control.onlyTabGroupRunDecorationIdentifier = nil;
     NSImage *dragImage = [[[NSImage alloc] initWithSize:capture.size] autorelease];
     [dragImage addRepresentation:rep];
 
@@ -893,16 +944,25 @@ static os_log_t PSMTabDragLog(void) {
          (long)(destination ? (NSInteger)[[destination cells] indexOfObject:[self targetCell]] : -1),
          anchor ? [anchor label] : @"(end)");
     NSString *gid = [[_draggedGroupID retain] autorelease];
+    // Decide nesting while the chips are still in place.
+    NSString *parentID = nil;
+    if (destination && _draggedGroupCanNest) {
+        parentID = [self parentGroupForGroupDropAtTarget:[self targetCell]
+                                                 inCells:[destination cells]
+                                               excluding:_draggedGroupMembers];
+    }
+    RLog(@"tabGroup: groupDrop parent=%@", parentID ?: @"(none)");
     [self restoreDraggedGroupToSource];
 
     id delegate = [[self sourceTabBar] delegate];
     if (items.count > 0 && destination &&
-        [delegate respondsToSelector:@selector(tabView:dropGroupWithID:members:inTabBar:beforeTabViewItem:)]) {
+        [delegate respondsToSelector:@selector(tabView:dropGroupWithID:members:inTabBar:beforeTabViewItem:parentGroupID:)]) {
         [delegate tabView:[[self sourceTabBar] tabView]
           dropGroupWithID:gid
                   members:items
                  inTabBar:destination
-        beforeTabViewItem:anchor];
+        beforeTabViewItem:anchor
+            parentGroupID:parentID];
     }
     [self finishDrag];
 }
@@ -1185,6 +1245,8 @@ static os_log_t PSMTabDragLog(void) {
         ELog(@"Delegate returned no control to add to.");
         [self cancelDrag];
         [[self sourceTabBar] sanityCheck:@"delegate returned no control to add to"];
+        // There's nowhere to move the tab, so it stays where it was.
+        return;
     }
 
     if ([sourceDelegate respondsToSelector:@selector(tabView:willDropTabViewItem:inTabBar:)]) {
@@ -1255,9 +1317,14 @@ static os_log_t PSMTabDragLog(void) {
     } else {
         // _draggedCellIndex was captured in the chip-free world at drag start;
         // strip the mid-drag chips so the snap-back insert lands at that same
-        // index. -finishDrag re-derives chips afterward.
+        // index. -finishDrag re-derives chips afterward. The drop slots go too,
+        // or the index would count them.
+        [self removeAllPlaceholdersFromTabBar:[self sourceTabBar]];
         [[self sourceTabBar] removeAllTabGroupChipCells];
-        [[[self sourceTabBar] cells] insertObject:[self draggedCell] atIndex:[self draggedCellIndex]];
+        // Clamp in case tabs closed during the drag.
+        NSMutableArray *cells = [[self sourceTabBar] cells];
+        const NSUInteger index = MIN((NSUInteger)MAX(0, [self draggedCellIndex]), cells.count);
+        [cells insertObject:[self draggedCell] atIndex:index];
     }
     [[[self sourceTabBar] window] setAlphaValue:1];  // Make the window visible again.
     [[[self sourceTabBar] window] orderFront:nil];
@@ -1290,7 +1357,24 @@ static os_log_t PSMTabDragLog(void) {
         // There was not a successful drop (performDragOperation).
         return;
     }
-    if (_deferredSourceTabBarExit && [self dragIsLockedToSourceTabBar]) {
+    const BOOL releasedNearSourceBar = _deferredSourceTabBarExit && [self dragIsLockedToSourceTabBar];
+    // Right by the source bar with no slot to drop into, as when it refused
+    // the tab and then stopped, snaps back too. Keep in sync with
+    // -releaseWouldSnapBack.
+    if (_refusingTabBar ||
+        (releasedNearSourceBar && ([self sourceTabBarRefusesDrop] || ![self destinationTabBar]))) {
+        // Released over, or right by, a bar that won't take the tab. Put it
+        // back where it was.
+        DLog(@"Drop refused by %p; snapping back", _refusingTabBar ?: [self sourceTabBar]);
+        _deferredSourceTabBarExit = NO;
+        PSMTabBarControl *source = [[[self sourceTabBar] retain] autorelease];
+        [self cancelDrag];
+        [[NSNotificationCenter defaultCenter] postNotificationName:PSMTabDragDidEndNotification object:nil];
+        [self finishDrag];
+        [source sanityCheck:@"draggedImageEndedAt - refused"];
+        return;
+    }
+    if (releasedNearSourceBar) {
         // Released off the source bar but too close to it to mean anything but a
         // reorder. Every other drop target refused the tab, so AppKit calls this a
         // failed drop. Drop the tab into the slot it was tracking instead.
@@ -1361,8 +1445,93 @@ static os_log_t PSMTabDragLog(void) {
     }
 }
 
+- (BOOL)isDraggingTabGroup {
+    return _draggedGroupID != nil;
+}
+
+// Whether a release now would snap back: over a bar that refuses the tab, or
+// right by its own bar while that refuses it (see -draggedImageEndedAt:...).
+- (BOOL)releaseWouldSnapBack {
+    return (_refusingTabBar != nil ||
+            (_deferredSourceTabBarExit &&
+             [self dragIsLockedToSourceTabBar] &&
+             ([self sourceTabBarRefusesDrop] || ![self destinationTabBar])));
+}
+
+// Shows the not-allowed cursor while a release would snap back, so it isn't
+// a surprise, and the closed hand otherwise.
+- (void)updateRefusalCursor {
+    if ([self releaseWouldSnapBack]) {
+        // Set on every update, since something else may have set it since.
+        [[NSCursor operationNotAllowedCursor] set];
+        _showingNotAllowedCursor = YES;
+    } else if (_showingNotAllowedCursor) {
+        _showingNotAllowedCursor = NO;
+        [[NSCursor closedHandCursor] set];
+    }
+}
+
+- (void)setRefusingTabBar:(PSMTabBarControl *)control {
+    if (control == _refusingTabBar) {
+        [self updateRefusalCursor];
+        // Called on every drag update while a bar refuses; act once.
+        return;
+    }
+    _refusingTabBar = control;
+    [self updateRefusalCursor];
+    if (control && _dragViewWindow) {
+        // A release here snaps back, so don't promise a new window.
+        [_fadeTimer invalidate];
+        _fadeTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 30.0
+                                                      target:self
+                                                    selector:@selector(fadeOutDragWindow:)
+                                                    userInfo:nil
+                                                     repeats:YES];
+    }
+    if (control && control == [self destinationTabBar]) {
+        // Don't open a gap in a bar that won't take the tab. Its placeholders
+        // close as if the drag had left it, but there's no tear-off preview:
+        // a release here snaps back.
+        [self setDestinationTabBar:nil];
+        [self setCurrentMouseLoc:NSMakePoint(-1.0, -1.0)];
+        [self resetCollapsedDragTargetingState];
+    }
+}
+
+- (void)clearRefusingTabBar:(PSMTabBarControl *)control {
+    if (_refusingTabBar == control) {
+        _refusingTabBar = nil;
+        [self updateRefusalCursor];
+    }
+}
+
+- (BOOL)draggedTabIsAloneInSourceBar {
+    return [[[self sourceTabBar] tabView] numberOfTabViewItems] <= 1;
+}
+
+// Whether the source bar refuses its own tab, as during a tab bar search: the
+// tab can leave it but not be reordered in it.
+- (BOOL)sourceTabBarRefusesDrop {
+    if ([self draggedTabIsAloneInSourceBar]) {
+        // Declined because there's nowhere to put it, not refused: dragging
+        // a window's only tab moves the window.
+        return NO;
+    }
+    id delegate = [[self sourceTabBar] delegate];
+    return ([delegate respondsToSelector:@selector(tabView:shouldDropTabViewItem:inTabBar:moveSourceWindow:)] &&
+            ![delegate tabView:[[self sourceTabBar] tabView]
+         shouldDropTabViewItem:[[self draggedCell] representedObject]
+                      inTabBar:[self sourceTabBar]
+              moveSourceWindow:nil]);
+}
+
 - (void)finishDrag {
     ILog(@"Drag of %p finished from\n%@", [self sourceTabBar], [NSThread callStackSymbols]);
+    _refusingTabBar = nil;
+    if (_showingNotAllowedCursor) {
+        _showingNotAllowedCursor = NO;
+        [[NSCursor arrowCursor] set];
+    }
     _dragScrollBar = nil;
     _dragScrollNudge = 0;
 
@@ -1420,8 +1589,12 @@ static os_log_t PSMTabDragLog(void) {
     [self setDraggedCell:nil];
     [_draggedGroupID release];
     _draggedGroupID = nil;
+    [_draggedGroupParentID release];
+    _draggedGroupParentID = nil;
     [_draggedGroupMembers release];
     _draggedGroupMembers = nil;
+    _draggedGroupCanNest = NO;
+    _haveGapChoiceMouse = NO;
     [self resetCollapsedDragTargetingState];
 #if PSM_DEBUG_DRAG_PERFORMANCE
     NSLog(@"[PSMTabDrag] Stopping animation timer. Final FPS stats: %d frames recorded", (int)_timerFireTimes.count);
@@ -1625,6 +1798,10 @@ static os_log_t PSMTabDragLog(void) {
 #endif
 
 - (void)displayLinkDidFire {
+    if (self.isDragging) {
+        // Entering or leaving the area right by a refusing source bar.
+        [self updateRefusalCursor];
+    }
     if (!self.isDragging || !_dragTabWindow || !_dragWindowOriginInitialized) {
         return;
     }
@@ -1828,8 +2005,8 @@ static os_log_t PSMTabDragLog(void) {
         if ([c isPlaceholder]) {
             continue;
         }
-        if (([c isTabGroupChip] && [self chipLeadsCollapsedRunInCells:cells atIndex:j]) ||
-            [c isCollapsedHidden]) {
+        if ([c isTabGroupChip] ? [self chipLeadsCollapsedRunInCells:cells atIndex:j]
+                               : [self hiddenCell:c atIndex:j isInCollapsedRunInCells:cells]) {
             return YES;
         }
         break;  // a real tab or an expanded group's chip: not collapsed-adjacent
@@ -1840,8 +2017,8 @@ static os_log_t PSMTabDragLog(void) {
         if ([c isPlaceholder]) {
             continue;
         }
-        if (([c isTabGroupChip] && [self chipLeadsCollapsedRunInCells:cells atIndex:j]) ||
-            [c isCollapsedHidden]) {
+        if ([c isTabGroupChip] ? [self chipLeadsCollapsedRunInCells:cells atIndex:j]
+                               : [self hiddenCell:c atIndex:j isInCollapsedRunInCells:cells]) {
             return YES;
         }
         break;
@@ -1849,21 +2026,64 @@ static os_log_t PSMTabDragLog(void) {
     return NO;
 }
 
+// The group that hides a hidden tab cell: its parent when that's collapsed,
+// else its own group. Nil for a tab a search hides outside any group.
+- (NSString *)groupHidingCell:(PSMTabBarCell *)cell {
+    return cell.isTabGroupParentCollapsed ? cell.tabGroupParentIdentifier : cell.tabGroupIdentifier;
+}
+
+// Whether `cell` is a hidden member of a collapsed group (a pill). A tab bar
+// search also hides tabs that are ungrouped, or in a group that shows others;
+// those aren't part of a pill.
+- (BOOL)hiddenCell:(PSMTabBarCell *)cell atIndex:(NSInteger)index isInCollapsedRunInCells:(NSArray *)cells {
+    if (![cell isCollapsedHidden]) {
+        return NO;
+    }
+    NSString *gid = [self groupHidingCell:cell];
+    if (gid.length == 0) {
+        return NO;
+    }
+    for (NSInteger k = index - 1; k >= 0; k--) {
+        PSMTabBarCell *c = cells[k];
+        if ([c isTabGroupChip] && [c.tabGroupIdentifier isEqualToString:gid]) {
+            return [self chipLeadsCollapsedRunInCells:cells atIndex:k];
+        }
+    }
+    return NO;
+}
+
 // YES if the group chip at `chipIndex` heads a COLLAPSED run: its run leads with a
 // collapsed-group front slot (or a collapsed member) before any visible member.
 - (BOOL)chipLeadsCollapsedRunInCells:(NSArray *)cells atIndex:(NSInteger)chipIndex {
+    // Collapsed means every one of the group's tabs is hidden. A tab bar search
+    // can hide some and show others, so the first tab alone doesn't tell.
+    // A tab counts only if hidden by THIS group: a collapsed sub-group's tabs
+    // are hidden though its parent may be expanded.
+    NSString *gid = [cells[chipIndex] tabGroupIdentifier];
     const NSInteger count = (NSInteger)cells.count;
+    BOOL sawMember = NO;
+    BOOL passedSubgroupChip = NO;
     for (NSInteger k = chipIndex + 1; k < count; k++) {
         PSMTabBarCell *c = cells[k];
-        if (c.isCollapsedGroupJoinSlot || [c isCollapsedHidden]) {
-            return YES;
+        if (c.isCollapsedGroupJoinSlot && !passedSubgroupChip) {
+            return YES;  // this group's own front slot marks it collapsed
         }
         if ([c isPlaceholder]) {
             continue;
         }
-        return NO;  // a visible member -> expanded group
+        if (![c continuesRunOfTabGroup:gid]) {
+            break;
+        }
+        if ([c isTabGroupChip]) {
+            passedSubgroupChip = YES;  // a sub-group's chip inside this run
+            continue;
+        }
+        if (![c isCollapsedByTabGroup:gid]) {
+            return NO;  // a member this group doesn't hide -> expanded
+        }
+        sawMember = YES;
     }
-    return NO;
+    return sawMember;
 }
 
 // Along-axis origin (x on a horizontal bar) at which to hit-test a collapsed
@@ -1947,17 +2167,6 @@ static os_log_t PSMTabDragLog(void) {
         removeFlag = NO;
         // -cellForPoint: skips chips, so a chip hover is handled explicitly below.
         const BOOL horizontalAxis = ([control orientation] == PSMTabBarHorizontalOrientation);
-        // Is a collapsed group present in this bar? When one is, the drop slots beside
-        // it must stay closed except when the drop settles (see the gap-open latch
-        // below), and this flag gates tracking the last-recompute mouse position that
-        // that latch uses.
-        BOOL hasCollapsedJoinSlot = NO;
-        for (PSMTabBarCell *c in cells) {
-            if (c.isCollapsedGroupJoinSlot) {
-                hasCollapsedJoinSlot = YES;
-                break;
-            }
-        }
         // Which collapsed chip is under the cursor NOW. Hit-test against the pill's
         // SETTLED position (all drop slots closed), NOT its live frame, so a gap
         // opening beside a pill can't slide it out from under the cursor and feed
@@ -1992,7 +2201,11 @@ static os_log_t PSMTabDragLog(void) {
             // would drop to the positional fallback and flip the target as the
             // between gap opens). The seam lies past the pill's drawn width, so it
             // reads as this pill's far third -> "between", matching the boundary.
-            const NSInteger rightPill = [self collapsedGroupChipAtIndex:idx adjacentPillChipIndexInCells:cells direction:1];
+            // Only a pill gets the extension: an expanded group's chip would
+            // swallow its whole run, up to the next pill.
+            const NSInteger rightPill = ([self chipLeadsCollapsedRunInCells:cells atIndex:idx]
+                                         ? [self collapsedGroupChipAtIndex:idx adjacentPillChipIndexInCells:cells direction:1]
+                                         : NSNotFound);
             if (rightPill != NSNotFound && rightPill < settledCellCount) {
                 hi = MAX(hi, PSM_SETTLED_ORIGIN(rightPill));
             }
@@ -2020,10 +2233,13 @@ static os_log_t PSMTabDragLog(void) {
         // pill"), so the held state is what's applied. chipDebounce: 0=stable,
         // 1=just applied a change (recompute), 2=change pending (hold).
         NSString *rawChipGid = [chipUnderMouse tabGroupIdentifier];
+        // nil stands for no pill. -isEqualToString: is declared nonnull and returns NO for nil,
+        // so a nil that failed the pointer test differs.
         const BOOL rawEqualsCommitted = (rawChipGid == _committedChipGid) ||
-            [rawChipGid isEqualToString:_committedChipGid];
+            (_committedChipGid && [rawChipGid isEqualToString:_committedChipGid]);
         const BOOL rawEqualsPending = _chipChangePending &&
-            ((rawChipGid == _pendingChipGid) || [rawChipGid isEqualToString:_pendingChipGid]);
+            ((rawChipGid == _pendingChipGid) ||
+             (_pendingChipGid && [rawChipGid isEqualToString:_pendingChipGid]));
         NSInteger chipDebounce;
         if (rawEqualsCommitted) {
             // Stable on the committed pill (or stably off all pills): clear any
@@ -2068,9 +2284,10 @@ static os_log_t PSMTabDragLog(void) {
         // mouseSteady always means "the mouse barely moved since LAST tick" = paused.
         // Updating only on recompute left a held tick comparing against a two-tick-old
         // position, mis-reporting steadiness if the mouse moved during the hold.
-        if (hasCollapsedJoinSlot) {
-            _collapsedDragLastTargetMouseLoc = mouseLoc;
-        }
+        // Track it whether or not this bar has collapsed-group join slots: a group
+        // drag has none, yet the slots beside a collapsed group still open only
+        // once the mouse pauses.
+        _collapsedDragLastTargetMouseLoc = mouseLoc;
         // HOLD the current target only while a pill change is pending (debounce=2:
         // don't act on an unconfirmed one-tick reading -- this absorbs the one-frame
         // slot-before-group jitter). Otherwise recompute every tick: the settled
@@ -2087,8 +2304,10 @@ static os_log_t PSMTabDragLog(void) {
             // group the cursor has left. (We only ever CLEAR a mismatch, never
             // fabricate a join: a held between-zone target legitimately has no join
             // id, and must keep it nil.)
+            // With no committed pill (nil) it is a mismatch: -isEqualToString: is declared
+            // nonnull and returns NO for nil.
             if (_collapsedGroupJoinTargetID != nil &&
-                ![_collapsedGroupJoinTargetID isEqualToString:_committedChipGid]) {
+                (!_committedChipGid || ![_collapsedGroupJoinTargetID isEqualToString:_committedChipGid])) {
                 [_collapsedGroupJoinTargetID release];
                 _collapsedGroupJoinTargetID = nil;
             }
@@ -2130,18 +2349,27 @@ static os_log_t PSMTabDragLog(void) {
                 // else A's right third and B's left third target different slots and
                 // fight (the layout oscillates as the cursor flips between them).
                 NSInteger leftChipForBetween = NSNotFound;   // chip whose after-run slot is the gap
+                // A collapsed sub-group that ends its parent's run: its right
+                // third drops the tab into the parent as its last tab. Nothing
+                // else reaches that slot, because the sub-group's tabs are hidden
+                // and the gap after it holds only one join slot, so it isn't split.
+                PSMTabBarCell *parentEndSlot = nil;
                 if (along < oneThird) {
                     const NSInteger leftPill = [self collapsedGroupChipAtIndex:ci adjacentPillChipIndexInCells:cells direction:-1];
                     if (leftPill != NSNotFound) {
                         leftChipForBetween = leftPill;   // gap = slot after the LEFT group's run
                     }
                 } else if (along >= twoThirds) {
-                    if ([self collapsedGroupChipAtIndex:ci adjacentPillChipIndexInCells:cells direction:1] != NSNotFound) {
+                    parentEndSlot = [self parentEndSlotAfterCollapsedSubgroupAtChipIndex:ci inCells:cells];
+                    if (!parentEndSlot &&
+                        [self collapsedGroupChipAtIndex:ci adjacentPillChipIndexInCells:cells direction:1] != NSNotFound) {
                         leftChipForBetween = ci;         // gap = slot after THIS (left) group's run
                     }
                 }
-                const BOOL doJoin = (leftChipForBetween == NSNotFound);
-                if (doJoin) {
+                const BOOL doJoin = (leftChipForBetween == NSNotFound && !parentEndSlot);
+                if (parentEndSlot) {
+                    proposedTarget = parentEndSlot;
+                } else if (doJoin) {
                     // Highlight this pill; NO slot opens on or beside it.
                     [_collapsedGroupJoinTargetID release];
                     _collapsedGroupJoinTargetID = [chipUnderMouse.tabGroupIdentifier copy];
@@ -2200,7 +2428,10 @@ static os_log_t PSMTabDragLog(void) {
                 const NSInteger overIndex = [cells indexOfObject:overCell];
                 if ([overCell isPlaceholder]) {
                     // mouse among cells - placeholder
-                    proposedTarget = overCell;
+                    proposedTarget = [self slotInGapAroundPlaceholder:overCell
+                                                              inCells:cells
+                                                              atMouse:mouseLoc
+                                                           horizontal:([control orientation] == PSMTabBarHorizontalOrientation)];
                 } else if ([overCell isTabGroupChip]) {
                     // Over the group chip: aim for the drop slot just before the
                     // group. Chips are inert, never a drop target themselves.
@@ -2310,13 +2541,16 @@ static os_log_t PSMTabDragLog(void) {
                                                 direction:-1];
         }
 
-        // A whole group can't be dropped inside another group, so never offer a
-        // slot in another group's interior; snap it to that group's near edge.
+        // A whole group can be dropped inside an expanded top-level group to
+        // become its sub-group, if it has no sub-groups of its own. Any other
+        // group's interior is off limits; snap the slot to that group's near edge.
         if (_draggedGroupID.length > 0 && proposedTarget) {
-            proposedTarget = [self groupDropTargetAvoidingOtherGroups:proposedTarget
-                                                              inCells:cells
-                                                              atMouse:mouseLoc
-                                                           horizontal:([control orientation] == PSMTabBarHorizontalOrientation)];
+            proposedTarget = [self groupDropTargetForProposedTarget:proposedTarget
+                                                            inCells:cells
+                                                            atMouse:mouseLoc
+                                                         horizontal:([control orientation] == PSMTabBarHorizontalOrientation)
+                                                    draggedParentID:_draggedGroupParentID
+                                                             canNest:_draggedGroupCanNest];
         }
 
         if (proposedTarget != [self targetCell]) {
@@ -2407,10 +2641,15 @@ static os_log_t PSMTabDragLog(void) {
                 }
             } else if ([c isTabGroupChip]) {
                 fixedTotal += c.frame.size.width;
-                spacingTotal += intercellSpacing;
+                // A hidden cell takes no spacing in the walk below.
+                if (!c.isCollapsedHidden) {
+                    spacingTotal += intercellSpacing;
+                }
             } else {
                 baseTotal += (c.dragBaseWidth > 0 ? c.dragBaseWidth : c.frame.size.width);
-                spacingTotal += intercellSpacing;
+                if (!c.isCollapsedHidden) {
+                    spacingTotal += intercellSpacing;
+                }
             }
         }
         const CGFloat available = [control availableCellWidthWithOverflow:NO];
@@ -2429,12 +2668,19 @@ static os_log_t PSMTabDragLog(void) {
     // the whole first pass is O(n) across non-overlapping runs.)
     BOOL *runCell = calloc(MAX(1, cellCount), sizeof(BOOL));
     BOOL *collapsedAdjacent = calloc(MAX(1, cellCount), sizeof(BOOL));
+    // A chip precedes its members, so remember each chip's answer for them
+    // (see -hiddenCell:atIndex:isInCollapsedRunInCells:).
+    NSMutableDictionary<NSString *, NSNumber *> *chipLeadsCollapsedRun = [NSMutableDictionary dictionary];
     for (NSInteger k = 0; k < cellCount; k++) {
         PSMTabBarCell *ck = cells[k];
         if ([ck isTabGroupChip]) {
             runCell[k] = [self chipLeadsCollapsedRunInCells:cells atIndex:k];
+            if (ck.tabGroupIdentifier.length > 0) {
+                chipLeadsCollapsedRun[ck.tabGroupIdentifier] = @(runCell[k]);
+            }
         } else if (![ck isPlaceholder] && [ck isCollapsedHidden]) {
-            runCell[k] = YES;
+            NSString *gid = [self groupHidingCell:ck];
+            runCell[k] = gid.length > 0 && [chipLeadsCollapsedRun[gid] boolValue];
         }
     }
     NSInteger leftNonPH = -1;
@@ -2518,7 +2764,10 @@ static os_log_t PSMTabDragLog(void) {
             newRect.origin.x = position;
             position += newRect.size.width;
             if (![cell isPlaceholder]) {
-                position += intercellSpacing;
+                // A hidden cell takes no room, as in the bar's own layout.
+                if (!cell.isCollapsedHidden) {
+                    position += intercellSpacing;
+                }
             } else if (fullExtent > 0) {
                 position += intercellSpacing * MIN(1.0, newRect.size.width / fullExtent);
             }
@@ -2526,7 +2775,9 @@ static os_log_t PSMTabDragLog(void) {
             newRect.origin.y = position;
             position += newRect.size.height;
             if (![cell isPlaceholder]) {
-                position += intercellSpacing;
+                if (!cell.isCollapsedHidden) {
+                    position += intercellSpacing;
+                }
             } else if (fullExtent > 0) {
                 position += intercellSpacing * MIN(1.0, newRect.size.height / fullExtent);
             }
@@ -2658,15 +2909,17 @@ static os_log_t PSMTabDragLog(void) {
             if (c.isPlaceholder) {
                 continue;  // a drop slot is transparent to the run (as elsewhere)
             }
-            if ([c isTabGroupChip] ||
-                ![c.tabGroupIdentifier isEqualToString:chip.tabGroupIdentifier]) {
+            if (![c continuesRunOfTabGroup:chip.tabGroupIdentifier]) {
                 break;
+            }
+            if ([c isTabGroupChip]) {
+                continue;  // a sub-group's chip inside this run
             }
             if (memberCount == 0) {
                 frame = [c frame];
             }
             memberCount++;
-            if (!c.isCollapsedHidden) {
+            if (![c isCollapsedByTabGroup:chip.tabGroupIdentifier]) {
                 allCollapsed = NO;
             }
         }
@@ -2680,13 +2933,24 @@ static os_log_t PSMTabDragLog(void) {
             }
             frame.size.width = [control widthOfTabGroupChipCellForIdentifier:chip.tabGroupIdentifier
                                                                    collapsed:collapsedRun
-                                                                 memberCount:memberCount];
+                                                                 memberCount:memberCount
+                                                                      nested:(chip.tabGroupParentIdentifier.length > 0)];
+            if (collapsedRun) {
+                // A chip showing rich content lines shares the tabs' width.
+                frame.size.width = [control settledWidthOfCollapsedTabGroupChipWithWidth:frame.size.width
+                                                                                   cells:cells];
+            }
         } else {
             if (!NSIsEmptyRect(reference)) {
                 frame.origin.x = reference.origin.x;
                 frame.size.width = reference.size.width;
             }
-            frame.size.height = [control heightOfTabGroupChipCell:chip];
+            frame.size.height = [control heightOfTabGroupChipCell:chip collapsed:collapsedRun];
+        }
+        if (chip.isCollapsedHidden) {
+            // A sub-group's chip inside a collapsed parent takes no room, as in
+            // the bar's own layout.
+            frame.size = NSZeroSize;
         }
         [chip setFrame:frame];
     }
@@ -2703,10 +2967,25 @@ static os_log_t PSMTabDragLog(void) {
         PSMTabBarCell *c = cells[i];
         [withSlots addObject:c];
         // The front-of-group and end-of-group slots are "join this group"
-        // affordances that only make sense for a single-tab drag. A whole-group
-        // drag is never allowed to land inside another group, so add neither.
+        // affordances. A whole-group drag gets them only for expanded top-level
+        // groups, and only when the dragged group can be nested.
         const BOOL draggingGroup = (_draggedGroupID.length > 0);
         if ([c isTabGroupChip]) {
+            // A group that can be nested may drop at the front of an expanded
+            // top-level group, which is the only interior slot of a one-tab group.
+            if (draggingGroup && _draggedGroupCanNest && c.tabGroupParentIdentifier.length == 0 &&
+                [self tabGroupChipAtIndex:i hasExpandedMemberInCells:cells]) {
+                NSRect slotFrame = [c frame];
+                for (NSInteger j = i + 1; j < (NSInteger)cells.count; j++) {
+                    if (![cells[j] isTabGroupChip]) {
+                        slotFrame = [cells[j] frame];
+                        break;
+                    }
+                }
+                [withSlots addObject:[[[PSMTabBarCell alloc] initPlaceholderWithFrame:slotFrame
+                                                                             expanded:NO
+                                                                        inControlView:control] autorelease]];
+            }
             if (!draggingGroup) {
                 // Front-of-group slot, sized to the first member.
                 NSRect slotFrame = [c frame];
@@ -2726,18 +3005,27 @@ static os_log_t PSMTabDragLog(void) {
                 // placeholder anchor before the next group's chip) would inherit the
                 // NEIGHBOR group's collapse state. No own member found -> NO.
                 NSString *chipGid = c.tabGroupIdentifier;
-                BOOL firstMemberCollapsed = NO;
+                // Every member must be hidden by this group: a tab bar search
+                // can hide some of a group's tabs and show others.
+                BOOL allMembersCollapsed = NO;
                 for (NSInteger j = i + 1; j < (NSInteger)cells.count; j++) {
                     PSMTabBarCell *cj = cells[j];
                     if ([cj isPlaceholder]) {
                         continue;
                     }
-                    if ([cj isTabGroupChip] ||
-                        ![cj.tabGroupIdentifier isEqualToString:chipGid]) {
+                    if (![cj continuesRunOfTabGroup:chipGid]) {
                         break;  // reached the next group -> this group has no member here
                     }
-                    firstMemberCollapsed = [cj isCollapsedHidden];
-                    break;
+                    if ([cj isTabGroupChip]) {
+                        continue;  // a sub-group's chip; its tabs are this group's too
+                    }
+                    // A sub-group's tab is hidden by THIS group only when its
+                    // parent (this group) is collapsed.
+                    if (![cj isCollapsedByTabGroup:chipGid]) {
+                        allMembersCollapsed = NO;
+                        break;
+                    }
+                    allMembersCollapsed = YES;
                 }
                 PSMTabBarCell *slot = [[[PSMTabBarCell alloc] initPlaceholderWithFrame:slotFrame
                                                                              expanded:NO
@@ -2749,16 +3037,29 @@ static os_log_t PSMTabDragLog(void) {
                 // the pill (the drag assistant's join target), so the join zone is
                 // exactly the pill -- landing on the slot that opens to the pill's
                 // RIGHT once you advance past it must NOT join.
-                if (firstMemberCollapsed) {
+                if (allMembersCollapsed) {
                     slot.isCollapsedGroupJoinSlot = YES;
                 }
-                RLog(@"tabGroup: reinsert frontSlot for chip gid=%@ firstMemberCollapsed=%d slotFrame=%@",
-                     c.tabGroupIdentifier ?: @"-", (int)firstMemberCollapsed, NSStringFromRect(slotFrame));
+                RLog(@"tabGroup: reinsert frontSlot for chip gid=%@ allMembersCollapsed=%d slotFrame=%@",
+                     c.tabGroupIdentifier ?: @"-", (int)allMembersCollapsed, NSStringFromRect(slotFrame));
                 [withSlots addObject:slot];
             }
             continue;
         }
         if (draggingGroup) {
+            // A group that can be nested may also drop at the end of an
+            // expanded top-level group: after the last cell of its run, which
+            // may be a sub-group's tab.
+            if (_draggedGroupCanNest && ![c isPlaceholder]) {
+                NSString *topGid = [self topLevelTabGroupEndingRunAtIndex:i inCells:cells];
+                if (topGid && ![self gapAfterIndex:i inCells:cells holdsOwnSlotOfTabGroup:topGid]) {
+                    PSMTabBarCell *endSlot = [[[PSMTabBarCell alloc] initPlaceholderWithFrame:[c frame]
+                                                                                    expanded:NO
+                                                                               inControlView:control] autorelease];
+                    endSlot.joinsTabGroupIdentifier = topGid;
+                    [withSlots addObject:endSlot];
+                }
+            }
             continue;
         }
         // Only real member tabs end a run. The dragged cell's own drop slot is
@@ -2799,11 +3100,163 @@ static os_log_t PSMTabDragLog(void) {
             // highlight (the join zone would extend past the visible pill).
             if (![c isCollapsedHidden]) {
                 endSlot.joinsTabGroupIdentifier = gid;
+                endSlot.joinsTabGroupParentIdentifier = c.tabGroupParentIdentifier;
             }
             [withSlots addObject:endSlot];
         }
+        // When a sub-group ends its parent's run, the parent gets an end slot
+        // too, just past the sub-group's, so a tab can join the parent as its
+        // last member. Not when the dragged tab's own slot, which already
+        // keeps it in the parent, sits in this gap.
+        NSString *parentGid = c.tabGroupParentIdentifier;
+        if (parentGid.length > 0 &&
+            [[self topLevelTabGroupEndingRunAtIndex:i inCells:cells] isEqualToString:parentGid] &&
+            ![self gapAfterIndex:i inCells:cells holdsOwnSlotOfTabGroup:parentGid]) {
+            PSMTabBarCell *parentEndSlot = [[[PSMTabBarCell alloc] initPlaceholderWithFrame:[c frame]
+                                                                                  expanded:NO
+                                                                             inControlView:control] autorelease];
+            parentEndSlot.joinsTabGroupIdentifier = parentGid;
+            [withSlots addObject:parentEndSlot];
+        }
+    }
+    // Slots sized from a collapsed group's hidden tabs have no cross-axis
+    // extent, so they would open invisibly and the mouse could never hit them.
+    // The animation sets their size along the axis.
+    const NSRect slotReference = NSIsEmptyRect(reference) ? [control bounds] : reference;
+    for (PSMTabBarCell *slot in withSlots) {
+        if (!slot.isPlaceholder) {
+            continue;
+        }
+        NSRect frame = slot.frame;
+        if (horizontal && NSHeight(frame) <= 0) {
+            frame.origin.y = slotReference.origin.y;
+            frame.size.height = slotReference.size.height;
+        } else if (!horizontal && NSWidth(frame) <= 0) {
+            frame.origin.x = slotReference.origin.x;
+            frame.size.width = slotReference.size.width;
+        }
+        slot.frame = frame;
     }
     [cells setArray:withSlots];
+}
+
+// If the tab at `index` is the last cell of an expanded top-level group's run
+// (its own group's, or its parent's when it's in a sub-group), that group's id;
+// otherwise nil. Placeholders are transparent.
+- (NSString *)topLevelTabGroupEndingRunAtIndex:(NSInteger)index
+                                       inCells:(NSArray<PSMTabBarCell *> *)cells {
+    PSMTabBarCell *c = cells[index];
+    if ([c isTabGroupChip] || [c isPlaceholder]) {
+        return nil;
+    }
+    NSString *topGid = c.tabGroupParentIdentifier.length > 0 ? c.tabGroupParentIdentifier : c.tabGroupIdentifier;
+    if (topGid.length == 0 || [c isCollapsedByTabGroup:topGid]) {
+        return nil;
+    }
+    for (NSInteger j = index + 1; j < (NSInteger)cells.count; j++) {
+        if ([cells[j] isPlaceholder]) {
+            continue;
+        }
+        if ([cells[j] continuesRunOfTabGroup:topGid]) {
+            return nil;
+        }
+        break;
+    }
+    return topGid;
+}
+
+// Whether the placeholders right after `index` include a dragged tab's own slot
+// in `gid` (a placeholder carrying that group id).
+- (BOOL)gapAfterIndex:(NSInteger)index
+              inCells:(NSArray<PSMTabBarCell *> *)cells
+holdsOwnSlotOfTabGroup:(NSString *)gid {
+    for (NSInteger j = index + 1; j < (NSInteger)cells.count; j++) {
+        PSMTabBarCell *c = cells[j];
+        if (![c isPlaceholder]) {
+            return NO;
+        }
+        if ([c.tabGroupIdentifier isEqualToString:gid]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+// When the mouse is over an open slot in a gap holding more than one join
+// slot (the end of a sub-group that also ends its parent), split the gap into
+// equal zones, one per choice in order: each join slot (or dragged tab's own
+// slot), then the slot after the group. Otherwise returns `slot`. The slots
+// open at slightly different places (a sub-group's is inside its outline's
+// padding), so the zones shift as they trade width; the choice therefore
+// holds until the mouse moves.
+- (PSMTabBarCell *)slotInGapAroundPlaceholder:(PSMTabBarCell *)slot
+                                      inCells:(NSArray<PSMTabBarCell *> *)cells
+                                      atMouse:(NSPoint)mouseLoc
+                                   horizontal:(BOOL)horizontal {
+    const NSInteger idx = [cells indexOfObject:slot];
+    if (idx == NSNotFound || ![slot isPlaceholder]) {
+        return slot;
+    }
+    NSInteger lo = idx;
+    while (lo > 0 && [cells[lo - 1] isPlaceholder]) {
+        lo--;
+    }
+    NSInteger hi = idx;
+    while (hi + 1 < (NSInteger)cells.count && [cells[hi + 1] isPlaceholder]) {
+        hi++;
+    }
+    NSMutableArray<PSMTabBarCell *> *choices = [NSMutableArray array];
+    NSRect gap = cells[lo].frame;
+    for (NSInteger k = lo; k <= hi; k++) {
+        PSMTabBarCell *c = cells[k];
+        gap = NSUnionRect(gap, c.frame);
+        if (!c.isCollapsedGroupJoinSlot &&
+            (c.joinsTabGroupIdentifier.length > 0 || c.tabGroupIdentifier.length > 0)) {
+            [choices addObject:c];
+        }
+    }
+    if (choices.count < 2) {
+        return slot;
+    }
+    if (choices.lastObject != cells[hi]) {
+        [choices addObject:cells[hi]];
+    }
+    PSMTabBarCell *current = [self targetCell];
+    const CGFloat kStillMouseSlop = 2;
+    if (current && [choices containsObject:current] && _haveGapChoiceMouse &&
+        fabs(mouseLoc.x - _gapChoiceMouse.x) <= kStillMouseSlop &&
+        fabs(mouseLoc.y - _gapChoiceMouse.y) <= kStillMouseSlop) {
+        return current;
+    }
+    _gapChoiceMouse = mouseLoc;
+    _haveGapChoiceMouse = YES;
+    const CGFloat start = horizontal ? NSMinX(gap) : NSMinY(gap);
+    const CGFloat length = horizontal ? NSWidth(gap) : NSHeight(gap);
+    if (length <= 0) {
+        return slot;
+    }
+    const CGFloat along = (horizontal ? mouseLoc.x : mouseLoc.y) - start;
+    const NSInteger zone = (NSInteger)floor(along / (length / choices.count));
+    return choices[MAX(0, MIN((NSInteger)choices.count - 1, zone))];
+}
+
+// Whether the group whose chip is at `chipIndex` shows any member in `cells`
+// (so it isn't collapsed, and its tabs aren't all being dragged).
+- (BOOL)tabGroupChipAtIndex:(NSInteger)chipIndex hasExpandedMemberInCells:(NSArray<PSMTabBarCell *> *)cells {
+    NSString *gid = cells[chipIndex].tabGroupIdentifier;
+    for (NSInteger j = chipIndex + 1; j < (NSInteger)cells.count; j++) {
+        PSMTabBarCell *c = cells[j];
+        if ([c isPlaceholder]) {
+            continue;
+        }
+        if (![c continuesRunOfTabGroup:gid]) {
+            return NO;
+        }
+        if (![c isTabGroupChip] && ![c isCollapsedByTabGroup:gid]) {
+            return YES;
+        }
+    }
+    return NO;
 }
 
 // With chips still present in `control`, return the group id whose bracket the
@@ -2895,14 +3348,71 @@ static os_log_t PSMTabDragLog(void) {
     // slot -- or another member -- between members). Landing before the chip
     // (next real cell is the chip) is outside, so the "drop before the group"
     // slot doesn't join.
-    if (!afterReal || afterReal.isTabGroupChip || afterReal.tabGroupIdentifier.length == 0) {
+    //
+    // With nested groups each side is a group path and the drop joins the
+    // deepest group both sides share. The cell after a drop slot contributes the
+    // groups the slot is INSIDE of: a tab, its full path; a sub-group's chip, only
+    // its parent (landing just before a sub-group's chip is inside the parent but
+    // not the sub-group); a top-level chip, nothing. The cell before contributes
+    // its full path, a chip included (landing just after a chip is inside it).
+    return [[self groupPathEnclosingDropBetween:beforeReal and:afterReal] lastObject];
+}
+
+// The groups, outermost first, that a drop between `beforeReal` and `afterReal`
+// lands inside (see -groupContainingDropOfCell:inTabBar:).
+- (NSArray<NSString *> *)groupPathEnclosingDropBetween:(PSMTabBarCell *)beforeReal
+                                                   and:(PSMTabBarCell *)afterReal {
+    if (!afterReal || !beforeReal) {
+        return @[];
+    }
+    NSArray<NSString *> *afterPath = [afterReal tabGroupPath];
+    if (afterReal.isTabGroupChip && afterPath.count > 0) {
+        // Only the groups that enclose the chip, not the chip's own group.
+        afterPath = [afterPath subarrayWithRange:NSMakeRange(0, afterPath.count - 1)];
+    }
+    NSArray<NSString *> *beforePath = [beforeReal tabGroupPath];
+    NSUInteger shared = 0;
+    while (shared < MIN(afterPath.count, beforePath.count) &&
+           [afterPath[shared] isEqualToString:beforePath[shared]]) {
+        shared++;
+    }
+    return [afterPath subarrayWithRange:NSMakeRange(0, shared)];
+}
+
+// For a whole-group drag, the top-level group a drop at `target` lands inside,
+// which the dragged group becomes a sub-group of, or nil if it lands outside
+// every group. Cells in `excluded` (the dragged group's own) and placeholders
+// are transparent.
+- (NSString *)parentGroupForGroupDropAtTarget:(PSMTabBarCell *)target
+                                      inCells:(NSArray<PSMTabBarCell *> *)cells
+                                    excluding:(NSArray<PSMTabBarCell *> *)excluded {
+    const NSInteger idx = target ? [cells indexOfObject:target] : NSNotFound;
+    if (idx == NSNotFound) {
         return nil;
     }
-    NSString *gid = afterReal.tabGroupIdentifier;
-    if (beforeReal && [beforeReal.tabGroupIdentifier isEqualToString:gid]) {
-        return gid;
+    if (target.joinsTabGroupIdentifier.length > 0) {
+        // The slot at the end of a group, inside it.
+        return target.joinsTabGroupIdentifier;
     }
-    return nil;
+    if (target.tabGroupIdentifier.length > 0) {
+        // A sub-group's own slot, which carries its parent's id. It may be the
+        // parent's only content, leaving no neighbor inside the parent.
+        return target.tabGroupIdentifier;
+    }
+    PSMTabBarCell *(^neighbor)(NSInteger, NSInteger) = ^PSMTabBarCell *(NSInteger start, NSInteger step) {
+        for (NSInteger k = start; k >= 0 && k < (NSInteger)cells.count; k += step) {
+            PSMTabBarCell *c = cells[k];
+            if (![c isPlaceholder] && ![excluded containsObject:c]) {
+                return c;
+            }
+        }
+        return nil;
+    };
+    // Nesting is one level deep, so a drop inside a sub-group still nests in
+    // that sub-group's parent. Targeting keeps such drops out, so this is a
+    // backstop.
+    return [[self groupPathEnclosingDropBetween:neighbor(idx - 1, -1)
+                                            and:neighbor(idx, 1)] firstObject];
 }
 
 // The nearest cell to one side of the given index that is not a group chip
@@ -2947,7 +3457,7 @@ static os_log_t PSMTabDragLog(void) {
             continue;
         }
         // Scanning right, cells still in THIS group's run are not the neighbor.
-        if (step > 0 && ![c isTabGroupChip] && [c.tabGroupIdentifier isEqualToString:gid]) {
+        if (step > 0 && [c continuesRunOfTabGroup:gid]) {
             continue;
         }
         if ([c isTabGroupChip]) {
@@ -2962,10 +3472,13 @@ static os_log_t PSMTabDragLog(void) {
         if (![c isCollapsedHidden]) {
             return NSNotFound;
         }
-        NSString *neighborGid = c.tabGroupIdentifier;
+        // The pill is the outermost collapsed group: the parent when it is the
+        // one collapsed.
+        NSString *neighborGid = c.isTabGroupParentCollapsed ? c.tabGroupParentIdentifier : c.tabGroupIdentifier;
         for (NSInteger k = j - 1; k >= 0; k--) {
             if ([cells[k] isTabGroupChip] && [cells[k].tabGroupIdentifier isEqualToString:neighborGid]) {
-                return k;
+                // A search can hide this tab while the group shows others.
+                return [self chipLeadsCollapsedRunInCells:cells atIndex:k] ? k : NSNotFound;
             }
         }
         return NSNotFound;
@@ -2973,18 +3486,41 @@ static os_log_t PSMTabDragLog(void) {
     return NSNotFound;
 }
 
+// If the chip at `ci` is a collapsed sub-group's that ends its parent's run,
+// the parent's end slot in the gap after it; else nil.
+- (PSMTabBarCell *)parentEndSlotAfterCollapsedSubgroupAtChipIndex:(NSInteger)ci
+                                                          inCells:(NSArray<PSMTabBarCell *> *)cells {
+    PSMTabBarCell *chip = cells[ci];
+    NSString *gid = chip.tabGroupIdentifier;
+    NSString *parentGid = chip.tabGroupParentIdentifier;
+    if (gid.length == 0 || parentGid.length == 0) {
+        return nil;
+    }
+    NSInteger j = ci + 1;
+    // Its tabs, and the slots among and before them.
+    while (j < (NSInteger)cells.count &&
+           ([cells[j] isPlaceholder] ? ![cells[j].joinsTabGroupIdentifier isEqualToString:parentGid]
+                                     : (![cells[j] isTabGroupChip] && [cells[j].tabGroupIdentifier isEqualToString:gid]))) {
+        j++;
+    }
+    if (j < (NSInteger)cells.count && [cells[j] isPlaceholder] && !cells[j].isCollapsedGroupJoinSlot) {
+        return cells[j];
+    }
+    return nil;
+}
+
 - (PSMTabBarCell *)slotAfterCollapsedGroupRunAtChipIndex:(NSInteger)ci
                                                  inCells:(NSArray<PSMTabBarCell *> *)cells {
     NSString *gid = [cells[ci] tabGroupIdentifier];
     for (NSInteger j = ci + 1; j < (NSInteger)cells.count; j++) {
         PSMTabBarCell *c = cells[j];
-        if ([c isTabGroupChip]) {
+        if ([c isTabGroupChip] && ![c continuesRunOfTabGroup:gid]) {
             return nil;  // hit the next group's chip with no between-slot
         }
         if (c.isCollapsedGroupJoinSlot) {
             continue;  // this group's front/detector slot
         }
-        if (![c isPlaceholder] && [c.tabGroupIdentifier isEqualToString:gid]) {
+        if (![c isPlaceholder] && [c continuesRunOfTabGroup:gid]) {
             continue;  // a member of this group
         }
         if ([c isPlaceholder]) {
@@ -2993,10 +3529,10 @@ static os_log_t PSMTabDragLog(void) {
             BOOL memberAhead = NO;
             for (NSInteger k = j + 1; k < (NSInteger)cells.count; k++) {
                 PSMTabBarCell *cc = cells[k];
-                if ([cc isTabGroupChip]) {
+                if ([cc isTabGroupChip] && ![cc continuesRunOfTabGroup:gid]) {
                     break;
                 }
-                if (![cc isPlaceholder] && [cc.tabGroupIdentifier isEqualToString:gid]) {
+                if (![cc isPlaceholder] && [cc continuesRunOfTabGroup:gid]) {
                     memberAhead = YES;
                     break;
                 }
@@ -3014,16 +3550,20 @@ static os_log_t PSMTabDragLog(void) {
     return nil;
 }
 
-// A whole-group drag must not land inside another group. If `proposed` (a drop-
-// slot placeholder) sits in another group's interior -- strictly between its
-// chip and its last member -- snap it to that group's near edge instead: the
+// Where a whole-group drag may land. If `proposed` (a drop-slot placeholder)
+// sits in a group's interior -- strictly between its chip and its last member --
+// that the dragged group may not enter, snap it to that group's near edge: the
 // slot before the chip when the mouse is in the group's leading half, else the
-// slot after the last member. Slots at a run's edges, and everywhere outside a
-// run, are returned unchanged.
-- (PSMTabBarCell *)groupDropTargetAvoidingOtherGroups:(PSMTabBarCell *)proposed
-                                              inCells:(NSArray<PSMTabBarCell *> *)cells
-                                              atMouse:(NSPoint)mouseLoc
-                                           horizontal:(BOOL)horizontal {
+// slot after the last member. The dragged group may enter its own parent, and,
+// when `canNest`, any expanded top-level group (to become its sub-group). A
+// sub-group's interior is always off limits since nesting is one level deep.
+// Slots at a run's edges, and everywhere outside a run, are returned unchanged.
+- (PSMTabBarCell *)groupDropTargetForProposedTarget:(PSMTabBarCell *)proposed
+                                            inCells:(NSArray<PSMTabBarCell *> *)cells
+                                            atMouse:(NSPoint)mouseLoc
+                                         horizontal:(BOOL)horizontal
+                                    draggedParentID:(NSString *)draggedParentID
+                                            canNest:(BOOL)canNest {
     const NSInteger p = [cells indexOfObject:proposed];
     if (p == NSNotFound) {
         return proposed;
@@ -3033,20 +3573,37 @@ static os_log_t PSMTabDragLog(void) {
             continue;
         }
         NSString *gid = cells[c].tabGroupIdentifier;
+        if (draggedParentID.length > 0 && [gid isEqualToString:draggedParentID]) {
+            // A sub-group may move around inside its own parent's run.
+            continue;
+        }
         NSInteger last = c;
+        BOOL expanded = NO;
         for (NSInteger j = c + 1; j < (NSInteger)cells.count; j++) {
             if ([cells[j] isPlaceholder]) {
                 continue;
             }
-            if ([cells[j] isTabGroupChip] || ![cells[j].tabGroupIdentifier isEqualToString:gid]) {
+            if (![cells[j] continuesRunOfTabGroup:gid]) {
                 break;
             }
             last = j;
+            if (![cells[j] isTabGroupChip] && ![cells[j] isCollapsedByTabGroup:gid]) {
+                expanded = YES;
+            }
+        }
+        if (canNest && expanded && cells[c].tabGroupParentIdentifier.length == 0) {
+            // It may become this group's sub-group.
+            continue;
         }
         // Interior slots are those strictly inside the run: c < p <= last (the
         // slot after the last member, at last+1, is the run's trailing edge).
         if (c < p && p <= last) {
-            const NSRect runRect = NSUnionRect([cells[c] frame], [cells[last] frame]);
+            // Every cell of the run: its last cell may be a collapsed
+            // sub-group's hidden tab, with an empty frame.
+            NSRect runRect = [cells[c] frame];
+            for (NSInteger k = c + 1; k <= last; k++) {
+                runRect = NSUnionRect(runRect, [cells[k] frame]);
+            }
             const CGFloat mid = horizontal ? NSMidX(runRect) : NSMidY(runRect);
             const CGFloat along = horizontal ? mouseLoc.x : mouseLoc.y;
             if (along < mid && c - 1 >= 0 && [cells[c - 1] isPlaceholder]) {
@@ -3106,6 +3663,7 @@ static os_log_t PSMTabDragLog(void) {
     // placeholder, the chip re-derives before the second member, and the slot
     // jumps from right of the chip to left of it with no animation.
     pc.tabGroupIdentifier = cell.tabGroupIdentifier;
+    pc.tabGroupParentIdentifier = cell.tabGroupParentIdentifier;
     // A group's edge member keeps the flanking placeholder on its outward side:
     // the chip anchors before pc (above), so that placeholder becomes the "drop
     // before/after the group" slot. Removing it, as for every other cell, would
@@ -3140,6 +3698,7 @@ static os_log_t PSMTabDragLog(void) {
     // Now that the pure placeholder math is done, put the chips back so they
     // stay visible during the drag.
     [self reinsertDragChipsInTabBar:control];
+    [self latchDragOriginSlotOpen];
     ILog(@"distributePlaceholdersInTabBar:withDraggedCell:%@", cell);
     return;
 }
@@ -3159,10 +3718,10 @@ static os_log_t PSMTabDragLog(void) {
     // `chip` unretained, so it is deallocated by the strip. Reading [chip frame]
     // afterward is a use-after-free. Members are tab cells, not chips, so they
     // survive the strip and stay valid below.
-    NSRect runFrame = [chip frame];
-    for (PSMTabBarCell *c in members) {
-        runFrame = NSUnionRect(runFrame, [c frame]);
-    }
+    NSRect runFrame = [self frameOfRunWithChip:chip members:members inTabBar:control];
+    // Read before the strip frees `chip`. Not from a member: a group's first
+    // member may be in one of its sub-groups, whose parent is the group itself.
+    NSString *parentGid = [[chip.tabGroupParentIdentifier copy] autorelease];
     [self distributePlaceholdersInTabBar:control];
     NSMutableArray *cells = [control cells];
     const NSInteger cA = [cells indexOfObject:members.firstObject];
@@ -3182,17 +3741,45 @@ static os_log_t PSMTabDragLog(void) {
                                                                expanded:YES
                                                           inControlView:control] autorelease];
     pc.truncationStyle = members.firstObject.truncationStyle;
+    // A sub-group's slot stays inside its parent: it carries the parent's id,
+    // like a dragged member's slot carries its group's, so the parent's chip
+    // stays before it and its outline encloses it. Dropping it back there
+    // leaves the sub-group where it was. At the parent's edge, keep the
+    // flanking placeholder on the outward side as the "drop outside the
+    // parent" slot, as for a group's edge member in a single-tab drag.
+    BOOL keepLeadingPlaceholder = NO;
+    BOOL keepTrailingPlaceholder = NO;
+    if (parentGid.length > 0) {
+        pc.tabGroupIdentifier = parentGid;
+        BOOL (^inParent)(NSInteger) = ^BOOL(NSInteger k) {
+            return k >= 0 && k < (NSInteger)cells.count && [cells[k] isInTabGroup:parentGid];
+        };
+        keepLeadingPlaceholder = !inParent(cA - 2);
+        keepTrailingPlaceholder = !inParent(cB + 2);
+    }
     [cells replaceObjectAtIndex:cA withObject:pc];
     // Remove the members' interior + the placeholder after the last member.
-    for (NSInteger i = cB + 1; i >= cA + 1; i--) {
+    const NSInteger lastRemoved = keepTrailingPlaceholder ? cB : cB + 1;
+    for (NSInteger i = lastRemoved; i >= cA + 1; i--) {
         [cells removeObjectAtIndex:i];
     }
     // Remove the placeholder before the first member.
-    if (cA - 1 >= 0) {
+    if (cA - 1 >= 0 && !keepLeadingPlaceholder) {
         [cells removeObjectAtIndex:(cA - 1)];
     }
     [self setTargetCell:pc];
     [self reinsertDragChipsInTabBar:control];
+    [self latchDragOriginSlotOpen];
+}
+
+// The slot a drag starts from is already open. A slot beside a collapsed group
+// otherwise opens only once the mouse pauses on it (see _collapsedDropSettled),
+// so without this the origin slot would close as soon as the mouse moved,
+// shoving the tabs after it and back. It stays open while it is the target.
+- (void)latchDragOriginSlotOpen {
+    PSMTabBarCell *origin = [self targetCell];
+    _collapsedOpenSlotTarget = origin;
+    _collapsedDropSettled = (origin != nil);
 }
 
 - (void)distributePlaceholdersInTabBar:(PSMTabBarControl *)control {
@@ -3218,6 +3805,25 @@ static os_log_t PSMTabDragLog(void) {
     } else {
         draggedCellFrame = [[[control cells] objectAtIndex:0] frame];
         truncationStyle = [[[control cells] objectAtIndex:0] truncationStyle];
+    }
+    // A collapsed group's first member has a zero frame. Slots sized from it
+    // would have no cross-axis extent, so the mouse could never hit one and
+    // targeting would fall back to positional guesses. Take the cross-axis
+    // from a full-size tab instead.
+    const BOOL horizontalBar = ([control orientation] == PSMTabBarHorizontalOrientation);
+    if (horizontalBar ? NSHeight(draggedCellFrame) <= 0 : NSWidth(draggedCellFrame) <= 0) {
+        NSRect reference = [PSMTabBarControl firstFullSizeTabCellFrameInCells:[control cells]];
+        if (NSIsEmptyRect(reference)) {
+            // Every tab is collapsed: use the bar itself.
+            reference = [control bounds];
+        }
+        if (horizontalBar) {
+            draggedCellFrame.origin.y = reference.origin.y;
+            draggedCellFrame.size.height = reference.size.height;
+        } else {
+            draggedCellFrame.origin.x = reference.origin.x;
+            draggedCellFrame.size.width = reference.size.width;
+        }
     }
     for (i = 0; i < numVisibleTabs; i++) {
         PSMTabBarCell *pc = [[[PSMTabBarCell alloc] initPlaceholderWithFrame:draggedCellFrame expanded:NO inControlView:control] autorelease];
@@ -3245,7 +3851,12 @@ static os_log_t PSMTabDragLog(void) {
             cell.dragBaseWidth = 0;  // out of the drag: the real layout owns widths again
         }
     }
-    // redraw
+    // redraw. control is nil when the drag has no source tab bar any more (finishDrag after
+    // the source was cleared). The target is declared nonnull; a request with a nil target
+    // raises nothing and is never delivered to any object.
+    if (!control) {
+        return;
+    }
     [[NSRunLoop currentRunLoop] performSelector:@selector(update)
                                          target:control
                                        argument:nil

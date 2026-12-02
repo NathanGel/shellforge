@@ -49,6 +49,13 @@ NS_ASSUME_NONNULL_BEGIN
 // be parsed properly but we need to render something there.
 #define UNICODE_REPLACEMENT_CHAR 0xfffd
 
+// What [object isEqualToString:string] returns, without passing a nil string to
+// -isEqualToString:, whose parameter is declared nonnull. For a nil string that is
+// NO when object is nil or a string: every Foundation string class returns NO for
+// nil, and so does a nil receiver. An object of another class (a malformed value
+// read from a property list) still gets the message with nil, as before.
+FOUNDATION_EXTERN BOOL iTermObjectIsEqualToString(id _Nullable object, NSString * _Nullable string);
+
 // Examine the leading UTF-8 sequence in a char array and check that it
 // is properly encoded. Computes the number of bytes to use for the
 // first code point. Returns the first code point, if it exists, in *result.
@@ -80,6 +87,13 @@ int decode_utf8_char(const unsigned char * restrict datap,
 
 // Returns the set of characters that should be backslash-escaped.
 + (NSString *)shellEscapableCharacters;
+
+// Every encoding in +availableStringEncodings, as NSNumbers, sorted by localized name.
+// Computed once and cached.
++ (NSArray<NSNumber *> *)it_sortedAvailableStringEncodings;
+
+// Whether the encoding is in +availableStringEncodings.
++ (BOOL)it_isAvailableStringEncoding:(NSStringEncoding)encoding;
 
 // Returns the number of lines in a string. CR, LF and CRLF each end a line, and a
 // trailing line ending does not start another line, so "a\nb\n" has 2 lines. Not named
@@ -135,8 +149,9 @@ int decode_utf8_char(const unsigned char * restrict datap,
 // Returns a string containing only the digits.
 - (NSString *)stringWithOnlyDigits;
 
-- (NSString *)stringByTrimmingLeadingWhitespace;
-- (NSString *)stringByTrimmingTrailingWhitespace;
+// The it_ prefix is needed: an Apple framework implements the unprefixed selector on this class.
+- (NSString *)it_stringByTrimmingLeadingWhitespace;
+- (NSString *)it_stringByTrimmingTrailingWhitespace;
 
 - (NSString *)stringByTrimmingTrailingCharactersFromCharacterSet:(NSCharacterSet *)charset;
 
@@ -236,6 +251,35 @@ int decode_utf8_char(const unsigned char * restrict datap,
 // Characters in [0, 31] and 127 get replaced with ?
 - (NSString *)stringByReplacingControlCharactersWithCaretLetter;
 
+// The Unicode Cc category: C0 0x00-0x1F, DEL 0x7F, and C1 0x80-0x9F. Unlike
+// +[NSCharacterSet controlCharacterSet] this excludes Cf (ZWJ, bidi marks, etc.).
++ (NSCharacterSet *)it_reportUnsafeControlCharacterSet;
+
+// Replaces every control character (the Unicode Cc category: C0 0x00-0x1F, DEL
+// 0x7F, and C1 0x80-0x9F) with a space. Format characters (Cf) such as ZWJ and
+// bidi marks are left alone. Use this on any attacker-influenced text
+// that is echoed back to the terminal in a report written to the PTY input
+// stream, where a control character (a newline, or a line-accepting key such as
+// ^O) would be interpreted by the shell as typed input and allow command
+// injection. When a report echoes free text a program chose, use
+// -stringByReplacingReportUnsafeCharactersWithSpace, which also removes shell
+// metacharacters.
+- (NSString *)stringByReplacingControlCharactersWithSpace;
+
+// The characters that let a report become more than one shell command, or
+// trigger shell expansion, once the user submits the line the report was
+// written to: ; | & $ ` \ " ' ( ) { } [ ] < > * ? ~ ! #
++ (NSCharacterSet *)it_reportUnsafeShellMetacharacterSet;
+
+// Replaces control characters (as -stringByReplacingControlCharactersWithSpace
+// does) and shell metacharacters with spaces. Use it on free text a program
+// chose that is echoed in a report written to the PTY input stream, such as a
+// title report. Stripping control
+// characters alone leaves the report on the shell's command line, where a
+// metacharacter such as ; splits it into separate commands when the user
+// presses return.
+- (NSString *)stringByReplacingReportUnsafeCharactersWithSpace;
+
 // Returns the set of $$VARIABLES$$ in the string.
 - (NSSet *)doubleDollarVariables;
 
@@ -252,11 +296,12 @@ int decode_utf8_char(const unsigned char * restrict datap,
                                               NSString *complexString,
                                               BOOL *stop))block;
 
-- (NSString *)firstComposedCharacter:(NSString * _Nullable * _Nullable)rest;
+- (nullable NSString *)firstComposedCharacter:(NSString * _Nullable * _Nullable)rest;
 // The range of the first cell-sized unit as segmented by -enumerateComposedCharacters:, which can
 // be shorter than -rangeOfComposedCharacterSequenceAtIndex:0. {0, 0} for an empty string.
 - (NSRange)rangeOfFirstComposedCharacter;
-- (NSString *)lastComposedCharacter;
+// The it_ prefix is needed: an Apple framework implements the unprefixed selector on this class.
+- (NSString *)it_lastComposedCharacter;
 - (NSInteger)numberOfComposedCharacters;
 - (NSString * _Nullable)byTruncatingComposedCharactersInCenter:(NSInteger)count;
 
@@ -279,7 +324,8 @@ int decode_utf8_char(const unsigned char * restrict datap,
 // A fast, non-crypto-quality hash.
 - (NSUInteger)hashWithDJB2;
 
-- (UTF32Char)firstCharacter;
+// The it_ prefix is needed: an Apple framework implements the unprefixed selector on this class.
+- (UTF32Char)it_firstCharacter;
 // Is this a phrase enclosed in quotation marks?
 - (BOOL)isInQuotationMarks;
 

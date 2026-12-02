@@ -30,7 +30,6 @@ NSString *const kScreenStateKey = @"Screen State";
 NSString *const kScreenStateTabStopsKey = @"Tab Stops";
 NSString *const kScreenStateTerminalKey = @"Terminal State";
 NSString *const kScreenStateLineDrawingModeKey = @"Line Drawing Modes";
-NSString *const kScreenStateNonCurrentGridKey = @"Non-current Grid";
 NSString *const kScreenStateCurrentGridIsPrimaryKey = @"Showing Primary Grid";
 NSString *const kScreenStateIntervalTreeKey = @"Interval Tree";
 NSString *const kScreenStateSavedIntervalTreeKey = @"Saved Interval Tree";
@@ -44,7 +43,6 @@ NSString *const kScreenStateShellIntegrationInstalledKey = @"Shell Integration I
 NSString *const kScreenStateLastCommandMarkKey = @"Last Command Mark";
 NSString *const kScreenStatePrimaryGridStateKey = @"Primary Grid State";
 NSString *const kScreenStateAlternateGridStateKey = @"Alternate Grid State";
-NSString *const kScreenStateCursorCoord = @"Cursor Coord";
 NSString *const kScreenStateProtectedMode = @"Protected Mode";
 NSString *const kScreenStateExfiltratedEnvironmentKey = @"Client Environment";
 NSString *const kScreenStatePromptStateKey = @"Prompt State";
@@ -232,6 +230,7 @@ NSString *VT100ScreenTerminalStateKeyPath = @"Path";
     _lastPromptLine = source.lastPromptLine;
     _intervalTreeObserver = source.intervalTreeObserver;
     _lastCommandMark = [source.cachedLastCommandMark doppelganger];
+    _lastCommandMarkGeneration = source.lastCommandMarkGeneration;
     // Let the read-only snapshot recompute -lastRemoteHost lazily rather than
     // copy the mutation thread's cached mark across the doppelganger boundary
     // (which would require reaching into another instance's protected ivars).
@@ -315,9 +314,20 @@ NSString *VT100ScreenTerminalStateKeyPath = @"Path";
     }
 }
 
-// Search for images in the mutable area of the old instance of VT100ScreenState and check in the
-// updated version if any cell of that image is still present. If not, it can be released.
-- (void)releaseOverwrittenImagesIn:(VT100ScreenMutableState *)updated {
+static NSRange NSRangeFromBounds(NSInteger lowerBound, NSInteger upperBound) {
+    NSInteger location = MAX(0, lowerBound);
+    NSInteger length = MAX(0, upperBound - location);
+    return NSMakeRange(location, length);
+}
+
+// Release the images that were on screen at the last sync (in this instance, which hasn't merged
+// `updated` yet) and have since been drawn over. An image is in use if a cell of it is on screen,
+// or if one ever entered history, where it can't be drawn over. Neither check reads history, so
+// a burst of output costs nothing extra. `previousOverflow` is this instance's
+// cumulativeScrollbackOverflow from before the merge began, since copyFastStuffFrom: has already
+// replaced it.
+- (void)releaseOverwrittenImagesIn:(VT100ScreenMutableState *)updated
+                  previousOverflow:(long long)previousOverflow {
     DLog(@"Start");
     if (self.width != updated.width || self.height != updated.height) {
         // It's way too complicated to check if an image was overwritten when the grid resizes.
@@ -329,9 +339,10 @@ NSString *VT100ScreenTerminalStateKeyPath = @"Path";
         DLog(@"Don't scan for overwritten images because current grid remains unchanged");
         return;
     }
-    Interval *topOfScreen = [self intervalForGridCoordRange:VT100GridCoordRangeMake(0, self.numberOfScrollbackLines, 0, self.numberOfScrollbackLines)];
-    const int height = self.height;
-    NSMutableArray<iTermMark *> *marksToRemove = [NSMutableArray array];
+    const long long previousTopOfScreen = previousOverflow + self.numberOfScrollbackLines;
+    Interval *topOfScreen = [self intervalForGridAbsCoordRange:VT100GridAbsCoordRangeMake(0, previousTopOfScreen,
+                                                                                          0, previousTopOfScreen)];
+    NSMutableArray<iTermImageMark *> *candidates = [NSMutableArray array];
     [_intervalTree enumerateLimitsAfter:topOfScreen.location
                                   block:^(id<IntervalTreeObject> object, BOOL *stop) {
         DLog(@"Consider %@", object);
@@ -340,54 +351,77 @@ NSString *VT100ScreenTerminalStateKeyPath = @"Path";
             DLog(@"Not an image");
             return;
         }
-        VT100GridAbsCoordRange coordRange = [self absCoordRangeForInterval:imageMark.entry.interval];
-        iTermMark *progenitor = imageMark.progenitor;
-        if (progenitor != nil &&
-            ![updated imageInUse:imageMark above:coordRange.end.y searchHeight:height]) {
-            DLog(@"Not in use. Add to delete list.");
-            [marksToRemove addObject:progenitor];
-        }
+        [candidates addObject:imageMark];
     }];
+    if (candidates.count == 0) {
+        return;
+    }
+    // A mark sits on the line below its image, but it stays put when a scroll region, inserted
+    // lines, or DECCRA move or copy the image's cells, so look for each image's code anywhere on
+    // screen rather than just above its mark.
+    NSIndexSet *codesOnScreen = [updated.currentGrid imageCodesOnScreen];
+    NSIndexSet *codesInHistory = updated.imageCodesInHistory;
+    DLog(@"Image codes on screen: %@, in history: %@", codesOnScreen, codesInHistory);
+    const int height = self.height;
+    NSMutableArray<iTermMark *> *marksToRemove = [NSMutableArray array];
+    for (iTermImageMark *imageMark in candidates) {
+        iTermMark *progenitor = imageMark.progenitor;
+        if (progenitor == nil) {
+            continue;
+        }
+        const int code = imageMark.imageCode.intValue;
+        iTermImageInfo *imageInfo = [[iTermImageRegistry sharedInstance] infoForCode:code];
+        if (imageInfo != nil) {
+            if ([codesOnScreen containsIndex:code] || [codesInHistory containsIndex:code]) {
+                continue;
+            }
+            const long long markAbsY = [self absCoordRangeForInterval:imageMark.entry.interval].end.y;
+            if ([updated anyFoldInAbsRange:NSRangeFromBounds(markAbsY - height, markAbsY)
+                         containsImageMark:imageMark]) {
+                continue;
+            }
+            // History loaded by session restoration isn't in codesInHistory. No cell of an image
+            // can be more than max(its height, the screen's height) lines above its mark, so look
+            // there too. This reads only that many lines, and only for an image about to be
+            // released.
+            const int depth = MAX((int)imageInfo.size.height, height);
+            if ([updated imageCode:code isInHistoryInAbsRange:NSRangeFromBounds(markAbsY - depth, markAbsY + 1)]) {
+                continue;
+            }
+        } else {
+            RLog(@"No image info with code %d", code);
+        }
+        DLog(@"Not in use. Add to delete list.");
+        [marksToRemove addObject:progenitor];
+    }
     for (iTermMark *mark in marksToRemove) {
         DLog(@"Remove %@", mark);
         [[updated mutableIntervalTree] removeObject:mark];
     }
 }
 
-static NSRange NSRangeFromBounds(NSInteger lowerBound, NSInteger upperBound) {
-    NSInteger location = MAX(0, lowerBound);
-    NSInteger length = MAX(0, upperBound - location);
-    return NSMakeRange(location, length);
-}
-
-// Search cells backwards from the image mark to see if any of it is still referenced.
-- (BOOL)imageInUse:(iTermImageMark *)mark above:(long long)aboveAbsY searchHeight:(int)searchHeight {
-    const int code = mark.imageCode.intValue;
-    iTermImageInfo *imageInfo = [[iTermImageRegistry sharedInstance] infoForCode:code];
-    if (!imageInfo) {
-        RLog(@"No image info with code %d", code);
+// Whether a cell of image `code` is in a line of history in the given range of absolute lines.
+- (BOOL)imageCode:(int)code isInHistoryInAbsRange:(NSRange)absRange {
+    const long long overflow = self.cumulativeScrollbackOverflow;
+    const long long first = MAX(0, (long long)absRange.location - overflow);
+    const long long limit = MIN((long long)NSMaxRange(absRange) - overflow, (long long)self.numberOfScrollbackLines);
+    if (first >= limit) {
         return NO;
     }
-    const long long aboveY = aboveAbsY - self.cumulativeScrollbackOverflow;
-    if (aboveY < 0) {
-        DLog(@"Image has scrolled off");
-        return NO;
-    }
-    if ([self anyFoldInAbsRange:NSRangeFromBounds(aboveAbsY - searchHeight, aboveAbsY)
-              containsImageMark:mark]) {
-        return YES;
-    }
-    const long long startY = MAX(0, aboveY - imageInfo.size.height);
     __block BOOL found = NO;
-    [self enumerateLinesInRange:NSMakeRange(startY, aboveY - startY + 1)
+    [self enumerateLinesInRange:NSMakeRange(first, limit - first)
                           block:^(int line,
                                   ScreenCharArray *sca,
                                   iTermImmutableMetadata metadata,
                                   BOOL *stop) {
-        DLog(@"Check line %d: %@", line, sca);
-        if ([self screenCharArray:sca containsImageCode:code]) {
-            found = YES;
-            *stop = YES;
+        const int width = sca.length;
+        const screen_char_t *chars = sca.line;
+        for (int i = 0; i < width; i++) {
+            if (chars[i].image && !chars[i].virtualPlaceholder && chars[i].code == code) {
+                found = YES;
+                *stop = YES;
+                return;
+            }
         }
     }];
     return found;
@@ -403,21 +437,11 @@ static NSRange NSRangeFromBounds(NSInteger lowerBound, NSInteger upperBound) {
     }];
 }
 
-- (BOOL)screenCharArray:(ScreenCharArray *)sca containsImageCode:(int)code {
-    const int width = sca.length;
-    const screen_char_t *line = sca.line;
-    for (int i = 0; i < width; i++) {
-        if (line[i].image && line[i].code == code && !line[i].virtualPlaceholder) {
-            DLog(@"Found code %d at column %d", code, i);
-            return YES;
-        }
-    }
-    return NO;
-}
 
-- (void)mergeFrom:(VT100ScreenMutableState *)source {
+- (BOOL)mergeFrom:(VT100ScreenMutableState *)source {
+    const long long previousOverflow = _cumulativeScrollbackOverflow;
     [self copyFastStuffFrom:source];
-    [self releaseOverwrittenImagesIn:source];
+    [self releaseOverwrittenImagesIn:source previousOverflow:previousOverflow];
     if ([iTermPreferences bidiEnabled]) {
         [source populateRTLStateIfNeeded];
     }
@@ -434,21 +458,31 @@ static NSRange NSRangeFromBounds(NSInteger lowerBound, NSInteger upperBound) {
     //  NSString *theirs = [source.linebuffer debugString];
     //  assert([mine isEqual:theirs]);
 
-    [_primaryGrid copyDirtyFromGrid:source.primaryGrid didScroll:source.primaryGrid.haveScrolled];
+    BOOL changed = lineBufferDirty;
+    if ([_primaryGrid copyDirtyFromGrid:source.primaryGrid didScroll:source.primaryGrid.haveScrolled]) {
+        changed = YES;
+    }
     [source.primaryGrid markAllCharsDirty:NO updateTimestamps:NO];
 
     if (_altGrid && source.altGrid) {
-        [_altGrid copyDirtyFromGrid:source.altGrid didScroll:source.altGrid.haveScrolled];
+        if ([_altGrid copyDirtyFromGrid:source.altGrid didScroll:source.altGrid.haveScrolled]) {
+            changed = YES;
+        }
     } else {
+        if (_altGrid != source.altGrid) {
+            changed = YES;
+        }
         _altGrid = [source.altGrid copy];
     }
     [source.altGrid markAllCharsDirty:NO updateTimestamps:NO];
     if (!_terminalState || source.terminal.dirty) {
         source.terminal.dirty = NO;
         _terminalState = [source.terminalState copy];
+        changed = YES;
     }
 
     [self copySlowStuffFrom:source];
+    return changed;
 }
 
 - (instancetype)initWithState:(VT100ScreenMutableState *)source
@@ -640,7 +674,29 @@ static NSRange NSRangeFromBounds(NSInteger lowerBound, NSInteger upperBound) {
     return [self coordRangeForInterval:mark.entry.interval];
 }
 
+- (NSDictionary<NSString *, iTermRange *> *)blockMarkDictionaryOnLine:(long long)y {
+    const long long overflow = self.cumulativeScrollbackOverflow;
+    if (y < overflow) {
+        return nil;
+    }
+    const int start = y - overflow;
+
+    NSMutableDictionary<NSString *, iTermRange *> *blockMarks = nil;
+    for (iTermBlockMark *blockMark in [self objectsOnLine:start ofClass:[iTermBlockMark class]]) {
+        if (!blockMarks) {
+            blockMarks = [NSMutableDictionary dictionary];
+        }
+        blockMarks[blockMark.blockID] = [iTermRange rangeWithLocation:0 length:1];
+    }
+    return blockMarks;
+}
+
 - (iTermBlockMark *)blockMarkWithID:(NSString *)blockID {
+    if (!blockID) {
+        // A line in no block passes nil. -objectForKeyedSubscript: is declared
+        // nonnull and finds nothing for nil, so this returned nil below.
+        return nil;
+    }
     NSNumber *n = self.blockStartAbsLine[blockID];
     if (!n) {
         return nil;
@@ -787,6 +843,11 @@ static NSRange NSRangeFromBounds(NSInteger lowerBound, NSInteger upperBound) {
 
 // `buffer` must be width+1 cells large. The extra one holds the continuation mark.
 - (const screen_char_t *)getLineAtIndex:(int)theIndex withBuffer:(screen_char_t *)buffer {
+    const int numLinesInLineBuffer = [self.linebuffer numLinesWithWidth:self.currentGrid.size.width];
+    if (theIndex >= numLinesInLineBuffer) {
+        // NSMutableData always copies, so don't make one when the line comes from the grid.
+        return [self.currentGrid immutableScreenCharsAtLineNumber:theIndex - numLinesInLineBuffer];
+    }
     return [self getLineAtIndex:theIndex
                     destination:[NSMutableData dataWithBytesNoCopy:buffer
                                                             length:(self.currentGrid.size.width + 1) * sizeof(screen_char_t)
@@ -977,6 +1038,9 @@ static NSRange NSRangeFromBounds(NSInteger lowerBound, NSInteger upperBound) {
                 if (mark.firstLineOfCommand) {
                     DLog(@"Found mark %@ in line number range %@", mark,
                          VT100GridRangeDescription([self lineNumberRangeOfInterval:obj.entry.interval]));
+                    // Fill the cache directly: the mutable state's setter would queue an update for
+                    // the main thread, which does this same search itself and gets the cached value
+                    // at the next sync anyway.
                     _lastCommandMark = mark;
                     return mark;
                 }
@@ -1042,17 +1106,26 @@ static NSRange NSRangeFromBounds(NSInteger lowerBound, NSInteger upperBound) {
     return [extractor haveNonWhitespaceInFirstLineOfRange:VT100GridWindowedRangeMake(range, 0, 0)];
 }
 
+// Where `mark`'s output begins: the coordinate recorded at FTCS C, or failing that the line after
+// the mark. The mark covers only the prompt's first line, so the fallback can land on a later prompt
+// line or a command continuation line.
+- (VT100GridCoord)startOfOutputForCommandMark:(id<VT100ScreenMarkReading>)mark {
+    BOOL ok = NO;
+    const VT100GridCoord outputStart = VT100GridCoordFromAbsCoord(mark.outputStart, self.cumulativeScrollbackOverflow, &ok);
+    if (ok) {
+        return outputStart;
+    }
+    VT100GridCoord start = [self coordRangeForInterval:mark.entry.interval].end;
+    start.x = 0;
+    start.y++;
+    return start;
+}
+
 - (VT100GridCoordRange)rangeOfOutputForCommandMark:(id<VT100ScreenMarkReading>)mark {
     id<VT100ScreenMarkReading> nextScreenMark = [self nextNonDescendantPromptMarkAfter:mark];
     if (nextScreenMark) {
         VT100GridCoordRange range;
-        BOOL ok = NO;
-        range.start = VT100GridCoordFromAbsCoord(mark.outputStart, self.cumulativeScrollbackOverflow, &ok);
-        if (!ok) {
-            range.start = [self coordRangeForInterval:mark.entry.interval].end;
-            range.start.x = 0;
-            range.start.y++;
-        }
+        range.start = [self startOfOutputForCommandMark:mark];
         range.end = [self coordRangeForInterval:nextScreenMark.entry.interval].start;
         if (nextScreenMark.lineStyle) {
             DLog(@"Move end up one line for line-style mark at next prompt");
@@ -1068,12 +1141,21 @@ static NSRange NSRangeFromBounds(NSInteger lowerBound, NSInteger upperBound) {
 
     // Command must still be running with no subsequent prompt.
     VT100GridCoordRange range;
-    range.start = [self coordRangeForInterval:mark.entry.interval].end;
-    range.start.x = 0;
-    range.start.y++;
+    range.start = [self startOfOutputForCommandMark:mark];
     range.end.x = 0;
     range.end.y = self.numberOfLines - self.height + [self.currentGrid numberOfLinesUsed];
     return range;
+}
+
+- (VT100GridRange)lineRangeOfOutputForCoordRange:(VT100GridCoordRange)coordRange {
+    // The coord range is half-open. When it ends at column 0, which is where
+    // the next prompt begins, its last line holds none of the output. Output
+    // with no trailing newline shares that line with the prompt and is not
+    // counted, which matches what Copy Output selects.
+    const int location = MAX(0, coordRange.start.y);
+    const int endY = coordRange.end.x > 0 ? coordRange.end.y + 1 : coordRange.end.y;
+    const int length = MAX(0, endY - location);
+    return VT100GridRangeMake(location, length);
 }
 
 - (NSIndexSet *)foldsInRange:(VT100GridRange)gridRange {
@@ -1118,7 +1200,7 @@ static NSRange NSRangeFromBounds(NSInteger lowerBound, NSInteger upperBound) {
 - (id<VT100ScreenMarkReading>)penultimateCommandMark {
     int skip = 1;
     for (NSArray *objects in [self.intervalTree reverseEnumerator]) {
-        id<VT100ScreenMarkReading> mark = [objects objectPassingTest:^BOOL(id element, NSUInteger index, BOOL *stop) {
+        id<VT100ScreenMarkReading> mark = [objects it_objectPassingTest:^BOOL(id element, NSUInteger index, BOOL *stop) {
             if (![element conformsToProtocol:@protocol(VT100ScreenMarkReading)]) {
                 return NO;
             }
@@ -1146,7 +1228,7 @@ static NSRange NSRangeFromBounds(NSInteger lowerBound, NSInteger upperBound) {
         return nil;
     }
     for (NSArray *objects in [self.intervalTree reverseEnumeratorAt:pos]) {
-        id<VT100ScreenMarkReading> mark = [objects objectPassingTest:^BOOL(id element, NSUInteger index, BOOL *stop) {
+        id<VT100ScreenMarkReading> mark = [objects it_objectPassingTest:^BOOL(id element, NSUInteger index, BOOL *stop) {
             if (![element conformsToProtocol:@protocol(VT100ScreenMarkReading)]) {
                 return NO;
             }
@@ -1173,7 +1255,7 @@ static NSRange NSRangeFromBounds(NSInteger lowerBound, NSInteger upperBound) {
     const long long pos = MAX(0, predecessor.entry.interval.limit);
 
     for (NSArray *objects in [self.intervalTree forwardLocationEnumeratorAt:pos]) {
-        id<VT100ScreenMarkReading> mark = [objects objectPassingTest:^BOOL(id element, NSUInteger index, BOOL *stop) {
+        id<VT100ScreenMarkReading> mark = [objects it_objectPassingTest:^BOOL(id element, NSUInteger index, BOOL *stop) {
             if (![element conformsToProtocol:@protocol(VT100ScreenMarkReading)]) {
                 return NO;
             }
@@ -1226,7 +1308,7 @@ static NSRange NSRangeFromBounds(NSInteger lowerBound, NSInteger upperBound) {
     const long long pos = MAX(0, predecessor.entry.interval.limit);
 
     for (NSArray *objects in [self.intervalTree forwardLocationEnumeratorAt:pos]) {
-        id<VT100ScreenMarkReading> mark = [objects objectPassingTest:^BOOL(id element, NSUInteger index, BOOL *stop) {
+        id<VT100ScreenMarkReading> mark = [objects it_objectPassingTest:^BOOL(id element, NSUInteger index, BOOL *stop) {
             return [element conformsToProtocol:@protocol(VT100ScreenMarkReading)];
         }];
         if (mark) {
@@ -1243,7 +1325,7 @@ static NSRange NSRangeFromBounds(NSInteger lowerBound, NSInteger upperBound) {
     const long long pos = MAX(1, successor.entry.interval.location) - 1;
 
     for (NSArray *objects in [self.intervalTree reverseEnumeratorAt:pos]) {
-        id<VT100ScreenMarkReading> mark = [objects objectPassingTest:^BOOL(id element, NSUInteger index, BOOL *stop) {
+        id<VT100ScreenMarkReading> mark = [objects it_objectPassingTest:^BOOL(id element, NSUInteger index, BOOL *stop) {
             return [element conformsToProtocol:@protocol(VT100ScreenMarkReading)];
         }];
         if (mark) {
@@ -1305,6 +1387,14 @@ static NSRange NSRangeFromBounds(NSInteger lowerBound, NSInteger upperBound) {
     return [self commandInRange:range maxLines:50];
 }
 
+- (NSString *)currentCommandText {
+    const VT100GridCoordRange commandRange = self.commandRange;
+    if (commandRange.start.x < 0) {
+        return nil;
+    }
+    return [self commandInRange:commandRange];
+}
+
 - (NSString *)commandInRange:(VT100GridCoordRange)range maxLines:(int)maxLines {
     if (range.start.x == -1) {
         return nil;
@@ -1329,7 +1419,7 @@ static NSRange NSRangeFromBounds(NSInteger lowerBound, NSInteger upperBound) {
         command = [command substringToIndex:newline.location];
     }
 
-    return [command stringByTrimmingLeadingWhitespace];
+    return [command it_stringByTrimmingLeadingWhitespace];
 }
 
 - (id<IntervalTreeImmutableObject>)lastMarkMustBePrompt:(BOOL)wantPrompt class:(Class)theClass {
@@ -1736,6 +1826,16 @@ static NSRange NSRangeFromBounds(NSInteger lowerBound, NSInteger upperBound) {
 }
 
 - (void)gridDidResize {
+}
+
+- (iTermExternalAttribute *)gridDefaultExternalAttribute {
+    // Read-only state never fills cells.
+    return nil;
+}
+
+- (void)gridDidAppendImageCodes:(NSIndexSet *)codes toLineBuffer:(LineBuffer *)lineBuffer {
+    // Only the mutable state tracks images in history. A read-only grid appends to a line buffer
+    // only to build a temporary copy.
 }
 
 @end

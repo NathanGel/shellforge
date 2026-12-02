@@ -42,7 +42,6 @@
 #import "iTermToolbeltView.h"
 #import "iTermUserDefaults.h"
 #import "iTermWindowShortcutLabelTitlebarAccessoryViewController.h"
-#import "iTermWindowSizeView.h"
 
 const CGFloat iTermStandardButtonsViewHeight = 25;
 const CGFloat iTermStandardButtonsViewWidth = 69;
@@ -81,6 +80,11 @@ const CGFloat kDivisionViewHeight = 1;
 
 const NSInteger iTermRootTerminalViewWindowNumberLabelMargin = 6;
 const NSInteger iTermRootTerminalViewWindowNumberLabelWidth = 40;
+// Space required between a window number under the stoplight buttons and the
+// bottom of the tab bar.
+static const CGFloat iTermRootTerminalViewWindowNumberLabelBelowStoplightsMargin = 4;
+// Moves a window number under the stoplight buttons right to line up with them.
+static const CGFloat iTermRootTerminalViewWindowNumberLabelBelowStoplightsIndent = 7;
 // Deemphasizes the window number.
 static const CGFloat iTermRootTerminalViewWindowNumberLabelAlpha = 0.75;
 // Padding after the compact proxy icon when no window number follows it.
@@ -253,6 +257,10 @@ typedef struct {
     iTermImageView *_backgroundImage;
     iTermLayerBackedSolidColorView *_notchMask;
     iTermCompactProxyIconView *_compactProxyIconView;
+    // Views given flexible margins by -setIntendedAutoresizingMask:forView:,
+    // mapped
+    // to the mask they would have had otherwise.
+    NSMapTable<NSView *, NSNumber *> *_intendedAutoresizingMasks;
 }
 
 - (instancetype)initWithFrame:(NSRect)frameRect
@@ -262,6 +270,7 @@ typedef struct {
     self = [super initWithFrame:frameRect color:color];
     if (self) {
         _delegate = delegate;
+        _intendedAutoresizingMasks = [NSMapTable weakToStrongObjectsMapTable];
 
         self.autoresizesSubviews = YES;
         _leftTabBarPreferredWidth = round([iTermPreferences doubleForKey:kPreferenceKeyLeftTabBarWidth]);
@@ -276,7 +285,7 @@ typedef struct {
         // Create the tab view.
         self.tabView = [[PTYTabView alloc] initWithFrame:self.bounds];
         self.tabView.drawsBackground = NO;
-        _tabView.autoresizingMask = iTermMaskWithoutFixedMarginsOnFlexibleAxes(NSViewWidthSizable | NSViewHeightSizable);
+        [self setIntendedAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable forView:_tabView];
         _tabView.autoresizesSubviews = YES;
         _tabView.allowsTruncatedLabels = NO;
         _tabView.controlSize = NSControlSizeSmall;
@@ -386,7 +395,7 @@ typedef struct {
         _windowTitleLabel.alignment = NSTextAlignmentCenter;
         _windowTitleLabel.hidden = YES;
         // The label is centered with fixed insets.
-        _windowTitleLabel.autoresizingMask = iTermMaskWithoutFixedMarginsOnFlexibleAxes(NSViewMinYMargin | NSViewWidthSizable);
+        [self setIntendedAutoresizingMask:NSViewMinYMargin | NSViewWidthSizable forView:_windowTitleLabel];
         [self addSubview:_windowTitleLabel];
         
         _windowBorderView = [[iTermWindowBorderView alloc] initWithFrame:self.bounds];
@@ -477,7 +486,7 @@ typedef struct {
 - (void)mouseUp:(NSEvent *)event {
     if (!_windowTitleLabel.hidden && event.clickCount == 2) {
         const NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
-        const CGFloat titleBarHeight = _tabBarControl.height;
+        const CGFloat titleBarHeight = [self topStripHeight];
         NSRect rect = NSMakeRect(0, self.bounds.size.height - titleBarHeight, self.bounds.size.width, titleBarHeight);
         if (NSPointInRect(point, rect)) {
             [self.window it_titleBarDoubleClick];
@@ -622,7 +631,7 @@ typedef struct {
     const PSMTabPosition tabPosition = [iTermPreferences intForKey:kPreferenceKeyTabPosition];
     const CGFloat tabBarHeight = ((tabPosition == PSMTab_LeftTab || tabPosition == PSMTab_RightTab)
                                   ? iTermRootTerminalViewVerticalTabBarStripHeight
-                                  : _tabBarControl.height);
+                                  : [self topStripHeight]);
     const CGFloat baselineOffset = -font.descender;
     const CGFloat capHeight = font.capHeight;
     const CGFloat myHeight = self.frame.size.height;
@@ -636,11 +645,44 @@ typedef struct {
     return myHeight - tabBarHeight + (tabBarHeight - capHeight) / 2.0 - baselineOffset - shift;
 }
 
+// A top tab bar made tall by rich tab content has room for the window number
+// under the stoplight buttons. Putting it there lets the tabs start right
+// after the buttons instead of after the number too. Never with the stoplight
+// hotbox, which top tabs don't use: the number would have to leave the hotbox.
+- (BOOL)windowNumberIsBelowStoplightButtons {
+    if (![_delegate rootTerminalViewShowsRichTabContent] ||
+        [_delegate enableStoplightHotbox] ||
+        _tabBarControlOnLoan ||
+        [iTermPreferences intForKey:kPreferenceKeyTabPosition] != PSMTab_TopTab ||
+        ![self tabBarShouldBeVisible] ||
+        [_delegate rootTerminalViewShouldDrawWindowTitleInPlaceOfTabBar] ||
+        ![_delegate rootTerminalViewWindowNumberLabelShouldBeVisible]) {
+        return NO;
+    }
+    const NSRect frame = [self frameForWindowNumberLabelBelowStoplightButtons];
+    const CGFloat stripBottom = NSHeight(self.frame) - [self topStripHeight];
+    return NSMinY(frame) >= stripBottom + iTermRootTerminalViewWindowNumberLabelBelowStoplightsMargin;
+}
+
+- (NSRect)frameForWindowNumberLabelBelowStoplightButtons {
+    const NSRect buttons = [self frameForStandardWindowButtons];
+    const CGFloat height = ceil(_windowNumberLabel.fittingSize.height);
+    // The buttons view has its own padding below the buttons. Line the
+    // number's text up with the leftmost button.
+    return [self retinaRoundRect:NSMakeRect(NSMinX(buttons) + iTermRootTerminalViewWindowNumberLabelBelowStoplightsIndent,
+                                            NSMinY(buttons) - height,
+                                            iTermRootTerminalViewWindowNumberLabelWidth,
+                                            height)];
+}
+
 - (NSRect)frameForWindowNumberLabel {
     if (_tabBarControlOnLoan) {
         return NSZeroRect;
     }
     [_windowNumberLabel sizeToFit];
+    if ([self windowNumberIsBelowStoplightButtons]) {
+        return [self frameForWindowNumberLabelBelowStoplightButtons];
+    }
     const CGFloat windowNumberHeight = _windowNumberLabel.frame.size.height;
     const CGFloat x = ([self windowIdentityIsInRightTabBar]
                        ? [self leadingEdgeOfWindowIdentityInRightTabBar] + [self compactProxyIconWidthIncludingMargin]
@@ -708,7 +750,8 @@ typedef struct {
     }
     const CGFloat proxyIconWidth = [self compactProxyIconWidthIncludingMargin];
     const CGFloat afterProxyIcon =
-        ([self.delegate rootTerminalViewWindowNumberLabelShouldBeVisible]
+        (([self.delegate rootTerminalViewWindowNumberLabelShouldBeVisible] &&
+          ![self windowNumberIsBelowStoplightButtons])
          ? (iTermRootTerminalViewWindowNumberLabelMargin * 2 + iTermRootTerminalViewWindowNumberLabelWidth)
          : (proxyIconWidth > 0 ? iTermRootTerminalViewCompactProxyIconExtraPadding : 0));
     return stoplightButtonsWidth + proxyIconWidth + afterProxyIcon;
@@ -749,7 +792,14 @@ typedef struct {
         x = NSMaxX([self frameForStandardWindowButtons]) + proxyIconWidth + iTermRootTerminalViewWindowNumberLabelMargin;
     }
     if ([self.delegate rootTerminalViewWindowNumberLabelShouldBeVisible]) {
-        x += iTermRootTerminalViewWindowNumberLabelWidth + iTermWindowNameBesideTabsLeftMargin;
+        // Follow the number's text rather than its fixed-width box. The box keeps top tabs
+        // from shifting when the number changes, but the name takes nothing from the tabs
+        // here, and at the default width of a left tab bar the box's slack (and a margin on
+        // top of the two labels' own insets, which already separate them) left too little
+        // room for even a short title like “-zsh”.
+        const CGFloat windowNumberWidth = MIN(iTermRootTerminalViewWindowNumberLabelWidth,
+                                              ceil([_windowNumberLabel.cell cellSize].width));
+        x += windowNumberWidth;
     } else if (proxyIconWidth > 0) {
         x += iTermRootTerminalViewCompactProxyIconExtraPadding;
     }
@@ -933,7 +983,7 @@ typedef struct {
     if (_tabBarControlOnLoan) {
         return NSZeroRect;
     }
-    const CGFloat tabBarHeight = _tabBarControl.height;
+    const CGFloat tabBarHeight = [self topStripHeight];
     const CGFloat baselineOffset = -textField.font.descender;
     const CGFloat capHeight = textField.font.capHeight;
     const CGFloat myHeight = self.frame.size.height;
@@ -1161,8 +1211,18 @@ typedef struct {
     [super flagsChanged:event];
 }
 
+// The height of the strip at the top of the window: the tab bar, or the window
+// title drawn in place of a hidden tab bar. They can differ because rich tab
+// content makes the tab bar taller.
+- (CGFloat)topStripHeight {
+    if ([_delegate rootTerminalViewShouldDrawWindowTitleInPlaceOfTabBar]) {
+        return [_delegate rootTerminalViewHeightOfWindowTitleInPlaceOfTabBar:self];
+    }
+    return _tabBarControl.height;
+}
+
 - (NSRect)frameForTitleBackgroundView {
-    const CGFloat height = [_delegate rootTerminalViewHeightOfTabBar:self];
+    const CGFloat height = [self topStripHeight];
     // Shellforge: the title strip's background starts at the sidebar's column, so it does not show
     // through the floating panel.
     const CGFloat sidebarColumn = self.shellforgeColumnWidth;
@@ -1205,7 +1265,7 @@ typedef struct {
             [_delegate rootTerminalViewTabBarBackgroundColorIgnoringTabColor:NO];
         _titleBackgroundView.frame = self.frameForTitleBackgroundView;
         if (_titleBackgroundView.superview != self) {
-            [self insertSubview:_titleBackgroundView atIndex:1];
+            [self it_insertSubview:_titleBackgroundView atIndex:1];
         }
 
         // The Compact tab style's selected backgroundColor is clearColor on
@@ -1684,7 +1744,7 @@ static NSColor *iTermWindowBorderColorFromSetting(NSString *setting) {
                 theClass = _useMetal ? [iTermLayerBackedSolidColorView class] : [SolidColorView class];
             }
             _divisionView = [[theClass alloc] initWithFrame:divisionViewFrame];
-            _divisionView.autoresizingMask = iTermMaskWithoutFixedMarginsOnFlexibleAxes(NSViewWidthSizable | NSViewMinYMargin);
+            [self setIntendedAutoresizingMask:NSViewWidthSizable | NSViewMinYMargin forView:_divisionView];
             [self addSubview:_divisionView];
         }
         iTermPreferencesTabStyle preferredStyle = [iTermPreferences intForKey:kPreferenceKeyTabStyle];
@@ -2259,6 +2319,7 @@ static NSColor *iTermWindowBorderColorFromSetting(NSString *setting) {
 
     // Title in tab bar
     inputs.drawWindowTitleInPlaceOfTabBar = [self.delegate rootTerminalViewShouldDrawWindowTitleInPlaceOfTabBar];
+    inputs.windowTitleInPlaceOfTabBarHeight = [self.delegate rootTerminalViewHeightOfWindowTitleInPlaceOfTabBar:self];
 
     return inputs;
 }
@@ -2267,6 +2328,7 @@ static NSColor *iTermWindowBorderColorFromSetting(NSString *setting) {
     if (!_tabBarControlOnLoan) {
         self.tabBarControl.hidden = YES;
     }
+    [self.delegate rootTerminalViewDidLayOutHiddenTabBar];
     if ([self.delegate rootTerminalViewShouldDrawWindowTitleInPlaceOfTabBar]) {
         [self layoutSubviewsTopTabBarVisible:NO forWindow:thisWindow];
         return;
@@ -2370,12 +2432,12 @@ static NSColor *iTermWindowBorderColorFromSetting(NSString *setting) {
 
 - (void)setTabBarControlAutoresizingMask:(NSAutoresizingMaskOptions)mask {
     if (_tabBarBacking) {
-        _tabBarBacking.autoresizingMask = iTermMaskWithoutFixedMarginsOnFlexibleAxes(mask);
+        [self setIntendedAutoresizingMask:mask forView:_tabBarBacking];
         _tabBarControl.autoresizingMask = (NSViewWidthSizable | NSViewHeightSizable);
         return;
     }
 
-    _tabBarControl.autoresizingMask = iTermMaskWithoutFixedMarginsOnFlexibleAxes(mask);
+    [self setIntendedAutoresizingMask:mask forView:_tabBarControl];
 }
 
 - (void)layoutSubviewsWithVisibleLeftTabBarAndInlineToolbelt:(BOOL)showToolbeltInline forWindow:(NSWindow *)thisWindow {
@@ -2479,6 +2541,9 @@ static NSColor *iTermWindowBorderColorFromSetting(NSString *setting) {
 }
 
 - (void)layoutWindowPaneDecorations {
+    // Whether the window number fits under the stoplight buttons depends on
+    // its font, and the window name's width depends on that.
+    [self updateWindowNumberFont];
     // Must precede the tab bar insets, which reserve room for whatever this
     // leaves in the label.
     [self updateWindowNameBesideTabsText];
@@ -2488,8 +2553,6 @@ static NSColor *iTermWindowBorderColorFromSetting(NSString *setting) {
                                  subtitle:_windowTitleLabel.subtitle
                                      icon:_windowTitleLabel.windowIcon];
     }
-
-    [self updateWindowNumberFont];
 
     const BOOL enableStoplightHotbox = [self.delegate enableStoplightHotbox];
     const BOOL windowIdentityIsInRightTabBar = [self windowIdentityIsInRightTabBar];
@@ -2573,6 +2636,44 @@ static NSColor *iTermWindowBorderColorFromSetting(NSString *setting) {
     _windowNumberLabel.alphaValue = iTermRootTerminalViewWindowNumberLabelAlpha;
     [_windowNumberLabel sizeToFit];
     _windowNumberLabel.frame = [self frameForWindowNumberLabel];
+}
+
+// Gives view the mask without fixed margins on its flexible axes, and
+// remembers the intended mask for -resizeSubviewsWithOldSize:.
+- (void)setIntendedAutoresizingMask:(NSAutoresizingMaskOptions)mask forView:(NSView *)view {
+    if (!view) {
+        return;
+    }
+    view.autoresizingMask = iTermMaskWithoutFixedMarginsOnFlexibleAxes(mask);
+    [_intendedAutoresizingMasks setObject:@(mask) forKey:view];
+}
+
+- (void)resizeSubviewsWithOldSize:(NSSize)oldSize {
+    if (![self.delegate rootTerminalViewIsZooming]) {
+        [super resizeSubviewsWithOldSize:oldSize];
+        return;
+    }
+    // windowDidResize: does not lay this view out during a zoom, and an
+    // animated zoom posts no resize notification until its last frame. Until
+    // then only autoresizing positions our subviews, and the flexible margins
+    // that keep the masks from becoming size floors would scale the space
+    // around them (e.g., opening a growing gap between a top status bar and
+    // the tab view). Autoresize with the intended fixed-margin masks instead,
+    // and put the flexible ones back afterwards. The real layout pass runs
+    // when the zoom ends. Issue 13213.
+    NSMutableArray<NSView *> *views = [NSMutableArray array];
+    for (NSView *view in _intendedAutoresizingMasks.keyEnumerator) {
+        if (view.superview == self && !view.isHidden) {
+            [views addObject:view];
+        }
+    }
+    for (NSView *view in views) {
+        view.autoresizingMask = [[_intendedAutoresizingMasks objectForKey:view] unsignedIntegerValue];
+    }
+    [super resizeSubviewsWithOldSize:oldSize];
+    for (NSView *view in views) {
+        view.autoresizingMask = iTermMaskWithoutFixedMarginsOnFlexibleAxes(view.autoresizingMask);
+    }
 }
 
 - (void)layoutSubviews {
@@ -2759,16 +2860,16 @@ static NSColor *iTermWindowBorderColorFromSetting(NSString *setting) {
     return NSZeroRect;
 }
 
-- (NSAutoresizingMaskOptions)statusBarContainerAutoresizingMask {
+- (NSAutoresizingMaskOptions)statusBarContainerIntendedAutoresizingMask {
     switch ([iTermPreferences unsignedIntegerForKey:kPreferenceKeyStatusBarPosition]) {
         case iTermStatusBarPositionTop:
-            return iTermMaskWithoutFixedMarginsOnFlexibleAxes(NSViewWidthSizable | NSViewMinYMargin);
+            return NSViewWidthSizable | NSViewMinYMargin;
 
         case iTermStatusBarPositionBottom:
-            return iTermMaskWithoutFixedMarginsOnFlexibleAxes(NSViewWidthSizable | NSViewMaxYMargin);
+            return NSViewWidthSizable | NSViewMaxYMargin;
     }
 
-    return iTermMaskWithoutFixedMarginsOnFlexibleAxes(NSViewWidthSizable | NSViewMinYMargin);
+    return NSViewWidthSizable | NSViewMinYMargin;
 }
 
 - (void)updateDecorationHeightsForStatusBar:(iTermDecorationHeights *)decorationHeights {
@@ -2810,19 +2911,24 @@ static NSColor *iTermWindowBorderColorFromSetting(NSString *setting) {
             if (index == NSNotFound) {
                 [self addSubview:_statusBarContainer];
             } else {
-                [self insertSubview:_statusBarContainer atIndex:index];
+                [self it_insertSubview:_statusBarContainer atIndex:index];
             }
         }
         if (_statusBarViewController.view.superview == _statusBarContainer) {
             [_statusBarViewController.view removeFromSuperview];
         }
         if (statusBarViewController.view.superview != _statusBarContainer) {
-            [_statusBarContainer addSubview:statusBarViewController.view];
+            // There is no view controller when no status bar is shown. -addSubview:
+            // is declared nonnull and does nothing with nil.
+            NSView *statusBarView = statusBarViewController.view;
+            if (statusBarView) {
+                [_statusBarContainer addSubview:statusBarView];
+            }
             statusBarViewController.view.autoresizingMask = (NSViewWidthSizable | NSViewHeightSizable);
             statusBarViewController.view.frame = _statusBarContainer.bounds;
         }
     }
-    _statusBarContainer.autoresizingMask = [self statusBarContainerAutoresizingMask];
+    [self setIntendedAutoresizingMask:[self statusBarContainerIntendedAutoresizingMask] forView:_statusBarContainer];
     _statusBarContainer.hidden = (statusBarViewController == nil);
     _statusBarViewController = statusBarViewController;
     _statusBarContainer.frame = statusBarFrame;
@@ -2845,19 +2951,24 @@ static NSColor *iTermWindowBorderColorFromSetting(NSString *setting) {
             if (index == NSNotFound) {
                 [self addSubview:_statusBarContainer];
             } else {
-                [self insertSubview:_statusBarContainer atIndex:index];
+                [self it_insertSubview:_statusBarContainer atIndex:index];
             }
         }
         if (_statusBarViewController.view.superview == _statusBarContainer) {
             [_statusBarViewController.view removeFromSuperview];
         }
         if (statusBarViewController.view.superview != _statusBarContainer) {
-            [_statusBarContainer addSubview:statusBarViewController.view];
+            // There is no view controller when no status bar is shown. -addSubview:
+            // is declared nonnull and does nothing with nil.
+            NSView *statusBarView = statusBarViewController.view;
+            if (statusBarView) {
+                [_statusBarContainer addSubview:statusBarView];
+            }
             statusBarViewController.view.autoresizingMask = (NSViewWidthSizable | NSViewHeightSizable);
             statusBarViewController.view.frame = _statusBarContainer.bounds;
         }
     }
-    _statusBarContainer.autoresizingMask = [self statusBarContainerAutoresizingMask];
+    [self setIntendedAutoresizingMask:[self statusBarContainerIntendedAutoresizingMask] forView:_statusBarContainer];
     _statusBarContainer.hidden = (statusBarViewController == nil);
     _statusBarViewController = statusBarViewController;
     _statusBarContainer.frame = statusBarFrame;
@@ -2901,6 +3012,10 @@ static NSColor *iTermWindowBorderColorFromSetting(NSString *setting) {
     if ([_delegate respondsToSelector:@selector(iTermTabBarDidUpdateProgressBars)]) {
         [_delegate iTermTabBarDidUpdateProgressBars];
     }
+}
+
+- (CGFloat)iTermTabBarMinimumRichContentTabHeightForStyle:(id<PSMTabStyle>)style {
+    return [_delegate iTermTabBarMinimumRichContentTabHeightForStyle:style];
 }
 
 - (BOOL)iTermTabBarShouldHideBacking {
@@ -2978,13 +3093,13 @@ static NSColor *iTermWindowBorderColorFromSetting(NSString *setting) {
 
 - (void)concealStoplightHotbox {
     iTermCompactProxyIconView *proxyIcon = [self proxyIconBesideStoplightButtons];
-    [NSView animateWithDuration:0.25
-                     animations:^{
+    [NSView it_animateWithDuration:0.25
+                        animations:^{
                          self->_stoplightHotbox.animator.alphaValue = 0;
                          self->_standardWindowButtonsView.animator.alphaValue = 0;
                          proxyIcon.animator.alphaValue = 0;
                      }
-                     completion:^(BOOL finished) {
+                        completion:^(BOOL finished) {
                          if (!finished) {
                              return;
                          }
@@ -3203,13 +3318,13 @@ static NSColor *iTermWindowBorderColorFromSetting(NSString *setting) {
     [self resetStoplightHotboxSlide];
     [_stoplightHotbox setNeedsDisplay:YES];
     iTermCompactProxyIconView *proxyIcon = [self proxyIconBesideStoplightButtons];
-    [NSView animateWithDuration:0.25
-                     animations:^{
+    [NSView it_animateWithDuration:0.25
+                        animations:^{
                          self->_stoplightHotbox.animator.alphaValue = 1;
                          self->_standardWindowButtonsView.animator.alphaValue = 1;
                          proxyIcon.animator.alphaValue = 1;
                      }
-                     completion:nil];
+                        completion:nil];
     return YES;
 }
 

@@ -89,21 +89,27 @@
     NSArray<NSString *> *keys = @[ @"AIModelEditor.AutomaticNoKeyLocal",
                                    @"AIModelEditor.AutomaticNoKeyUnrecognizedHost",
                                    @"AIModelEditor.AutomaticNoKey" ];
-    for (NSString *language in @[ @"de", @"ja", @"pt-BR", @"ru", @"zh-Hans" ]) {
+    for (NSString *language in @[ @"ca", @"cs", @"da", @"de", @"el", @"en-AU", @"en-CA", @"en-GB", @"en-IN", @"es", @"es-419", @"en-PH", @"es-US", @"fi", @"fr", @"fr-CA", @"hi", @"hr", @"hu", @"id", @"it", @"ja", @"ms", @"nb", @"nl", @"pl", @"pt-BR", @"pt-PT", @"ro", @"ru", @"sk", @"sl", @"sv", @"th", @"tr", @"uk", @"vi", @"yue-Hans", @"zh-HK", @"zh-Hans", @"zh-Hant" ]) {
         NSString *path = [[NSBundle mainBundle] pathForResource:@"Localizable"
                                                          ofType:@"strings"
                                                     inDirectory:nil
                                                 forLocalization:language];
         NSDictionary<NSString *, NSString *> *strings = [NSDictionary dictionaryWithContentsOfFile:path];
         for (NSString *key in keys) {
-            XCTAssertNotNil(strings[key], @"%@ %@", language, key);
-            id<ManualAIModelEditorCredentialPopupForTesting> editor = [self newLocalEditor];
-            NSPopUpButton *popup = [self popupOf:editor];
-            const CGFloat rowEnd = NSMaxX([self keyFieldOf:editor].frame);
-            popup.selectedItem.title = strings[key] ?: @"";
-            [popup synchronizeTitleAndSelectedItem];
-            [editor sizeCredentialPopupToFit];
-            [self assertPopupFitsIn:editor rowEnd:rowEnd label:language];
+            // Each editor is freed before the next is made. Without the pool
+            // all 123 editors and their controls stayed alive until the test
+            // ended, and building each new one slowed as the runtime's weak
+            // reference and notification tables grew: most of the test's time.
+            @autoreleasepool {
+                XCTAssertNotNil(strings[key], @"%@ %@", language, key);
+                id<ManualAIModelEditorCredentialPopupForTesting> editor = [self newLocalEditor];
+                NSPopUpButton *popup = [self popupOf:editor];
+                const CGFloat rowEnd = NSMaxX([self keyFieldOf:editor].frame);
+                popup.selectedItem.title = strings[key] ?: @"";
+                [popup synchronizeTitleAndSelectedItem];
+                [editor sizeCredentialPopupToFit];
+                [self assertPopupFitsIn:editor rowEnd:rowEnd label:language];
+            }
         }
     }
 }

@@ -10,11 +10,8 @@
 #import "CPParser+Cache.h"
 #import "DebugLogging.h"
 #import "iTermExpressionParser+Private.h"
-#import "iTermGrammarProcessor.h"
 #import "iTerm2SharedARC-Swift.h"
 #import "iTermSwiftyStringParser.h"
-#import "iTermSwiftyStringRecognizer.h"
-#import "iTermTruncatedQuotedRecognizer.h"
 #import "NSArray+iTerm.h"
 #import "NSDictionary+iTerm.h"
 #import "NSObject+iTerm.h"
@@ -599,12 +596,15 @@
     if (prefix.length == 0) {
         // Zero-prefix suggest. This is a special case to avoid an annoying shift-reduce conflict
         // and because I expect it will need fancier ranking.
-        return [self pathsAndFunctionSuggestionsWithPrefix:@"" legalPaths:[_pathSource(@"") allObjects]];
+        // The suggestion methods give nil when the path source gives no paths;
+        // this method is declared nonnull, so make that an empty array.
+        return [self pathsAndFunctionSuggestionsWithPrefix:@"" legalPaths:[_pathSource(@"") allObjects]] ?: @[];
     }
     _prefix = prefix;
     CPTokenStream *tokenStream = [_tokenizer tokenise:prefix];
     id result = [_parser parse:tokenStream];
-    return [self parsedResult:result forString:prefix];
+    // nil when the parser produces no suggestions for the prefix.
+    return [self parsedResult:result forString:prefix] ?: @[];
 }
 
 - (NSArray<NSString *> *)parsedResult:(id)result forString:(NSString *)prefix {
@@ -660,7 +660,7 @@
     if (![lastArg isEqual:@","]) {
         NSDictionary *argDict = lastArg;
         if (argDict[@"colon"]) {
-            NSString *nextArgumentName = [[self argumentNamesForFunction:function] objectPassingTest:^BOOL(NSString *element, NSUInteger index, BOOL *stop) {
+            NSString *nextArgumentName = [[self argumentNamesForFunction:function] it_objectPassingTest:^BOOL(NSString *element, NSUInteger index, BOOL *stop) {
                 return ![usedParameterNames containsObject:[element stringByAppendingString:@":"]];
             }];
             NSArray *suggestions = [self suggestedExpressions:argDict[@"expression"]

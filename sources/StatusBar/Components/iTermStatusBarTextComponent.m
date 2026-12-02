@@ -81,17 +81,19 @@ NS_ASSUME_NONNULL_BEGIN
     return [[self longestStringValue] length] == 0;
 }
 
-- (NSColor *)textColor {
+- (nullable NSColor *)textColor {
     NSDictionary *knobValues = self.configuration[iTermStatusBarComponentConfigurationKeyKnobValues];
     return [knobValues[iTermStatusBarSharedTextColorKey] colorValue] ?: ([self defaultTextColor] ?: [self.delegate statusBarComponentDefaultTextColor]);
 }
 
-- (NSColor *)backgroundColor {
+- (nullable NSColor *)backgroundColor {
     NSDictionary *knobValues = self.configuration[iTermStatusBarComponentConfigurationKeyKnobValues];
     return [knobValues[iTermStatusBarSharedBackgroundColorKey] colorValue] ?: [super statusBarBackgroundColor];
 }
 
-- (BOOL)shouldUpdateValue:(NSString *)proposed inField:(NSTextField *)textField {
+// textField is nil until the text field is made: initialization updates it
+// before anything asks for -textField.
+- (BOOL)shouldUpdateValue:(NSString *)proposed inField:(nullable NSTextField *)textField {
     const BOOL textFieldHasString = textField.stringValue.length > 0;
     const BOOL iHaveString = proposed.length > 0;
 
@@ -111,7 +113,7 @@ NS_ASSUME_NONNULL_BEGIN
     return NO;
 }
 
-- (BOOL)setValueInField:(NSTextField *)textField compressed:(BOOL)compressed {
+- (BOOL)setValueInField:(nullable NSTextField *)textField compressed:(BOOL)compressed {
     textField.textColor = self.textColor;
 
     NSString *proposed;
@@ -232,7 +234,7 @@ NS_ASSUME_NONNULL_BEGIN
     return [self textColor];
 }
 
-- (NSColor *)statusBarBackgroundColor {
+- (nullable NSColor *)statusBarBackgroundColor {
     return [self backgroundColor];
 }
 

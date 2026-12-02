@@ -31,6 +31,7 @@ static NSString *const iTermUserDefaultsKeyClaudeCodeHooksInstalled = @"NoSyncCl
 static NSString *const iTermUserDefaultsKeyClaudeCodeTriggersInstalled = @"ClaudeCodeTriggersInstalled";
 static NSString *const iTermUserDefaultsKeyClaudeCodeConfigDirPath = @"NoSyncClaudeCodeConfigDirPath";
 static NSString *const iTermUserDefaultsKeyClaudeCodeIntegrationCompleted = @"NoSyncClaudeCodeIntegrationCompleted";
+static NSString *const iTermUserDefaultsKeyClaudeCodeBrowserNavigationOffered = @"NoSyncClaudeCodeBrowserNavigationOffered";
 static NSString *const iTermUserDefaultsKeyShowSessionStatusInTabSubtitle = @"ShowSessionStatusInTabSubtitle";
 NSString *const iTermShowSessionStatusInTabSubtitleDidChange = @"iTermShowSessionStatusInTabSubtitleDidChange";
 NSString *const iTermUserDefaultsDidMigrateKeysNotification = @"iTermUserDefaultsDidMigrateKeysNotification";
@@ -56,6 +57,7 @@ static NSString *const iTermUserDefaultsKeyClaudeCodeReviewSystemPromptCommandBa
 static NSString *const iTermUserDefaultsKeyClaudeCodeReviewSettingsCommandBackfilled = @"NoSyncClaudeCodeReviewSettingsCommandBackfilled";
 static NSString *const iTermUserDefaultsKeyClaudeCodeAutoSendClippingsBackfilled = @"NoSyncClaudeCodeAutoSendClippingsBackfilled";
 static NSString *const iTermUserDefaultsKeyClaudeCodeAutoRequestReviewBackfilled = @"NoSyncClaudeCodeAutoRequestReviewBackfilled";
+static NSString *const iTermUserDefaultsKeyClaudeCodeReviewModelSelectorBackfilled = @"NoSyncClaudeCodeReviewModelSelectorBackfilled";
 static NSString *const iTermUserDefaultsKeySuppressPhysicalKeyBindingSuggestion = @"NoSyncSuppressPhysicalKeyBindingSuggestion";
 static NSString *const iTermUserDefaultsKeyAIModelCatalogUpdateConsent = @"NoSyncAIModelCatalogUpdateConsent";
 static NSString *const iTermUserDefaultsKeyAutoProvideConsent = @"NoSyncAutoProvideConsent";
@@ -74,6 +76,20 @@ static NSString *const iTermUserDefaultsKeyHaveShownMacOS13RequirementNotice = @
 
 + (NSString *)userVisibleSuiteName {
     return [gCustomSuiteName isEqualToString:@"Shellforge"] ? nil : gCustomSuiteName;
+}
+
++ (NSString *)customSuiteDirectoryName {
+    return [self directoryNameForSuiteName:gCustomSuiteName];
+}
+
++ (NSString *)directoryNameForSuiteName:(NSString *)suiteName {
+    if (!suiteName) {
+        return nil;
+    }
+    if ([suiteName caseInsensitiveCompare:@"iterm2"] == NSOrderedSame) {
+        return [suiteName stringByAppendingString:@".suite"];
+    }
+    return suiteName;
 }
 
 static NSArray *iTermUserDefaultsGetTypedArray(NSUserDefaults *userDefaults, Class objectClass, NSString *key) {
@@ -304,6 +320,15 @@ static NSUserDefaults *iTermPrivateUserDefaults(void) {
     }
 }
 
++ (BOOL)claudeCodeBrowserNavigationOffered {
+    return [self.userDefaults boolForKey:iTermUserDefaultsKeyClaudeCodeBrowserNavigationOffered];
+}
+
++ (void)setClaudeCodeBrowserNavigationOffered:(BOOL)offered {
+    [self.userDefaults setBool:offered
+                        forKey:iTermUserDefaultsKeyClaudeCodeBrowserNavigationOffered];
+}
+
 + (BOOL)claudeCodeIntegrationCompleted {
     return [self.userDefaults boolForKey:iTermUserDefaultsKeyClaudeCodeIntegrationCompleted];
 }
@@ -513,6 +538,15 @@ static NSUserDefaults *iTermPrivateUserDefaults(void) {
 + (void)setClaudeCodeAutoRequestReviewBackfilled:(BOOL)value {
     [self.userDefaults setBool:value
                         forKey:iTermUserDefaultsKeyClaudeCodeAutoRequestReviewBackfilled];
+}
+
++ (BOOL)claudeCodeReviewModelSelectorBackfilled {
+    return [self.userDefaults boolForKey:iTermUserDefaultsKeyClaudeCodeReviewModelSelectorBackfilled];
+}
+
++ (void)setClaudeCodeReviewModelSelectorBackfilled:(BOOL)value {
+    [self.userDefaults setBool:value
+                        forKey:iTermUserDefaultsKeyClaudeCodeReviewModelSelectorBackfilled];
 }
 
 + (iTermAIModelCatalogUpdateConsent)aiModelCatalogUpdateConsent {

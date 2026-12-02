@@ -61,6 +61,10 @@ typedef struct {
     /// Whether to draw window title in place of tab bar
     BOOL drawWindowTitleInPlaceOfTabBar;
 
+    /// Height of the window title drawn in place of the tab bar. It can be
+    /// less than tabBarHeight, which leaves room for rich tab content.
+    CGFloat windowTitleInPlaceOfTabBarHeight;
+
     /// Shellforge: width of the sidebar column at the window's left edge, or 0 for none.
     CGFloat leftPanelWidth;
 

@@ -9,6 +9,7 @@
 #import "VT100ScreenState.h"
 #import "VT100ScreenDelegate.h"
 
+@protocol CapturedOutputReading;
 @protocol VT100ScreenConfiguration;
 @class iTermByteBudget;
 @class iTermEchoProbe;
@@ -59,6 +60,11 @@ NS_ASSUME_NONNULL_BEGIN
 // of one of those is stale and is dropped (see PTYSession).
 @property (nonatomic) NSInteger progressGeneration;
 @property (nullable, nonatomic, strong) VT100InlineImageHelper *inlineImageHelper;
+// Codes of the inline images that may have a cell in history. History never changes, so such an
+// image can't have been drawn over and must not be released while its mark lives. It may hold
+// codes no longer in history (a line popped back onto the screen), which only keeps an image
+// longer; it never lacks one that is, except for history loaded by session restoration.
+@property (nonatomic, readonly) NSIndexSet *imageCodesInHistory;
 @property (nonatomic, strong, readwrite) iTermOrderEnforcer *setWorkingDirectoryOrderEnforcer;
 @property (atomic, weak, nullable) id<VT100ScreenSideEffectPerforming> sideEffectPerformer;
 @property (nonatomic, readonly) iTermTokenExecutor *tokenExecutor;
@@ -176,6 +182,16 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)backTab:(int)n;
 - (void)advanceCursorPastLastColumn;
 
+// After a character is printed in the last column, the cursor is held one past the right edge so
+// that the next printed character wraps. Delete Character, Insert Character and Erase Character
+// act on the last column in that state and cancel the pending wrap, as xterm does. This moves the
+// cursor back onto the last column and returns YES. When `respectingMargins` is YES and left and
+// right margins are in use with the last column outside them, it leaves the cursor and the
+// pending wrap alone and returns NO, because Delete Character and Insert Character do nothing
+// outside the margins. It also returns NO for a grid with no columns. With no wrap pending it
+// changes nothing and returns YES.
+- (BOOL)cancelPendingWrapRespectingMargins:(BOOL)respectingMargins;
+
 #pragma mark Alternate Screen
 
 - (void)showAltBuffer;
@@ -205,18 +221,20 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)appendScreenChars:(const screen_char_t *)line
                       length:(int)length
-      externalAttributeIndex:(id<iTermExternalAttributeIndexReading>)externalAttributeIndex
+      externalAttributeIndex:(nullable id<iTermExternalAttributeIndexReading>)externalAttributeIndex
              continuation:(screen_char_t)continuation
-                 rtlFound:(BOOL)rtlFound;
+                 rtlFound:(BOOL)rtlFound
+               imageFound:(BOOL)imageFound;
 
 // Like appendScreenChars: but handles DWL/DHL source data: sets the
 // lineAttribute on the current grid line and strips DWL_SPACERs before
 // appending so the append code can re-expand correctly.
 - (void)appendScreenChars:(const screen_char_t *)line
                    length:(int)length
-   externalAttributeIndex:(id<iTermExternalAttributeIndexReading>)externalAttributeIndex
+   externalAttributeIndex:(nullable id<iTermExternalAttributeIndexReading>)externalAttributeIndex
              continuation:(screen_char_t)continuation
                  rtlFound:(BOOL)rtlFound
+               imageFound:(BOOL)imageFound
             lineAttribute:(iTermLineAttribute)lineAttribute;
 
 - (void)appendBannerMessage:(NSString *)message;
@@ -246,10 +264,13 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)moveScreenContentToBottom;
 - (void)removeLastLine;
 
+// fillAttribute is what an attribute-erased cell gets: the grid's
+// -externalAttributeForFillChar: for defaultChar (normally nil).
 void VT100ScreenEraseCell(screen_char_t *sct,
                           iTermExternalAttribute * _Nullable * _Nonnull eaOut,
                           BOOL eraseAttributes,
-                          const screen_char_t *defaultChar);
+                          const screen_char_t *defaultChar,
+                          iTermExternalAttribute * _Nullable fillAttribute);
 
 #pragma mark Bell
 
@@ -353,6 +374,11 @@ void VT100ScreenEraseCell(screen_char_t *sct,
                                               aid:(NSString * _Nullable)aid;
 - (void)didUpdatePromptLocation;
 - (void)incrementClearCountForCommandMark:(id<VT100ScreenMarkReading>)screenMarkDoppelganger;
+
+// `mark` is a progenitor. `capturedOutput` is the main-thread copy of one of its captured outputs.
+- (void)setState:(BOOL)state
+ofCapturedOutput:(id<CapturedOutputReading>)capturedOutput
+          inMark:(id<VT100ScreenMarkReading>)mark;
 - (void)pauseAtNextPrompt:(nullable void (^)(void))paused;
 
 #pragma mark Command
@@ -383,6 +409,9 @@ void VT100ScreenEraseCell(screen_char_t *sct,
 - (void)commandDidEnd;
 - (BOOL)commandDidEndAtAbsCoord:(VT100GridAbsCoord)coord;
 - (void)commandDidEndWithRange:(VT100GridCoordRange)range;
+// Drops the last prompt mark's excluded subranges (e.g., a right prompt) whose cells no longer
+// hold the text they held when recorded, as commandDidEndWithRange: does when the command ends.
+- (void)dropStaleExcludedSubrangesOfLastPromptMark;
 - (void)commandWasAborted;
 - (void)assignCurrentCommandEndDate;
 - (void)didInferEndOfCommand;
@@ -408,6 +437,8 @@ void VT100ScreenEraseCell(screen_char_t *sct,
 // tests.
 + (BOOL)consumeOSC7DisabledWarning;
 + (void)resetOSC7DisabledWarningForTesting;
+// Testing only. The queue this state mutates on.
+- (dispatch_queue_t)queueForTesting;
 
 #pragma mark Remote Host
 
@@ -430,6 +461,9 @@ void VT100ScreenEraseCell(screen_char_t *sct,
 #pragma mark - Folding
 
 - (BOOL)removeFoldsInRange:(NSRange)absRange;
+
+// Folds the lines in `range` of absolute lines, leaving the first as the placeholder.
+- (void)foldAbsLineRange:(NSRange)range;
 
 - (void)replaceRange:(VT100GridAbsCoordRange)range
             withLine:(ScreenCharArray *)line
@@ -551,10 +585,10 @@ basedAtAbsoluteLineNumber:(long long)absoluteLineNumber
 //      through -removeObjectFromIntervalTree: / -removeObjectsFromIntervalTree:
 //      (scrollback clear, prompt-marks-below, removeInaccessibleIntervalTreeObjects,
 //      etc.).
-//   3. Two paths use -[mutableIntervalTree removeObject:] directly and
-//      thereby bypass the will/did hooks: -commandWasAborted (legacy abort)
-//      and -abortSpecificAidMark: (close-by-aid abort). Both call
-//      -pruneAidRegistry explicitly because their removals are permanent.
+//   3. Two paths use -[mutableIntervalTree removeObject:] directly:
+//      -commandWasAborted (legacy abort) and -abortSpecificAidMark:
+//      (close-by-aid abort). Both call -willRemoveScreenMarksFromIntervalTree:
+//      first, since their removals are permanent, and -pruneAidRegistry after.
 //
 // Patterns that temporarily remove + re-add a mark (replaceMark:,
 // changeHeightOfMark:, reallyReplaceRange:, intervalTree's internal
@@ -607,6 +641,10 @@ lengthExcludingInBandSignaling:(int)lengthExcludingInBandSignaling
 // This is the only safe way to modify the color map. Call it from the mutation thread.
 - (void)mutateColorMap:(void (^)(iTermColorMap *colorMap))block;
 - (void)darknessDidChange;
+
+// The report darknessDidChange would send, or nil if the terminal has not
+// asked for unsolicited dark mode reports (DEC mode 2031).
+- (nullable NSData *)unsolicitedDarkModeReport;
 
 #pragma mark - Cross-Thread Sync
 

@@ -7,6 +7,7 @@
 
 #import "iTermMetalPerFrameState.h"
 #import "iTermCursor.h"
+#import "iTermHDRText.h"
 #import "iTermMalloc.h"
 
 #import "DebugLogging.h"
@@ -97,7 +98,7 @@ typedef struct {
     BOOL image;
 } iTermBackgroundColorKey;
 
-static vector_float4 VectorForColor(NSColor *colorInUnknownSpace, NSColorSpace *colorSpace) {
+static vector_float4 VectorForColor(NSColor * _Nullable colorInUnknownSpace, NSColorSpace *colorSpace) {
     NSColor *color = [colorInUnknownSpace colorUsingColorSpace:colorSpace];
     return (vector_float4) { color.redComponent, color.greenComponent, color.blueComponent, color.alphaComponent };
 }
@@ -122,6 +123,11 @@ typedef struct {
     BOOL _cursorBlinking;
     iTermMetalCursorInfo *_cursorInfo;
     NSTimeInterval _timeSinceCursorMoved;
+
+    // HDR text: linear brightness multiplier for this frame's text (1 = off) and
+    // the display's potential EDR headroom, which caps it.
+    float _hdrTextGain;
+    float _hdrTextHeadroom;
 
     // Geometry
     CGRect _documentVisibleRect;
@@ -152,6 +158,7 @@ typedef struct {
     NSEdgeInsets _extraMargins;
     BOOL _haveOffscreenCommandLine;
     NSArray<iTermKittyImageDraw *> *_kittyImageDraws;
+    iTermKittyPlaceholderDrawIndex *_kittyPlaceholderDrawIndex;
 
     VT100GridRange _linesToSuppressDrawing;
     CGFloat _pointsOnBottomToSuppressDrawing;
@@ -161,6 +168,7 @@ typedef struct {
 
 @implementation iTermMetalPerFrameState {
     CGContextRef _metalContext;
+    // For DECDWL and DECDHL glyphs. NULL unless this frame has a double-width row.
     CGContextRef _metalContextDoubleWidth;
     // Nil unless the row-output cache is enabled. Persists across frames (owned by
     // the glue), so on a hit we can skip rebuilding an unchanged row.
@@ -176,7 +184,6 @@ typedef struct {
                           screen:(VT100Screen *)screen
                             glue:(id<iTermMetalPerFrameStateDelegate>)glue
                          context:(CGContextRef)context
-              doubleWidthContext:(CGContextRef)doubleWidthContext
          attributedStringBuilder:(iTermAttributedStringBuilder *)attributedStringBuilder
                   rowOutputCache:(nullable iTermRowOutputCache *)rowOutputCache {
     assert([NSThread isMainThread]);
@@ -189,15 +196,26 @@ typedef struct {
         _rows = [NSMutableArray array];
         _startTime = [NSDate timeIntervalSinceReferenceDate];
         _metalContext = CGContextRetain(context);
-        if (doubleWidthContext) {
-            _metalContextDoubleWidth = CGContextRetain(doubleWidthContext);
-        }
         _attributedStringBuilder = attributedStringBuilder;
         [textView performBlockWithFlickerFixerGrid:^{
             [self loadAllWithTextView:textView screen:screen glue:glue];
         }];
+        if ([self hasDoubleWidthRow]) {
+            // The glue keeps the context across frames. Retain it because the glue may replace it
+            // while this frame is still drawing.
+            _metalContextDoubleWidth = CGContextRetain([glue metalPerFrameStateDoubleWidthContext]);
+        }
     }
     return self;
+}
+
+- (BOOL)hasDoubleWidthRow {
+    for (iTermMetalPerFrameStateRow *row in _rows) {
+        if (iTermLineAttributeIsDoubleWidth(row->_screenCharLine.metadata.lineAttribute)) {
+            return YES;
+        }
+    }
+    return NO;
 }
 
 - (void)dealloc {
@@ -240,6 +258,7 @@ typedef struct {
     [textView smearCursorIfNeededWithDrawingHelper:drawingHelper];
 
     [self loadCursorInfoWithDrawingHelper:drawingHelper textView:textView];
+    [self loadHDRTextWithDrawingHelper:drawingHelper textView:textView];
     [self loadBackgroundImageWithGlue:glue];
     [self loadMarkedTextWithDrawingHelper:drawingHelper];
     [self loadIndicatorsFromTextView:textView drawingHelper:drawingHelper];
@@ -251,6 +270,9 @@ typedef struct {
 
 - (void)loadImagesFromTextView:(PTYTextView *)textView {
     _kittyImageDraws = [textView.dataSource.kittyImageDraws copy];
+    if (_kittyImageDraws.count) {
+        _kittyPlaceholderDrawIndex = [[iTermKittyPlaceholderDrawIndex alloc] initWithDraws:_kittyImageDraws];
+    }
     DLog(@"loadImagesFromTextView: loaded %lu kitty image draws", (unsigned long)_kittyImageDraws.count);
     for (iTermKittyImageDraw *draw in _kittyImageDraws) {
         DLog(@"  draw: %@", draw);
@@ -350,6 +372,22 @@ typedef struct {
     return [_configuration->_colorMap fastProcessedBackgroundColorForBackgroundColor:unprocessedBackgroundColor];
 
 }
+// Decide whether this frame's text is drawn as HDR. Only the focused pane (the
+// active session in the key window, the same test the cursor uses to decide
+// between a filled and a hollow box) is boosted, so switching tabs, panes, or
+// apps moves the glow with focus.
+- (void)loadHDRTextWithDrawingHelper:(iTermTextDrawingHelper *)drawingHelper
+                            textView:(PTYTextView *)textView {
+    const CGFloat potentialEDR = textView.window.screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
+    const BOOL focused = (_configuration->_isInKeyWindow && _configuration->_textViewIsActiveSession);
+    _hdrTextHeadroom = MAX(1.0, potentialEDR);
+    _hdrTextGain = iTermHDRTextGain(drawingHelper.hdrTextBrightness,
+                                    drawingHelper.hdrTextEnabled,
+                                    focused,
+                                    [drawingHelper defaultBackgroundColor],
+                                    potentialEDR);
+}
+
 - (void)loadCursorInfoWithDrawingHelper:(iTermTextDrawingHelper *)drawingHelper
                                textView:(PTYTextView *)textView {
     const CGFloat potentialEDR = textView.window.screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
@@ -357,6 +395,7 @@ typedef struct {
     const int offset = _visibleRange.start.y - _numberOfScrollbackLines;
     _cursorInfo = [[iTermMetalCursorInfo alloc] init];
     _cursorInfo.fadeAlpha = 1.0;
+    _cursorInfo.slideAnimationInProgress = textView.slideAnimationInProgress;
     // Decide the HDR-cursor treatment once, where the profile hint, headroom, and
     // background are all known, so the cursor renderer and the bold path agree.
     // Uses the default background (like the legacy renderer) as the dark test.
@@ -385,6 +424,7 @@ typedef struct {
     const CGPoint pointOffset = [textView metalCursorAnimationPixelOffset];
     _cursorInfo.pixelOffset = CGPointMake(pointOffset.x * _configuration->_scale,
                                           pointOffset.y * _configuration->_scale);
+    _cursorInfo.columnOffset = _configuration->_cellSize.width > 0 ? pointOffset.x / _configuration->_cellSize.width : 0;
 
     // For smooth blink the cursor is considered visible whenever it would be
     // drawn ignoring the blinked-out phase, and the blink is conveyed by
@@ -489,6 +529,12 @@ typedef struct {
                                                              components[1],
                                                              components[2],
                                                              components[3]);
+                } else if (drawingHelper.useSmartCursorColor && _cursorInfo.useHDRWhite) {
+                    // Smart cursor color is suppressed for the HDR cursor, which
+                    // is forced to a full-white block (we are focused here, so
+                    // hdrCursorForcesWhiteForType:focused: holds). Black gives the
+                    // contrast the user asked for. The legacy path does the same.
+                    _cursorInfo.textColor = simd_make_float4(0, 0, 0, 1);
                 } else {
                     if (_configuration->_renderInputs.reverseVideo) {
                         _cursorInfo.textColor = [_configuration->_colorMap fastColorForKey:kColorMapForeground];
@@ -838,7 +884,7 @@ ambiguousIsDoubleWidth:(BOOL)ambiguousIsDoubleWidth
     return _configuration->_cursorGuideColor && _configuration->_cursorGuideEnabled;
 }
 
-- (NSColor *)cursorGuideColor {
+- (nullable NSColor *)cursorGuideColor {
     return _configuration->_cursorGuideColor;
 }
 
@@ -858,7 +904,7 @@ ambiguousIsDoubleWidth:(BOOL)ambiguousIsDoubleWidth
     return _badgeDestinationRect;
 }
 
-- (NSImage *)badgeImage {
+- (nullable NSImage *)badgeImage {
     return _badgeImage;
 }
 
@@ -1004,7 +1050,17 @@ ambiguousIsDoubleWidth:(BOOL)ambiguousIsDoubleWidth
 }
 
 // Private queue
-- (iTermImageWrapper *)metalBackgroundImageGetMode:(nullable iTermBackgroundImageMode *)mode {
+- (float)metalDriverHDRTextGain {
+    return _hdrTextGain;
+}
+
+// Private queue
+- (float)metalDriverHDRTextHeadroom {
+    return _hdrTextHeadroom;
+}
+
+// Private queue
+- (nullable iTermImageWrapper *)metalBackgroundImageGetMode:(nullable iTermBackgroundImageMode *)mode {
     if (mode) {
         *mode = _configuration->_backgroundImageMode;
     }
@@ -1014,7 +1070,7 @@ ambiguousIsDoubleWidth:(BOOL)ambiguousIsDoubleWidth
 NS_INLINE void iTermGlyphKeySetVisualPosition(iTermCachedGlyphKeysBuffer *buf,
                                               int gk,
                                               int logicalIndex,
-                                              const int *bidiLUT,
+                                              const int * _Nullable bidiLUT,
                                               int bidiLUTLength) {
     iTermCachedGlyphKeysBufferEnsureSize(buf, gk);
     if (bidiLUT && logicalIndex < bidiLUTLength) {
@@ -1027,7 +1083,7 @@ NS_INLINE void iTermGlyphKeySetVisualPosition(iTermCachedGlyphKeysBuffer *buf,
 NS_INLINE int iTermGlyphKeyEmitPlaceholder(iTermCachedGlyphKeysBuffer *buf,
                                            int i,
                                            int logicalIndex,
-                                           const int *bidiLUT,
+                                           const int * _Nullable bidiLUT,
                                            int bidiLUTLength) {
     iTermCachedGlyphKeysBufferEnsureSize(buf, i);
     buf->buffer[i].type = iTermMetalGlyphTypeRegular;
@@ -1045,7 +1101,7 @@ NS_INLINE int iTermGlyphKeyEmitRegular(iTermCachedGlyphKeysBuffer *buf,
                                        const screen_char_t *line,
                                        BOOL isBoxDrawingCharacter,
                                        BOOL thinStrokes,
-                                       const int *bidiLUT,
+                                       const int * _Nullable bidiLUT,
                                        int bidiLUTLength,
                                        iTermBidiDisplayInfo * _Nullable bidiInfo,
                                        iTermLineAttribute lineAttribute,
@@ -1237,6 +1293,9 @@ NS_INLINE int iTermGlyphKeyEmitDecomposedFromNSAttributedString(iTermCachedGlyph
     NSFont *attributedFont = attributes[NSFontAttributeName];
     const int attributedFontID = iTermMetalFontIDFromAttributes(attributes);
 
+    // Shared by every session's per-frame state. A lookup reorders the cache by recency, so this
+    // relies on all per-frame state being built on the one Metal queue (see ENABLE_PRIVATE_QUEUE in
+    // iTermMetalDriver), which also keeps an eviction from freeing a line another session is using.
     static iTermLRUDictionary<iTermAttributedStringProxy *, id> *cache;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -1357,7 +1416,7 @@ NS_INLINE void iTermGlyphKeyEmitImage(const screen_char_t *const line,
                                       iTermExternalAttribute *ea,
                                       iTermKittyUnicodePlaceholderState *kittyPlaceholderStatePtr,
                                       NSMutableArray<iTermKittyImageRun *> *kittyImageRuns,
-                                      NSArray<iTermKittyImageDraw *> *kittyImageDraws,
+                                      iTermKittyPlaceholderDrawIndex *kittyPlaceholderDrawIndex,
                                       int *previousImageCodePtr,
                                       VT100GridCoord *previousImageCoordPtr,
                                       NSMutableArray<iTermMetalImageRun *> *imageRuns) {
@@ -1366,26 +1425,14 @@ NS_INLINE void iTermGlyphKeyEmitImage(const screen_char_t *const line,
         if (iTermDecodeKittyUnicodePlaceholder(&line[logicalIndex], ea, kittyPlaceholderStatePtr, &info)) {
             DLog(@"Metal: decoded virtual placeholder at logicalIndex=%d row=%d: imageID=%u (0x%x) placementID=%u sourceRow=%d sourceCol=%d runLength=%d",
                  logicalIndex, row, info.imageID, info.imageID, info.placementID, info.row, info.column, info.runLength);
-            if (info.runLength > 1) {
-                kittyImageRuns.lastObject.length += 1;
-                DLog(@"Metal: extending existing run, new length=%d", (int)kittyImageRuns.lastObject.length);
-            } else {
-                iTermKittyImageDraw *draw = iTermFindKittyImageDrawForVirtualPlaceholder(kittyImageDraws,
-                                                                                         info.placementID,
-                                                                                         info.imageID);
-                if (draw) {
-                    DLog(@"Metal: found draw for virtual placeholder: %@", draw);
-                    iTermKittyImageRun *run =
-                    [[iTermKittyImageRun alloc] initWithDraw:draw
-                                                 sourceCoord:VT100GridCoordMake(info.column,
-                                                                                info.row)
-                                                   destCoord:VT100GridCoordMake(logicalIndex, row)
-                                                      length:1];
-                    [kittyImageRuns addObject:run];
-                } else {
-                    DLog(@"Metal: NO DRAW FOUND for virtual placeholder imageID=%u (0x%x) placementID=%u",
-                         info.imageID, info.imageID, info.placementID);
-                }
+            iTermKittyImageDraw *draw = [kittyPlaceholderDrawIndex drawForImageID:info.imageID
+                                                                      placementID:info.placementID];
+            const VT100GridCoord source = VT100GridCoordMake(info.column, info.row);
+            const VT100GridCoord dest = VT100GridCoordMake(logicalIndex, row);
+            if (draw && ![kittyImageRuns.lastObject extendWithDraw:draw sourceCoord:source destCoord:dest]) {
+                [kittyImageRuns addObject:[[iTermKittyImageRun alloc] initWithDraw:draw
+                                                                       sourceCoord:source
+                                                                         destCoord:dest]];
             }
         } else {
             DLog(@"Metal: failed to decode virtual placeholder at logicalIndex=%d row=%d", logicalIndex, row);
@@ -1397,6 +1444,14 @@ NS_INLINE void iTermGlyphKeyEmitImage(const screen_char_t *const line,
             imageRuns.lastObject.length = imageRuns.lastObject.length + 1;
             previousImageCoordPtr->x++;
         } else {
+            DLog(@"Metal: new image run at logicalIndex=%d row=%d: code=%d pos=(%d,%d); previous run code=%d expected next pos=(%d,%d)",
+                 logicalIndex, row,
+                 (int)line[logicalIndex].code,
+                 (int)line[logicalIndex].foregroundColor,
+                 (int)line[logicalIndex].backgroundColor,
+                 *previousImageCodePtr,
+                 (previousImageCoordPtr->x + 1) & 0xff,
+                 previousImageCoordPtr->y);
             *previousImageCodePtr = line[logicalIndex].code;
             iTermMetalImageRun *run = [[iTermMetalImageRun alloc] init];
             *previousImageCoordPtr = GetPositionOfImageInChar(line[logicalIndex]);
@@ -1541,7 +1596,7 @@ static void iTermInitializeColorKey(BOOL findMatch,
                                     BOOL isBlockCharacter,
                                     vector_float4 bgColor,
                                     const screen_char_t *characterPointer,
-                                    iTermExternalAttribute *ea,
+                                    iTermExternalAttribute * _Nullable ea,
                                     BOOL darkMode,
                                     iTermTextColorKey *currentColorKey) {
     currentColorKey->isMatch = findMatch;
@@ -1591,8 +1646,8 @@ static BOOL iTermMetalSetUnderline(iTermMetalPerFrameState *self,
                                    const iTermTextColorKey *currentColorKey,
                                    int logicalIndex,
                                    int visualX,
-                                   iTermURL *url,
-                                   iTermExternalAttribute *ea,
+                                   iTermURL * _Nullable url,
+                                   iTermExternalAttribute * _Nullable ea,
                                    iTermMetalGlyphAttributes *attributes) {
     if (annotated || inUnderlinedRange) {
         attributes[visualX].underlineStyle = iTermMetalGlyphAttributesUnderlineSingle;
@@ -1647,17 +1702,16 @@ static int iTermEmitGlyphsAndSetAttributes(iTermMetalPerFrameState *self,
                                            const screen_char_t *const line,
                                            int row,
                                            int width,
-                                           NSArray<id<iTermAttributedString>> *attributedStrings,
+                                           NSArray<id<iTermAttributedString>> * _Nullable attributedStrings,
                                            CTVector(CGFloat) positions,
-                                           iTermBidiDisplayInfo *bidiInfo,
+                                           iTermBidiDisplayInfo * _Nullable bidiInfo,
                                            NSIndexSet *selectedIndexes,
-                                           NSIndexSet *annotatedIndexes,
-                                           NSData *findMatches,
+                                           NSIndexSet * _Nullable annotatedIndexes,
+                                           NSData * _Nullable findMatches,
                                            NSRange underlinedRange,
-                                           iTermExternalAttributeIndex *eaIndex,
+                                           iTermExternalAttributeIndex * _Nullable eaIndex,
                                            iTermMetalPerFrameStateConfiguration *_configuration,
                                            NSMutableArray<iTermKittyImageRun *> *kittyImageRuns,
-                                           NSArray<iTermKittyImageDraw *> *kittyImageDraws,
                                            NSMutableArray<iTermMetalImageRun *> *imageRuns,
                                            iTermLineAttribute lineAttribute,
                                            // out parameters:
@@ -1695,7 +1749,7 @@ static int iTermEmitGlyphsAndSetAttributes(iTermMetalPerFrameState *self,
     BOOL haveEmittedAttributedString = NO;
     NSCharacterSet *blockCharacterSet = [iTermBoxDrawingBezierCurveFactory blockDrawingCharacters];
     int previousImageCode = -1;
-    VT100GridCoord previousImageCoord;
+    VT100GridCoord previousImageCoord = VT100GridCoordMake(-1, -1);
     int lastDrawableGlyph = -1;
 
     iTermKittyUnicodePlaceholderState kittyPlaceholderState;
@@ -1783,7 +1837,7 @@ static int iTermEmitGlyphsAndSetAttributes(iTermMetalPerFrameState *self,
                                               line[logicalIndex].code > 127 &&
                                               [boxCharacterSet characterIsMember:line[logicalIndex].code]) ||
                                              (line[logicalIndex].complexChar &&
-                                              [boxCharacterSet longCharacterIsMember:[complexString firstCharacter]])));
+                                              [boxCharacterSet longCharacterIsMember:[complexString it_firstCharacter]])));
         const BOOL isBlockCharacter = (characterIsDrawable &&
                                        !line[logicalIndex].complexChar &&
                                        line[logicalIndex].code > 127 &&
@@ -1840,7 +1894,7 @@ static int iTermEmitGlyphsAndSetAttributes(iTermMetalPerFrameState *self,
                                    ea,
                                    &kittyPlaceholderState,
                                    kittyImageRuns,
-                                   kittyImageDraws,
+                                   self->_kittyPlaceholderDrawIndex,
                                    &previousImageCode,
                                    &previousImageCoord,
                                    imageRuns);
@@ -1899,7 +1953,7 @@ static int iTermEmitGlyphsAndSetAttributes(iTermMetalPerFrameState *self,
       lineStyleMarkRightInset:(out nonnull int *)lineStyleMarkRightInsetPtr
                           row:(int)row
                         width:(int)width
-                     bidiInfo:(iTermBidiDisplayInfo *)bidiInfo
+                     bidiInfo:(nullable iTermBidiDisplayInfo *)bidiInfo
                drawableGlyphs:(int *)drawableGlyphsPtr
                          date:(out NSDate **)datePtr
                belongsToBlock:(out BOOL *)belongsToBlockPtr
@@ -2100,7 +2154,6 @@ static int iTermEmitGlyphsAndSetAttributes(iTermMetalPerFrameState *self,
                                                         eaIndex,
                                                         _configuration,
                                                         kittyImageRuns,
-                                                        _kittyImageDraws,
                                                         imageRuns,
                                                         rowLineAttribute,
                                                         &buf,
@@ -2139,9 +2192,10 @@ static int iTermEmitGlyphsAndSetAttributes(iTermMetalPerFrameState *self,
     }
 }
 
-// Tweaks the text color for the cell that has a box cursor. This is a per-frame
-// effect (it depends on the cursor position and fade animation, not the row's
-// content), so it is applied after both a cache hit and a fresh build.
+// Tweaks the text color for the cell(s) under a box cursor. This is a
+// per-frame effect (it depends on the cursor position and fade animation,
+// not the row's content), so it is applied after both a cache hit and a
+// fresh build.
 - (void)applyBoxCursorTextColorTweakForRow:(int)row
                                      width:(int)width
                                 attributes:(iTermMetalGlyphAttributes *)attributes {
@@ -2166,19 +2220,40 @@ static int iTermEmitGlyphsAndSetAttributes(iTermMetalPerFrameState *self,
                                              faint:NO
                                       isBackground:NO];
     }
-    if (_cursorInfo.coord.x < width) {
-        cursorTextColor.w = 1;
-        const CGFloat fade = _cursorInfo.fadeAlpha;
-        if (fade >= 1.0) {
-            attributes[_cursorInfo.coord.x].foregroundColor = cursorTextColor;
-        } else {
-            // Smooth blink: crossfade the glyph from its normal color toward
-            // the cursor text color as the cursor fades in, so it matches the
-            // box fill being composited at the same alpha underneath.
-            vector_float4 normal = attributes[_cursorInfo.coord.x].foregroundColor;
-            normal.w = 1;
-            attributes[_cursorInfo.coord.x].foregroundColor = simd_mix(normal, cursorTextColor, simd_make_float4(fade, fade, fade, fade));
+    cursorTextColor.w = 1;
+
+    // During a smooth slide the box only partially covers one or two adjacent
+    // columns, so crossfade each covered column's foreground toward
+    // cursorTextColor in proportion to its coverage (scaled by the smooth
+    // blink fade). At rest this is coord.x with full coverage, which reduces
+    // to a flat assignment. The driver crossfades the backgrounds to match.
+    //
+    // Each covered column's normal color is also recorded. The text renderer
+    // draws glyphs in these columns in their normal color and recolors only
+    // the pixels inside the cursor box, so a glyph that extends past its cell
+    // (like a ligature) takes the cursor color only inside the box. The
+    // attributes still get the crossfaded color because underlines and
+    // antialiasing backgrounds use it. Issue 13203.
+    const CGFloat fade = _cursorInfo.fadeAlpha;
+    __block CGFloat bestCoverage = 0;
+    __block vector_float4 boxNormalTextColor = cursorTextColor;
+    [_cursorInfo enumerateBoxCoverageInRowOfWidth:width block:^(int x, CGFloat coverage) {
+        const CGFloat t = coverage * fade;
+        vector_float4 normal = attributes[x].foregroundColor;
+        normal.w = 1;
+        [self->_cursorInfo recordNormalTextColor:normal forColumn:x];
+        if (coverage > bestCoverage) {
+            bestCoverage = coverage;
+            boxNormalTextColor = normal;
         }
+        attributes[x].foregroundColor = simd_mix(normal, cursorTextColor, simd_make_float4(t, t, t, t));
+    }];
+    if (bestCoverage > 0) {
+        // Inside the box, text is crossfaded only by the blink fade. While
+        // sliding over columns with different colors, the most-covered
+        // column's normal color stands in for all of them.
+        _cursorInfo.boxTextColor = simd_mix(boxNormalTextColor, cursorTextColor, simd_make_float4(fade, fade, fade, fade));
+        _cursorInfo.recolorsText = YES;
     }
 }
 
@@ -2420,10 +2495,7 @@ static int iTermEmitGlyphsAndSetAttributes(iTermMetalPerFrameState *self,
     [iTermCharacterSourceAttributes characterSourceAttributesWithThinStrokes:glyphKey->thinStrokes
                                                                         bold:bold
                                                                       italic:italic];
-    CGContextRef ctx = _metalContext;
-    if (isDoubleWidth && _metalContextDoubleWidth) {
-        ctx = _metalContextDoubleWidth;
-    }
+    CGContextRef ctx = (isDoubleWidth && _metalContextDoubleWidth) ? _metalContextDoubleWidth : _metalContext;
     iTermCharacterSource *characterSource =
     [[iTermCharacterSource alloc] initWithFontID:glyphKey->payload.decomposed.fontID
                                         fakeBold:glyphKey->payload.decomposed.fakeBold
@@ -2487,10 +2559,7 @@ static int iTermEmitGlyphsAndSetAttributes(iTermMetalPerFrameState *self,
             string = [string stringByAppendingString:successorString];
         }
     }
-    CGContextRef ctx = _metalContext;
-    if (isDoubleWidth && _metalContextDoubleWidth) {
-        ctx = _metalContextDoubleWidth;
-    }
+    CGContextRef ctx = (isDoubleWidth && _metalContextDoubleWidth) ? _metalContextDoubleWidth : _metalContext;
     iTermCharacterSource *characterSource =
     [[iTermCharacterSource alloc] initWithCharacter:string
                                          descriptor:descriptor
@@ -2597,7 +2666,7 @@ static int iTermEmitGlyphsAndSetAttributes(iTermMetalPerFrameState *self,
                       _relativeFrame.size.height);
 }
 
-- (NSArray<iTermKittyImageDraw *> *)kittyImageDraws {
+- (nullable NSArray<iTermKittyImageDraw *> *)kittyImageDraws {
     return _kittyImageDraws;
 }
 
@@ -2635,7 +2704,7 @@ static int iTermEmitGlyphsAndSetAttributes(iTermMetalPerFrameState *self,
 #pragma mark - Color
 
 - (vector_float4)textColorForCharacter:(const screen_char_t *const)c
-                     externalAttribute:(iTermExternalAttribute *)ea
+                     externalAttribute:(nullable iTermExternalAttribute *)ea
                                   line:(int)line
                        backgroundColor:(vector_float4)unprocessedBackgroundColor
                               selected:(BOOL)selected
@@ -2724,7 +2793,7 @@ static int iTermEmitGlyphsAndSetAttributes(iTermMetalPerFrameState *self,
     return result;
 }
 
-- (NSColor *)backgroundColorForCursor {
+- (nullable NSColor *)backgroundColorForCursor {
     NSColor *color;
     if (_configuration->_renderInputs.reverseVideo) {
         color = [[_configuration->_colorMap colorForKey:kColorMapCursorText] colorWithAlphaComponent:1.0];

@@ -80,6 +80,8 @@ private final class RecordingSemanticHistoryController: iTermSemanticHistoryCont
     var launchedAppArg: String?
     var defaultAppIsEditor = false
     var bundleIdForDefaultApp: String?
+    var launchedTaskPath: String?
+    var requestedAppBundleIdentifiers: [String] = []
 
     override var fileManager: FileManager! {
         return fakeFileManager
@@ -88,6 +90,7 @@ private final class RecordingSemanticHistoryController: iTermSemanticHistoryCont
     override func launchTask(withPath path: String!,
                              arguments: [Any]!,
                              completion: (() -> Void)!) {
+        launchedTaskPath = path
         scriptArguments = arguments as? [String]
         completion?()
     }
@@ -119,6 +122,13 @@ private final class RecordingSemanticHistoryController: iTermSemanticHistoryCont
 
     override func absolutePathForAppBundle(withIdentifier bundleId: String!) -> String! {
         return "/Applications/" + (bundleId ?? "")
+    }
+
+    // Never consults NSWorkspace, so the result does not depend on which apps
+    // are installed on the machine running the tests.
+    override func applicationBundle(withIdentifier bundleIdentifier: String!) -> Bundle! {
+        requestedAppBundleIdentifiers.append(bundleIdentifier ?? "")
+        return Bundle.main
     }
 
     // Never consults NSWorkspace, so the result does not depend on which apps
@@ -304,15 +314,6 @@ final class SemanticHistoryControllerTests: XCTestCase, iTermObject, iTermSemant
 
     // MARK: - Get Full Path
 
-    func testGetFullPathFailsOnNil() {
-        let result = controller.cleanedUpPath(fromPath: nil,
-                                              suffix: nil,
-                                              workingDirectory: "/",
-                                              extractedLineNumber: nil,
-                                              columnNumber: nil)
-        XCTAssertNil(result)
-    }
-
     func testGetFullPathFailsOnEmpty() {
         let result = controller.cleanedUpPath(fromPath: "",
                                               suffix: nil,
@@ -393,6 +394,36 @@ final class SemanticHistoryControllerTests: XCTestCase, iTermObject, iTermSemant
 
     func testGetFullPathStripsTrailingColon() {
         assertStripsTrailingPunctuation(":")
+    }
+
+    // Full-width CJK punctuation is part of the URL/filename character set, so it stays attached
+    // to the path unless it is explicitly trimmed.
+    func testGetFullPathStripsTrailingIdeographicFullStop() {
+        assertStripsTrailingPunctuation("。")
+    }
+
+    func testGetFullPathStripsTrailingFullWidthComma() {
+        assertStripsTrailingPunctuation("，")
+    }
+
+    func testGetFullPathStripsTrailingFullWidthCloseParen() {
+        assertStripsTrailingPunctuation("）")
+    }
+
+    func testGetFullPathStripsFullWidthCloseParenFollowedByFullStop() {
+        controller.fakeFileManager.files.insert(filename)
+        let cleaned = cleanedUpPath(filename + "）。", workingDirectory: workingDirectory)
+        XCTAssertEqual(cleaned.path, filename)
+        XCTAssertNil(cleaned.lineNumber)
+    }
+
+    func testGetFullPathStripsFullWidthBrackets() {
+        assertStripsDelimiters(open: "（", close: "）")
+        assertStripsDelimiters(open: "【", close: "】")
+        assertStripsDelimiters(open: "《", close: "》")
+        assertStripsDelimiters(open: "「", close: "」")
+        assertStripsDelimiters(open: "『", close: "』")
+        assertStripsDelimiters(open: "“", close: "”")
     }
 
     func testGetFullPathExtractsLineNumber() {
@@ -670,6 +701,59 @@ final class SemanticHistoryControllerTests: XCTestCase, iTermObject, iTermSemant
         XCTAssertEqual(controller.openedURL,
                        editorURL(scheme: "mvim", path: existingFile, lineNumber: "12"))
         XCTAssertEqual(controller.openedEditor, macVimIdentifier)
+    }
+
+    func testOpenPathOpensTextFileInDefaultAppWithLineNumberWhenBundleIdCaseDiffers() {
+        controller.prefs = [actionKey: bestEditorAction]
+        controller.fakeFileManager.files.insert(existingFile)
+        controller.bundleIdForDefaultApp = macVimIdentifier.uppercased()
+        let opened = cleanAndOpen(existingFile + ":12",
+                                  substitutions: standardSubstitutions(workingDirectory: "/"))
+        XCTAssertTrue(opened)
+        XCTAssertEqual(controller.openedURL,
+                       editorURL(scheme: "mvim", path: existingFile, lineNumber: "12"))
+        XCTAssertEqual(controller.openedEditor, macVimIdentifier)
+    }
+
+    // Zed's real bundle ID is dev.zed.Zed, but kZedAppIdentifier is dev.zed.zed.
+    func testOpenPathOpensTextFileInDefaultAppWithLineNumberWhenDefaultAppIsZed() {
+        controller.prefs = [actionKey: bestEditorAction]
+        controller.fakeFileManager.files.insert(existingFile)
+        controller.bundleIdForDefaultApp = "dev.zed.Zed"
+        let opened = cleanAndOpen(existingFile + ":12:3",
+                                  substitutions: standardSubstitutions(workingDirectory: "/"))
+        XCTAssertTrue(opened)
+        XCTAssertEqual(controller.requestedAppBundleIdentifiers, [kZedAppIdentifier])
+        XCTAssertEqual(controller.launchedTaskPath,
+                       Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/cli").path)
+        XCTAssertEqual(controller.scriptArguments, [existingFile + ":12:3"])
+        XCTAssertNil(controller.openedFile)
+    }
+
+    func testOpenPathFallsBackToPlainOpenWhenDefaultAppIsNotAnEditor() {
+        controller.prefs = [actionKey: bestEditorAction]
+        controller.fakeFileManager.files.insert(existingFile)
+        controller.bundleIdForDefaultApp = "com.apple.Preview"
+        let opened = cleanAndOpen(existingFile + ":12",
+                                  substitutions: standardSubstitutions(workingDirectory: "/"))
+        XCTAssertTrue(opened)
+        XCTAssertEqual(controller.openedFile, existingFile)
+        XCTAssertNil(controller.openedURL)
+        XCTAssertNil(controller.scriptArguments)
+    }
+
+    func testEditorIdentifierForBundleIdIgnoresCase() {
+        XCTAssertEqual(iTermSemanticHistoryPrefsController.editorIdentifier(forBundleId: "dev.zed.Zed"),
+                       kZedAppIdentifier)
+        XCTAssertEqual(iTermSemanticHistoryPrefsController.editorIdentifier(forBundleId: macVimIdentifier),
+                       macVimIdentifier)
+        XCTAssertNil(iTermSemanticHistoryPrefsController.editorIdentifier(forBundleId: "com.apple.Preview"))
+        XCTAssertNil(iTermSemanticHistoryPrefsController.editorIdentifier(forBundleId: nil))
+    }
+
+    func testBundleIdIsEditorIgnoresCase() {
+        XCTAssertTrue(iTermSemanticHistoryPrefsController.bundleIdIsEditor("dev.zed.Zed"))
+        XCTAssertFalse(iTermSemanticHistoryPrefsController.bundleIdIsEditor("com.apple.Preview"))
     }
 
     func testOpenPathOpensTextFileInEditorWithLineNumberWhenEditorIsDefaultApp() {
@@ -1067,6 +1151,50 @@ final class SemanticHistoryControllerTests: XCTestCase, iTermObject, iTermSemant
                                        workingDirectory: searchDirectory,
                                        trimWhitespace: false)
         XCTAssertNil(found.path)
+    }
+
+    // A full-width period after a file name is part of the filename character set, but it is not
+    // part of the file name. The clickable range must not include it, or clicking the path fails.
+    func testPathOfExistingFileExcludesFullWidthPunctuation() {
+        addFile("报告.md", in: searchDirectory)
+        let found = pathOfExistingFile(prefix: "\(searchDirectory)/报告",
+                                       suffix: ".md。",
+                                       workingDirectory: searchDirectory,
+                                       trimWhitespace: false)
+        XCTAssertEqual(found.path, "\(searchDirectory)/报告.md")
+        XCTAssertEqual(found.prefixChars, "\(searchDirectory)/报告".count)
+        XCTAssertEqual(found.suffixChars, ".md".count)
+    }
+
+    // When the candidate is wrapped in delimiters that are not split characters, the cleaner
+    // removes the delimiters before trimming punctuation. The finder must not then cut the
+    // closing delimiter off the returned path, or the path no longer cleans up to the file.
+    private func assertBracketedPathWithPunctuationStillOpens(open: String, close: String, punctuation: String,
+                                                              file: StaticString = #filePath, line: UInt = #line) {
+        addFile("foo.txt", in: searchDirectory)
+        let prefix = "\(open)fo"
+        let suffix = "o.txt\(punctuation)\(close)"
+        let found = pathOfExistingFile(prefix: prefix,
+                                       suffix: suffix,
+                                       workingDirectory: searchDirectory,
+                                       trimWhitespace: false)
+        XCTAssertEqual(found.path, prefix + suffix, file: file, line: line)
+        XCTAssertEqual(found.prefixChars, prefix.count, file: file, line: line)
+        XCTAssertEqual(found.suffixChars, suffix.count, file: file, line: line)
+        let reopened = cleanedUpPath(found.path, workingDirectory: searchDirectory)
+        XCTAssertEqual(reopened.path, "\(searchDirectory)/foo.txt", file: file, line: line)
+    }
+
+    func testPathOfExistingFileKeepsFullWidthBracketsAroundPathWithTrailingPunctuation() {
+        assertBracketedPathWithPunctuationStillOpens(open: "「", close: "」", punctuation: "。")
+    }
+
+    func testPathOfExistingFileKeepsSquareBracketsAroundPathWithTrailingPeriod() {
+        assertBracketedPathWithPunctuationStillOpens(open: "[", close: "]", punctuation: ".")
+    }
+
+    func testPathOfExistingFileKeepsCurlyQuotesAroundPathWithTrailingPeriod() {
+        assertBracketedPathWithPunctuationStillOpens(open: "“", close: "”", punctuation: ".")
     }
 
     // Regression test for issue 4927

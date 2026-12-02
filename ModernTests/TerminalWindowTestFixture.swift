@@ -30,16 +30,22 @@ final class TerminalWindowTestFixture {
     /// `engageLayoutEngine`, which defaults to the ITERM2_ENGAGE_LAYOUT_ENGINE
     /// environment variable, the window's layout engine is engaged, and
     /// closing the window fails the test if the engine enforces a minimum size
-    /// or had to break constraints.
+    /// or had to break constraints. `profile`, which defaults to the default
+    /// profile, is used for the window and for every session the fixture
+    /// makes unless a method is given another. `windowProfile`, if given, is
+    /// the window's instead, and may be empty, as when a window is made for a
+    /// revived session.
     init(windowType: iTermWindowType = .WINDOW_TYPE_NORMAL,
-         engageLayoutEngine: Bool = LayoutEngineTestSupport.engageInEveryFixtureWindow) {
-        guard let profile = ProfileModel.sharedInstance().defaultBookmark(),
+         engageLayoutEngine: Bool = LayoutEngineTestSupport.engageInEveryFixtureWindow,
+         profile customProfile: [AnyHashable: Any]? = nil,
+         windowProfile: [AnyHashable: Any]? = nil) {
+        guard let profile = customProfile ?? ProfileModel.sharedInstance().defaultBookmark(),
               let terminal = PseudoTerminal(smartLayout: false,
                                             windowType: windowType,
                                             savedWindowType: windowType,
                                             percentage: iTermPercentage(width: 0, height: 0),
                                             screen: -1,
-                                            profile: profile) else {
+                                            profile: windowProfile ?? profile) else {
             it_fatalError("Could not create a terminal window")
         }
         self.profile = profile
@@ -121,7 +127,9 @@ final class TerminalWindowTestFixture {
         return session
     }
 
-    /// Adds a floating session to the current tab with the given frame in the tab's container.
+    /// Adds a floating session to the current tab with the given frame in the tab's container,
+    /// outline included. The float gets the largest grid that fits in it, keeping its top left.
+    /// The active session is unchanged.
     @discardableResult
     func addFloat(frame: NSRect) -> PTYSession {
         guard let tab = terminal.currentTab() else {
@@ -129,7 +137,11 @@ final class TerminalWindowTestFixture {
         }
         let session = makeSession()
         terminal.setupSession(session, with: nil)
-        tab.addFloatingSession(session, frame: frame)
+        guard let pane = tab.installFloatingSession(session, outlineFrame: frame) else {
+            it_fatalError("No pane")
+        }
+        FloatingPaneLayout.fit(pane, session: session, toOutlineFrame: frame)
+        tab.didInstallFloatingPane(pane, session: session, activate: false)
         return session
     }
 

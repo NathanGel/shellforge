@@ -11,8 +11,8 @@
 #import "iTermStatusBarContainerView.h"
 #import "NSArray+iTerm.h"
 #import "NSObject+iTerm.h"
-#import "iTermStatusBarTightlyPackedLayoutAlgorithm.h"
 #import "iTermStatusBarStableLayoutAlgorithm.h"
+#import "iTerm2SharedARC-Swift.h"
 
 const CGFloat iTermStatusBarViewControllerMargin = 10;
 
@@ -46,7 +46,7 @@ const CGFloat iTermStatusBarViewControllerMargin = 10;
 }
 
 - (instancetype)initWithContainerViews:(NSArray<iTermStatusBarContainerView *> *)containerViews
-                         mandatoryView:(nonnull iTermStatusBarContainerView *)mandatoryView
+                         mandatoryView:(nullable iTermStatusBarContainerView *)mandatoryView
                         statusBarWidth:(CGFloat)statusBarWidth
                  removeEmptyComponents:(BOOL)removeEmptyComponents {
     self = [super init];

@@ -22,6 +22,7 @@
 @class iTermNotificationController;
 @class iTermMark;
 @class iTermStringLine;
+@protocol CapturedOutputReading;
 @protocol iTermTemporaryDoubleBufferedGridControllerReading;
 @class LineBuffer;
 @class LineBufferPosition;
@@ -88,6 +89,13 @@ extern const NSInteger VT100ScreenBigFileDownloadThreshold;
 @property(nonatomic, readonly) int lineNumberOfCursor;
 @property(nonatomic, readonly) NSSize viewSize;
 
+// Main thread only. Advances each time a sync brings a change to the line
+// buffer, a grid line, or the terminal state into the main thread's copy.
+// Lets an observer that doesn't get the textview's dirty-rect callbacks (the
+// companion app streaming a hidden session) tell whether anything changed,
+// whichever sync brought it in.
+@property(nonatomic, readonly) NSUInteger syncedContentChangeCount;
+
 // Valid only if its x component is nonnegative.
 // Gives the coordinate where the current command begins.
 @property(nonatomic, readonly) VT100GridAbsCoord commandStartCoord;
@@ -129,8 +137,6 @@ extern const NSInteger VT100ScreenBigFileDownloadThreshold;
 @property (nonatomic, readonly) int terminalCharset;
 @property (nonatomic, readonly, nullable) NSDictionary *terminalState;
 
-// Where the next tail-find needs to begin.
-@property (nonatomic) long long savedFindContextAbsPos;
 @property (nonatomic, readonly) BOOL sendingIsBlocked;
 
 @property (nonatomic, readonly) BOOL isAtCommandPrompt;
@@ -226,6 +232,13 @@ extern const NSInteger VT100ScreenBigFileDownloadThreshold;
 - (nullable id<VT100ScreenMarkReading>)lastCommandMark;  // last mark representing a command
 - (nullable id<VT100ScreenMarkReading>)penultimateCommandMark;
 
+// Sets the user-defined state of a captured output belonging to `mark`. Both are main-thread
+// copies. The change goes through the interval tree so the mutation thread's copy matches and the
+// next save sees it.
+- (void)setState:(BOOL)state
+ofCapturedOutput:(id<CapturedOutputReading>)capturedOutput
+          inMark:(id<VT100ScreenMarkReading>)mark;
+
 - (BOOL)encodeContents:(id<iTermEncoderAdapter>)encoder
           linesDropped:(int * _Nullable)linesDroppedOut
              unlimited:(BOOL)unlimited;
@@ -255,9 +268,15 @@ extern const NSInteger VT100ScreenBigFileDownloadThreshold;
 - (BOOL)shouldExpectWorkingDirectoryUpdates;
 
 - (nullable NSString *)commandInRange:(VT100GridCoordRange)range;
+// The text of the command being entered, or nil when there is no command range.
+- (nullable NSString *)currentCommandText;
 - (BOOL)haveCommandInRange:(VT100GridCoordRange)range;
 - (VT100GridCoordRange)commandRange;
 - (VT100GridCoordRange)extendedCommandRange;
+// Joins threads and drops the last prompt mark's excluded subranges whose cells the shell has
+// since erased or typed over (e.g., a right prompt hidden by a long command). Call before using
+// the excluded subranges of a prompt whose command hasn't ended yet.
+- (void)dropStaleExcludedSubrangesOfLastPromptMark;
 - (void)injectData:(NSData *)data;
 // Main queue. See -[VT100ScreenMutableState tmuxInputBudget].
 - (void)setTmuxInputBudget:(iTermByteBudget * _Nullable)budget;
@@ -314,14 +333,13 @@ typedef NS_ENUM(NSUInteger, VT100ScreenTriggerCheckType) {
 
 // These record the state that should be restored when ssh ends.
 - (void)restoreSavedState:(NSDictionary *)savedState;
-- (NSArray<id<VT100ScreenMarkReading>> *)namedMarks;
+- (nullable NSArray<id<VT100ScreenMarkReading>> *)namedMarks;
 - (long long)startAbsLineForBlock:(NSString *)blockID;
 - (VT100GridCoordRange)rangeOfOutputForCommandMark:(id<VT100ScreenMarkReading>)mark;
 - (void)pauseAtNextPrompt:(nullable void (^)(void))paused;
 - (long long)absLineNumberOfLastLineInLineBuffer;
 - (iTermTerminalContentSnapshot *)snapshotForcingPrimaryGrid:(BOOL)forcePrimary;
 - (LineBufferPosition *)positionForTailSearchOfScreen;
-- (void)foldAbsLineRange:(NSRange)range;
 - (NSString *)intervalTreeDump;
 - (NSString *)wordEndingAt:(VT100GridCoord)coord
                      range:(nullable VT100GridWindowedRange *)rangePtr;

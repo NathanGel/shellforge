@@ -11,7 +11,6 @@
 
 #import "iTerm2SharedARC-Swift.h"
 #import "iTermApplication.h"
-#import "iTermCompetentTableRowView.h"
 #import "iTermRecentDirectoryMO.h"
 #import "iTermRecentDirectoryMO+Additions.h"
 #import "iTermSearchField.h"
@@ -22,7 +21,6 @@
 #import "NSFont+iTerm.h"
 #import "NSImage+iTerm.h"
 #import "NSStringITerm.h"
-#import "NSTableColumn+iTerm.h"
 #import "NSTableView+iTerm.h"
 #import "NSTextField+iTerm.h"
 #import "NSWindow+iTerm.h"

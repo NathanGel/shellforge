@@ -14,6 +14,7 @@
 #import "NSDictionary+iTerm.h"
 #import "NSImage+iTerm.h"
 #import "NSStringITerm.h"
+#import "iTerm2SharedARC-Swift.h"
 #import "iTermAdvancedSettingsModel.h"
 #import "iTermApplication.h"
 #import "iTermColorPresets.h"
@@ -22,7 +23,6 @@
 #import "iTermProfilePreferences.h"
 #import "iTermRootTerminalView.h"
 #import "iTermSystemVersion.h"
-#import "iTermTouchBarButton.h"
 #import "iTermTouchbarMappings.h"
 #import "iTermVariableScope+Tab.h"
 #import "NSAppearance+iTerm.h"
@@ -139,13 +139,24 @@ ITERM_IGNORE_PARTIAL_BEGIN
     }
     if (IsTouchBarAvailable()) {
         NSTouchBar *replacement = [self amendTouchBar:[self makeGenericTouchBar]];
-        if (force || ![replacement.customizationIdentifier isEqualToString:self.touchBar.customizationIdentifier]) {
+        // The current identifier is nil before the window has a touch bar.
+        // -isEqualToString: is declared nonnull and returns NO for nil.
+        BOOL replace = force;
+        if (!replace) {
+            NSString *currentIdentifier = self.touchBar.customizationIdentifier;
+            replace = (!currentIdentifier ||
+                       ![replacement.customizationIdentifier isEqualToString:currentIdentifier]);
+        }
+        if (replace) {
             self.touchBar = replacement;
         } else {
             NSScrubber *scrubber = (NSScrubber *)self.tabsTouchBarItem.view;
             dispatch_async(dispatch_get_main_queue(), ^{
                 [scrubber reloadData];
-                [scrubber setSelectedIndex:[self.tabs indexOfObject:self.currentTab]];
+                // A window with no selected tab has no current tab. -indexOfObject: is declared
+                // nonnull and returns NSNotFound for nil.
+                PTYTab *currentTab = self.currentTab;
+                [scrubber setSelectedIndex:currentTab ? [self.tabs indexOfObject:currentTab] : NSNotFound];
             });
         }
         NSArray *ids = @[ NSTouchBarItemIdentifierCharacterPicker,

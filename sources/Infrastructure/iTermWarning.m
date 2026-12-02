@@ -1,7 +1,6 @@
 #import "iTermWarning.h"
 
 #import "DebugLogging.h"
-#import "NSAlert+iTerm.h"
 #import "NSArray+iTerm.h"
 #import "NSObject+iTerm.h"
 #import "NSStringITerm.h"
@@ -1106,7 +1105,7 @@ static BOOL iTermWarningViewHasSelectableText(NSView *view) {
         return pre;
     }
     if (pre < 0 || pre >= mapping.count) {
-        XLog(@"Selected value %@ is out of range for mapping %@", @(pre), mapping);
+        RLog(@"Selected value %@ is out of range for mapping %@", @(pre), mapping);
         return pre;
     }
     return [mapping[pre] integerValue];

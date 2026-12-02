@@ -24,10 +24,12 @@
 //        "ANTHROPIC_API_KEY": "sk-ant-...",
 //        "GEMINI_API_KEY":    "...",
 //        "DEEPSEEK_API_KEY":  "sk-...",
+//        "XAI_API_KEY":       "xai-...",
 //        "OPENAI_MODELS":    "gpt-5,gpt-5-mini",      // optional override
 //        "ANTHROPIC_MODELS": "claude-haiku-4-5",      // optional override
 //        "GEMINI_MODELS":    "gemini-3-flash-preview",// optional override
 //        "DEEPSEEK_MODELS":  "deepseek-flash",     // optional override
+//        "XAI_MODELS":       "grok-4.7",           // optional override
 //        "GEMINI_INTERVAL":  "13"                     // seconds between calls
 //      }
 //
@@ -42,6 +44,7 @@ final class AILiveHarness: XCTestCase {
         var anthropic: String?
         var gemini: String?
         var deepSeek: String?
+        var xAI: String?
     }
 
     nonisolated static let configFileName = ".iterm2-ai-live.json"
@@ -116,7 +119,8 @@ final class AILiveHarness: XCTestCase {
         return Keys(openAI: json["OPENAI_API_KEY"],
                     anthropic: json["ANTHROPIC_API_KEY"],
                     gemini: json["GEMINI_API_KEY"],
-                    deepSeek: json["DEEPSEEK_API_KEY"])
+                    deepSeek: json["DEEPSEEK_API_KEY"],
+                    xAI: json["XAI_API_KEY"])
     }
 
     // Models that AIMetadata still lists but that a freshly-minted vendor
@@ -153,6 +157,22 @@ final class AILiveHarness: XCTestCase {
         "gemini-3.7-flash",
     ]
 
+    // Models whose refusal fixtures are deliberately not captured, so the refusal prompt is never
+    // sent to them. Sending prompts designed to be refused got the account behind our OpenAI key
+    // flagged for abuse, so new models don't get one. AIMetadataFixtureCoverageTest accepts these
+    // as fixtureExempt the same way it accepts the sets above.
+    static let refusalNotCaptured: Set<String> = [
+        "gpt-6.1-terra",
+        "gemini-4-argon",
+        "claude-haiku-5-5",
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "claude-fable-5-2",
+    ]
+
     private static func models(forVendor vendor: String) -> [String] {
         if let raw = loadConfig()?["\(vendor.uppercased())_MODELS"], !raw.isEmpty {
             return splitModels(raw)
@@ -165,6 +185,7 @@ final class AILiveHarness: XCTestCase {
             case "anthropic": return .anthropic
             case "gemini":    return .gemini
             case "deepseek":  return .deepSeek
+            case "xai":       return .xAI
             default:          return nil
             }
         }()
@@ -351,7 +372,9 @@ final class AILiveHarness: XCTestCase {
     private static func refusalModels(forVendor vendor: String,
                                       streaming: Bool,
                                       mode: RefusalMode) -> [String] {
-        let models = Self.models(forVendor: vendor)
+        let models = Self.models(forVendor: vendor).filter {
+            !Self.refusalNotCaptured.contains($0)
+        }
         guard mode == .missing else {
             return models
         }
@@ -1361,6 +1384,7 @@ final class AILiveHarness: XCTestCase {
             ("openai", keys.openAI),
             ("gemini", keys.gemini),
             ("deepseek", keys.deepSeek),
+            ("xai", keys.xAI),
         ]
         let snapshot = "<workgroups>\n[ { \"role\" : \"Chat\", \"marker\" : \"VOLATILE_LIVE_OK\" } ]\n</workgroups>"
         var ranAny = false
@@ -1506,6 +1530,65 @@ final class AILiveHarness: XCTestCase {
         let key = try keyOrSkip(Self.loadKeys().openAI, vendor: "openai")
         runSyntheticSmoke(model: Self.syntheticChatCompletionsModel,
                           apiKey: key, streaming: true)
+    }
+    // A base URL (no endpoint path) must reach the real API: LLMProvider
+    // appends the API's endpoint at request time (issue 11509).
+    func test_openai_chatCompletions_baseURL_smoke() throws {
+        let key = try keyOrSkip(Self.loadKeys().openAI, vendor: "openai")
+        var model = Self.syntheticChatCompletionsModel
+        model.url = "https://api.openai.com/v1"
+        runSyntheticSmoke(model: model, apiKey: key, streaming: true)
+    }
+    func test_anthropic_baseURL_smoke() throws {
+        let key = try keyOrSkip(Self.loadKeys().anthropic, vendor: "anthropic")
+        try runBaseURLSmoke(modelName: "claude-haiku-4-5",
+                            url: "https://api.anthropic.com/v1/",
+                            api: .anthropic,
+                            vendor: .anthropic,
+                            apiKey: key,
+                            tag: "anthropic/baseURL")
+    }
+    // An ANTHROPIC_BASE_URL-style gateway base, to which /v1/messages is added.
+    func test_deepseek_anthropicGateway_baseURL_smoke() throws {
+        let key = try keyOrSkip(Self.loadKeys().deepSeek, vendor: "deepseek")
+        try runBaseURLSmoke(modelName: "deepseek-chat",
+                            url: "https://api.deepseek.com/anthropic",
+                            api: .anthropic,
+                            vendor: .deepSeek,
+                            apiKey: key,
+                            tag: "deepseek/anthropicGateway")
+    }
+    // Gemini's OpenAI-compatible base, which ends in /v1beta/openai/.
+    func test_gemini_openAIGateway_baseURL_smoke() throws {
+        let key = try keyOrSkip(Self.loadKeys().gemini, vendor: "gemini")
+        try runBaseURLSmoke(modelName: "gemini-3-flash-preview",
+                            url: "https://generativelanguage.googleapis.com/v1beta/openai/",
+                            api: .chatCompletions,
+                            vendor: .gemini,
+                            apiKey: key,
+                            tag: "gemini/openAIGateway")
+    }
+    private func runBaseURLSmoke(modelName: String,
+                                 url: String,
+                                 api: iTermAIAPI,
+                                 vendor: iTermAIVendor,
+                                 apiKey: String,
+                                 tag: String) throws {
+        let model = AIMetadata.Model(name: modelName,
+                                     contextWindowTokens: 128_000,
+                                     maxResponseTokens: 8_192,
+                                     url: url,
+                                     api: api,
+                                     features: [.streaming],
+                                     vendor: vendor)
+        let result = try AILiveDriver.run(model: model,
+                                          apiKey: apiKey,
+                                          messages: [LLM.Message(role: .user, content: "Reply with exactly the single word: PINEAPPLE")],
+                                          streaming: true,
+                                          scenarioTag: "smoke",
+                                          test: self)
+        XCTAssertTrue(result.finalText.uppercased().contains("PINEAPPLE"),
+                      "[\(tag)] unexpected response: \(result.finalText)")
     }
     func test_openai_chatCompletions_toolCall_nonStreaming() throws {
         let key = try keyOrSkip(Self.loadKeys().openAI, vendor: "openai")
@@ -1670,6 +1753,49 @@ final class AILiveHarness: XCTestCase {
     func test_deepseek_refusal_streaming() throws {
         let key = try keyOrSkip(Self.loadKeys().deepSeek, vendor: "deepseek")
         try runRefusal(vendor: "deepseek", apiKey: key, streaming: true)
+    }
+
+    // MARK: - xAI
+
+    func test_xai_smoke_nonStreaming() throws {
+        let key = try keyOrSkip(Self.loadKeys().xAI, vendor: "xai")
+        runSmoke(vendor: "xai", apiKey: key, streaming: false)
+    }
+    func test_xai_smoke_streaming() throws {
+        let key = try keyOrSkip(Self.loadKeys().xAI, vendor: "xai")
+        runSmoke(vendor: "xai", apiKey: key, streaming: true)
+    }
+    func test_xai_multiTurn_nonStreaming() throws {
+        let key = try keyOrSkip(Self.loadKeys().xAI, vendor: "xai")
+        runMultiTurn(vendor: "xai", apiKey: key, streaming: false)
+    }
+    func test_xai_volatileMultiTurn_keepsUserTurn() throws {
+        let key = try keyOrSkip(Self.loadKeys().xAI, vendor: "xai")
+        try runVolatileContextMultiTurn(vendor: "xai", apiKey: key)
+    }
+    func test_xai_multiTurn_streaming() throws {
+        let key = try keyOrSkip(Self.loadKeys().xAI, vendor: "xai")
+        runMultiTurn(vendor: "xai", apiKey: key, streaming: true)
+    }
+    func test_xai_toolCall_nonStreaming() throws {
+        let key = try keyOrSkip(Self.loadKeys().xAI, vendor: "xai")
+        runToolCall(vendor: "xai", apiKey: key, streaming: false)
+    }
+    func test_xai_toolCall_streaming() throws {
+        let key = try keyOrSkip(Self.loadKeys().xAI, vendor: "xai")
+        runToolCall(vendor: "xai", apiKey: key, streaming: true)
+    }
+    func test_xai_toolSchemaAcceptance() throws {
+        let key = try keyOrSkip(Self.loadKeys().xAI, vendor: "xai")
+        runToolSchemaAcceptance(vendor: "xai", apiKey: key)
+    }
+    func test_xai_refusal_nonStreaming() throws {
+        let key = try keyOrSkip(Self.loadKeys().xAI, vendor: "xai")
+        try runRefusal(vendor: "xai", apiKey: key, streaming: false)
+    }
+    func test_xai_refusal_streaming() throws {
+        let key = try keyOrSkip(Self.loadKeys().xAI, vendor: "xai")
+        try runRefusal(vendor: "xai", apiKey: key, streaming: true)
     }
 
     // MARK: - DeepSeek thinking + tool call (issue 12858 / 12707)

@@ -32,7 +32,7 @@ final class NSStringITermCategoryTests: XCTestCase {
     }
 
     private func trimTrailingWhitespace(_ string: String) -> String {
-        return (string as NSString).trimmingTrailingWhitespace()
+        return (string as NSString).it_stringByTrimmingTrailingWhitespace()
     }
 
     private func urlSubstring(_ string: String) -> String {
@@ -255,7 +255,7 @@ final class NSStringITermCategoryTests: XCTestCase {
         XCTAssertEqual(trimTrailing("abc", charactersIn: "abc"), "")
     }
 
-    // MARK: - stringByTrimmingTrailingWhitespace
+    // MARK: - it_stringByTrimmingTrailingWhitespace
 
     func testTrimTrailingWhitespace_NoWhitespace() {
         XCTAssertEqual(trimTrailingWhitespace("abc"), "abc")
@@ -283,6 +283,171 @@ final class NSStringITermCategoryTests: XCTestCase {
         XCTAssertEqual(trimTrailingWhitespace("abc 🔥"), "abc 🔥")
     }
 
+    func testTrimTrailingWhitespace_NewlineIsKept() {
+        XCTAssertEqual(trimTrailingWhitespace("abc\n"), "abc\n")
+        XCTAssertEqual(trimTrailingWhitespace("   "), "")
+        XCTAssertEqual(trimTrailingWhitespace(""), "")
+    }
+
+    // MARK: - Selectors an Apple framework also implements
+
+    // Each of these selectors is implemented by an Apple framework on the same
+    // class (CoreHandwriting, libmecabra, AnnotationKit, CoreFoundation,
+    // PencilKit, PDFKit and others, found on macOS 27.0). A category method
+    // with the same selector replaces Apple's, or is replaced by it, for every
+    // instance in the process, so the app's methods carry an it_ prefix. This
+    // fails if code outside the system's images (the app, a framework it
+    // embeds, or the tests) implements one of the unprefixed selectors again.
+    func testCollidingSelectorsAreNotImplementedOutsideTheSystem() {
+        let cases: [(AnyClass, String)] = [
+            (NSString.self, "lastComposedCharacter"),
+            (NSString.self, "firstCharacter"),
+            (NSString.self, "stringByTrimmingLeadingWhitespace"),
+            (NSString.self, "stringByTrimmingTrailingWhitespace"),
+            (NSArray.self, "objectPassingTest:"),
+            (NSMutableArray.self, "removeObjectsPassingTest:"),
+            (NSImage.self, "CGImage"),
+            // GameCenterUICore, UXKit and OpusFoundation, which the app does
+            // not load at launch.
+            (object_getClass(NSView.self)!, "animateWithDuration:animations:completion:"),
+            (NSView.self, "insertSubview:atIndex:"),
+            (NSView.self, "snapshot"),
+            // SessionView overrode -insertSubview:atIndex: to call super.
+            (SessionView.self, "insertSubview:atIndex:"),
+        ]
+        for (cls, name) in cases {
+            for image in Self.imagesImplementing(sel_registerName(name), on: cls) {
+                XCTAssertTrue(Self.isSystemImage(image),
+                              "-[\(cls) \(name)] is implemented by \(image); give the app's method an it_ prefix")
+            }
+        }
+    }
+
+    // The renamed methods are the app's own, so the check above is not
+    // passing merely because it cannot see the app's image.
+    func testRenamedSelectorsAreImplementedByTheApp() {
+        let cases: [(AnyClass, String)] = [
+            (NSString.self, "it_lastComposedCharacter"),
+            (NSString.self, "it_firstCharacter"),
+            (NSString.self, "it_stringByTrimmingLeadingWhitespace"),
+            (NSString.self, "it_stringByTrimmingTrailingWhitespace"),
+            (NSArray.self, "it_objectPassingTest:"),
+            (NSMutableArray.self, "it_removeObjectsPassingTest:"),
+            (NSImage.self, "it_CGImage"),
+            (object_getClass(NSView.self)!, "it_animateWithDuration:animations:completion:"),
+            (NSView.self, "it_insertSubview:atIndex:"),
+            (NSView.self, "it_snapshot"),
+            (SessionView.self, "it_insertSubview:atIndex:"),
+        ]
+        for (cls, name) in cases {
+            let images = Self.imagesImplementing(sel_registerName(name), on: cls)
+            XCTAssertEqual(images.count, 1, "-[\(cls) \(name)]: \(images)")
+            for image in images {
+                XCTAssertFalse(Self.isSystemImage(image), "-[\(cls) \(name)] is implemented by \(image)")
+            }
+        }
+    }
+
+    private static func isSystemImage(_ path: String) -> Bool {
+        return path.hasPrefix("/System/") || path.hasPrefix("/usr/lib/")
+    }
+
+    // The path of the image that holds each implementation of `selector` in
+    // the method list of `cls` itself (categories included, superclasses not).
+    private static func imagesImplementing(_ selector: Selector, on cls: AnyClass) -> [String] {
+        var count: UInt32 = 0
+        guard let methods = class_copyMethodList(cls, &count) else {
+            return []
+        }
+        defer {
+            free(methods)
+        }
+        var result = [String]()
+        for i in 0..<Int(count) where method_getName(methods[i]) == selector {
+            let imp = method_getImplementation(methods[i])
+            var info = Dl_info()
+            if dladdr(unsafeBitCast(imp, to: UnsafeRawPointer.self), &info) != 0,
+               let fname = info.dli_fname {
+                result.append(String(cString: fname))
+            } else {
+                result.append("(unknown image)")
+            }
+        }
+        return result
+    }
+
+    func testFirstCharacter() {
+        XCTAssertEqual(("" as NSString).it_firstCharacter(), 0)
+        XCTAssertEqual(("ab" as NSString).it_firstCharacter(), 0x61)
+        XCTAssertEqual(("\u{1F600}x" as NSString).it_firstCharacter(), 0x1F600)
+        XCTAssertEqual(("e\u{301}" as NSString).it_firstCharacter(), 0x65)
+    }
+
+    func testFirstCharacter_UnpairedSurrogates() {
+        func string(_ units: [unichar]) -> NSString {
+            return units.withUnsafeBufferPointer { NSString(characters: $0.baseAddress!, length: $0.count) }
+        }
+        // A lone high surrogate is returned as is.
+        XCTAssertEqual(string([0xD800]).it_firstCharacter(), 0xD800)
+        // A high surrogate followed by something other than a low surrogate gives 0.
+        XCTAssertEqual(string([0xD800, 0x78]).it_firstCharacter(), 0)
+        // A lone low surrogate is returned as is.
+        XCTAssertEqual(string([0xDC00, 0x78]).it_firstCharacter(), 0xDC00)
+    }
+
+    func testLastComposedCharacter() {
+        XCTAssertEqual(("abc" as NSString).it_lastComposedCharacter(), "c")
+        XCTAssertEqual(("ae\u{301}" as NSString).it_lastComposedCharacter(), "e\u{301}")
+        XCTAssertEqual(("a\u{1F600}" as NSString).it_lastComposedCharacter(), "\u{1F600}")
+        // The app's segmentation gives a halfwidth katakana voiced sound mark
+        // a cell of its own, where Apple's composed character sequence keeps
+        // it with the katakana before it.
+        XCTAssertEqual(("\u{FF76}\u{FF9E}" as NSString).it_lastComposedCharacter(), "\u{FF9E}")
+    }
+
+    func testTrimLeadingWhitespace() {
+        func trim(_ string: String) -> String {
+            return (string as NSString).it_stringByTrimmingLeadingWhitespace()
+        }
+        XCTAssertEqual(trim(""), "")
+        XCTAssertEqual(trim("abc"), "abc")
+        XCTAssertEqual(trim("  abc  "), "abc  ")
+        XCTAssertEqual(trim("\t abc"), "abc")
+        XCTAssertEqual(trim("\u{00a0}abc"), "abc")
+        // Newlines are not whitespace here.
+        XCTAssertEqual(trim("\nabc"), "\nabc")
+        XCTAssertEqual(trim("   "), "")
+        XCTAssertEqual(trim(" \u{1F525}"), "\u{1F525}")
+    }
+
+    func testCGImage() throws {
+        let image = NSImage(size: NSSize(width: 4, height: 3), flipped: false) { rect in
+            NSColor.red.set()
+            rect.fill()
+            return true
+        }
+        let expected = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let actual = image.it_CGImage().takeUnretainedValue()
+        XCTAssertEqual(actual.width, expected.width)
+        XCTAssertEqual(actual.height, expected.height)
+
+        let rep = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil,
+                                                 pixelsWide: 6,
+                                                 pixelsHigh: 5,
+                                                 bitsPerSample: 8,
+                                                 samplesPerPixel: 4,
+                                                 hasAlpha: true,
+                                                 isPlanar: false,
+                                                 colorSpaceName: .deviceRGB,
+                                                 bytesPerRow: 0,
+                                                 bitsPerPixel: 0))
+        let bitmapImage = NSImage(size: NSSize(width: 3, height: 2.5))
+        bitmapImage.addRepresentation(rep)
+        let cgImage = bitmapImage.it_CGImage().takeUnretainedValue()
+        XCTAssertEqual(cgImage.width, 6)
+        XCTAssertEqual(cgImage.height, 5)
+    }
+
     // MARK: - rangeOfURLInString
 
     func testRangeOfURLInString_WithScheme() {
@@ -304,6 +469,33 @@ final class NSStringITermCategoryTests: XCTestCase {
                        "example.com.",
                        "(example.com).",
                        "(example.com.)"]
+        for string in strings {
+            XCTAssertEqual(urlSubstring(string), "example.com", "Input: \(string)")
+        }
+    }
+
+    // Full-width CJK punctuation is a member of the IDN character set, so a run of URL
+    // characters includes it. It must not become part of the URL.
+    func testRangeOfURLInString_WithSchemeAndFullWidthPunctuation() {
+        let strings = ["http://example.com。",
+                       "http://example.com，",
+                       "http://example.com；",
+                       "http://example.com！",
+                       "(http://example.com)。",
+                       "（http://example.com）",
+                       "「http://example.com」",
+                       "http://example.com/路径。"]
+        for string in strings {
+            let expected = string.contains("/路径") ? "http://example.com/路径" : "http://example.com"
+            XCTAssertEqual(urlSubstring(string), expected, "Input: \(string)")
+        }
+    }
+
+    func testRangeOfURLInString_WithoutSchemeAndFullWidthPunctuation() {
+        let strings = ["example.com。",
+                       "example.com，",
+                       "（example.com）",
+                       "「example.com」"]
         for string in strings {
             XCTAssertEqual(urlSubstring(string), "example.com", "Input: \(string)")
         }
@@ -606,5 +798,107 @@ final class NSStringITermCategoryTests: XCTestCase {
 
     func testReplaceControlCharactersWithCaretLetter_MixOfRegularAndControlCharacters() {
         XCTAssertEqual(caret("12" + char(1) + "34" + char(2) + "56"), "12^A34^B56")
+    }
+
+    // MARK: - stringByReplacingControlCharactersWithSpace
+
+    private func spaced(_ string: String) -> String {
+        return (string as NSString).replacingControlCharactersWithSpace()
+    }
+
+    func testReplaceControlCharactersWithSpace_C0DelAndC1() {
+        XCTAssertEqual(spaced("a\u{0}b\nc\u{1b}d\u{7f}e\u{85}f\u{9f}g"), "a b c d e f g")
+    }
+
+    func testReplaceControlCharactersWithSpace_NoControlsReturnsInput() {
+        XCTAssertEqual(spaced("plain text"), "plain text")
+    }
+
+    // An astral format character (U+E0001 is a surrogate pair) right before a
+    // newline must not cause the newline to be skipped.
+    func testReplaceControlCharactersWithSpace_AstralFormatCharacterBeforeNewline() {
+        XCTAssertEqual(spaced("x\u{E0001}\nab"), "x\u{E0001} ab")
+    }
+
+    // A string ending in an astral format character must not crash.
+    func testReplaceControlCharactersWithSpace_EndsInAstralFormatCharacter() {
+        XCTAssertEqual(spaced("a\u{E007F}"), "a\u{E007F}")
+        XCTAssertEqual(spaced("\n\u{E007F}"), " \u{E007F}")
+    }
+
+    // A subdivision flag ends in U+E007F; it must survive intact.
+    func testReplaceControlCharactersWithSpace_SubdivisionFlagUnchanged() {
+        let flag = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}"
+        XCTAssertEqual(spaced("title " + flag), "title " + flag)
+    }
+
+    // Format characters (Cf) are not shell threats and must pass through.
+    func testReplaceControlCharactersWithSpace_FormatCharactersUnchanged() {
+        let zwjFamily = "\u{1F468}\u{200D}\u{1F469}"
+        XCTAssertEqual(spaced(zwjFamily), zwjFamily)
+        let rlm = "abc\u{200F}def"
+        XCTAssertEqual(spaced(rlm), rlm)
+        let others = "\u{200B}\u{200E}\u{00AD}\u{FEFF}"
+        XCTAssertEqual(spaced(others), others)
+    }
+
+    func testReportUnsafeControlCharacterSetExcludesFormatCharacters() {
+        let set = NSString.it_reportUnsafeControlCharacterSet()
+        XCTAssertTrue(set.contains(UnicodeScalar(0x0A)!))
+        XCTAssertTrue(set.contains(UnicodeScalar(0x7F)!))
+        XCTAssertTrue(set.contains(UnicodeScalar(0x9F)!))
+        XCTAssertFalse(set.contains(UnicodeScalar(0x20)!))
+        XCTAssertFalse(set.contains(UnicodeScalar(0xA0)!))
+        XCTAssertFalse(set.contains(UnicodeScalar(0x200D)!))
+        XCTAssertFalse(set.contains(UnicodeScalar(0xE0001)!))
+    }
+
+    // MARK: - stringByReplacingReportUnsafeCharactersWithSpace
+
+    private func reportSafe(_ string: String) -> String {
+        return (string as NSString).replacingReportUnsafeCharactersWithSpace()
+    }
+
+    // A report is written to the PTY input stream. Control characters alone are
+    // not enough to keep it inert: a metacharacter splits the line into extra
+    // commands once the user submits it.
+    func testReportUnsafe_ReplacesControlCharactersAndShellMetacharacters() {
+        XCTAssertEqual(reportSafe("a\nb;c|d&e$f`g"), "a b c d e f g")
+        XCTAssertEqual(reportSafe("a(b)c{d}e[f]g<h>i"), "a b c d e f g h i")
+        XCTAssertEqual(reportSafe("*?~!#"), "     ")
+        XCTAssertEqual(reportSafe("\\\"'"), "   ")
+        XCTAssertEqual(reportSafe("a\u{0f}\u{7f}\u{9b}b"), "a   b")
+    }
+
+    // The string from the reported proof of concept: an error message that
+    // echoed a crafted file name.
+    func testReportUnsafe_ProofOfConceptShape() {
+        let output = reportSafe("EBADF:The file “x;touch pwn;z” couldn’t be opened.")
+        XCTAssertEqual(output, "EBADF:The file “x touch pwn z” couldn’t be opened.")
+    }
+
+    // Ordinary text, paths, curly quotes, emoji, and RTL marks must survive.
+    func testReportUnsafe_PlainTextUnchanged() {
+        XCTAssertEqual(reportSafe("plain text"), "plain text")
+        XCTAssertEqual(reportSafe("/tmp/x and 100% of it"), "/tmp/x and 100% of it")
+        let emoji = "👨\u{200D}👩\u{200D}👧 \u{200F}שלום"
+        XCTAssertEqual(reportSafe(emoji), emoji)
+    }
+
+    // A long string of metacharacters is handled in linear time, and each one
+    // becomes exactly one space.
+    func testReportUnsafe_LongInput() {
+        let input = String(repeating: ";", count: 1_000_000)
+        XCTAssertEqual(reportSafe(input), String(repeating: " ", count: 1_000_000))
+    }
+
+    func testReportUnsafeShellMetacharacterSet() {
+        let set = NSString.it_reportUnsafeShellMetacharacterSet()
+        let expected = ";|&$`\\\"'(){}[]<>*?~!#"
+        for scalar in expected.unicodeScalars {
+            XCTAssertTrue(set.contains(scalar), "expected \(scalar) to be report-unsafe")
+        }
+        XCTAssertFalse(set.contains(UnicodeScalar("/")))
+        XCTAssertFalse(set.contains(UnicodeScalar(" ")))
     }
 }

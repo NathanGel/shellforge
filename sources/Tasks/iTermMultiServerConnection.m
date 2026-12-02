@@ -107,9 +107,9 @@ static const int iTermMultiServerMaxForeignServersToSkip = 128;
     // it lose TCC permissions such as Local Network access (issue 12106). Reuse a connection we
     // own, and launch a new server rather than fall back on an adopted one.
     iTermMultiServerConnection *ownConnection =
-    [state.registry.allValues objectPassingTest:^BOOL(iTermMultiServerConnection *element,
-                                                      NSUInteger index,
-                                                      BOOL *stop) {
+    [state.registry.allValues it_objectPassingTest:^BOOL(iTermMultiServerConnection *element,
+                                                         NSUInteger index,
+                                                         BOOL *stop) {
         return element.launchedByThisProcess;
     }];
     if (ownConnection) {
@@ -294,6 +294,7 @@ static const int iTermMultiServerMaxForeignServersToSkip = 128;
     // ~/Library/Application Support/{suite}/ and ~/.{suite}/), so the filename does not need to
     // re-encode the suite name.
     NSString *suiteName = [iTermUserDefaults customSuiteName];
+    NSString *suiteDirectoryName = [iTermUserDefaults customSuiteDirectoryName];
 
     NSString *appSupportPath = [[NSFileManager defaultManager] applicationSupportDirectory];
     NSString *normalFilename = [NSString stringWithFormat:@"iterm2-daemon-%d.socket", number];
@@ -317,8 +318,8 @@ static const int iTermMultiServerMaxForeignServersToSkip = 128;
     }
 
     NSString *homedir = NSHomeDirectory();
-    NSString *dotdirName = suiteName
-        ? [NSString stringWithFormat:@".%@", suiteName]
+    NSString *dotdirName = suiteDirectoryName
+        ? [NSString stringWithFormat:@".%@", suiteDirectoryName]
         : @".iterm2";
     NSString *dotdir = [homedir stringByAppendingPathComponent:dotdirName];
     NSString *shortFilename = [NSString stringWithFormat:@"%d.socket", number];
@@ -390,9 +391,9 @@ static const int iTermMultiServerMaxForeignServersToSkip = 128;
                  callback:(iTermCallback<id, iTermFileDescriptorMultiClientChild *> *)callback {
     [_thread dispatchAsync:^(iTermMultiServerPerConnectionState * _Nullable state) {
         iTermFileDescriptorMultiClientChild *child =
-        [state.unattachedChildren objectPassingTest:^BOOL(iTermFileDescriptorMultiClientChild *element,
-                                                          NSUInteger index,
-                                                          BOOL *stop) {
+        [state.unattachedChildren it_objectPassingTest:^BOOL(iTermFileDescriptorMultiClientChild *element,
+                                                             NSUInteger index,
+                                                             BOOL *stop) {
             return element.pid == pid;
         }];
         if (!child) {

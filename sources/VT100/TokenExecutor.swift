@@ -49,9 +49,6 @@ class Unpauser: NSObject {
     private weak var delegate: UnpauserDelegate?
     private let mutex = Mutex()
     // @objc var stack: String
-    #if DEBUG
-    private var hasBeenUnpaused = false
-    #endif
 
     init(_ delegate: UnpauserDelegate) {
         self.delegate = delegate
@@ -63,9 +60,6 @@ class Unpauser: NSObject {
     @objc
     func unpause() {
         mutex.sync {
-            #if DEBUG
-            hasBeenUnpaused = true
-            #endif
             // print("Unpause \(self)")
             guard let temp = delegate else {
                 return
@@ -77,9 +71,6 @@ class Unpauser: NSObject {
     }
 
     deinit {
-        #if DEBUG
-        it_assert(hasBeenUnpaused)
-        #endif
         let stillPaused = mutex.sync { delegate != nil }
         guard stillPaused else {
             return
@@ -119,7 +110,7 @@ class TokenExecutor: NSObject {
     }
     @objc var isBackgroundSession = false {
         didSet {
-#if DEBUG
+#if ITERM_DEBUG
             iTermGCD.assertSafe(forMutationQueue: queue)
 #endif
             if isBackgroundSession != oldValue {
@@ -129,7 +120,7 @@ class TokenExecutor: NSObject {
     }
 
     @objc var isExecutingToken: Bool {
-        #if DEBUG
+        #if ITERM_DEBUG
         iTermGCD.assertSafe(forMutationQueue: queue)
         #endif
         return impl.isExecutingToken
@@ -230,7 +221,7 @@ class TokenExecutor: NSObject {
             return
         }
         if highPriority {
-#if DEBUG
+#if ITERM_DEBUG
             iTermGCD.assertSafe(forMutationQueue: queue)
 #endif
             // Re-entrant code path so that the Inject trigger can do its job synchronously
@@ -266,7 +257,7 @@ class TokenExecutor: NSObject {
     @objc
     func rollBackCurrentToken() {
         if gDebugLogging.boolValue { DLog("Roll back current token") }
-#if DEBUG
+#if ITERM_DEBUG
         iTermGCD.assertSafe(forMutationQueue: queue)
 #endif
         impl.rollBackCurrentToken()
@@ -299,6 +290,16 @@ class TokenExecutor: NSObject {
     @objc
     func addDeferredSideEffect(_ task: @escaping TokenExecutorTask) {
         impl.addDeferredSideEffect(task)
+    }
+
+    // Any queue. Call after queueing a side effect that changes a title. A hidden
+    // session batches its side effects for up to a second, but its title stays visible
+    // in the tab bar, so this flushes the queue sooner, at most ten times a second. It
+    // does not reorder anything: the flush drains the whole queue in order. Does nothing
+    // extra for a visible session.
+    @objc
+    func expediteForTitleChange() {
+        impl.expediteForTitleChange()
     }
 
     // Any queue. Goes up by one each time a side effect is added. Comparing it
@@ -419,7 +420,7 @@ class TokenExecutor: NSObject {
     // Mutation queue, or the main queue in a joined block. Whether tokens or high-priority tasks
     // are waiting to execute.
     var hasPendingWork: Bool {
-#if DEBUG
+#if ITERM_DEBUG
         iTermGCD.assertSafe(forMutationQueue: queue)
 #endif
         return impl.hasPendingWork
@@ -429,7 +430,7 @@ class TokenExecutor: NSObject {
     // that haven't executed yet redraw the prompt and then show the cursor. See
     // PromptRepaintLookahead.
     @objc var queuedTokensRepaintPromptAndShowCursor: Bool {
-#if DEBUG
+#if ITERM_DEBUG
         iTermGCD.assertSafe(forMutationQueue: queue)
 #endif
         return impl.queuedTokensRepaintPromptAndShowCursor
@@ -442,7 +443,7 @@ class TokenExecutor: NSObject {
 
     // Mutation queue, or main while joined. What hasPendingWork found, for test failure messages.
     var pendingWorkDescriptionForTesting: String {
-#if DEBUG
+#if ITERM_DEBUG
         iTermGCD.assertSafe(forMutationQueue: queue)
 #endif
         return impl.pendingWorkDescriptionForTesting
@@ -514,9 +515,16 @@ private class TokenExecutorImpl {
     // Urgent side effects are not batched, so they run at the foreground rate no matter
     // how the session is scheduled. See addUrgentSideEffect(_:).
     private static let urgentSideEffectMaximumDelay = foregroundSideEffectPeriod
+    // A title change in a hidden session is deferred as long as a visible session's side
+    // effects are, so it still coalesces with a prompt being redrawn around it. Expedited
+    // flushes are at most this often, fast enough for a spinner that changes every 100 ms
+    // without letting a title flood drag the rest of a hidden session's side effects up to
+    // the foreground rate.
+    private static let titleChangeDeferral = foregroundSideEffectPeriod / 2.0
+    private static let titleChangeMinimumInterval = 0.1
     @objc var isBackgroundSession = false {
         didSet {
-#if DEBUG
+#if ITERM_DEBUG
             iTermGCD.assertSafe(forMutationQueue: queue)
 #endif
             if isBackgroundSession != oldValue {
@@ -588,9 +596,6 @@ private class TokenExecutorImpl {
     }
 
     func pause() -> Unpauser {
-#if DEBUG
-        assertQueue()
-#endif
         if pauseCount.addOther() && gDebugLogging.boolValue {
             DLog("Pause")
         }
@@ -623,21 +628,21 @@ private class TokenExecutorImpl {
     }
 
     private var isPaused: Bool {
-#if DEBUG
+#if ITERM_DEBUG
         assertQueue()
 #endif
         return pauseCount.isPaused || iTermAtomicInt64Get(TokenExecutor.globalPauseCount) > 0
     }
 
     func invalidate() {
-#if DEBUG
+#if ITERM_DEBUG
         assertQueue()
 #endif
         tokenQueue.removeAll()
     }
 
     func discardTokensFromPTY() {
-#if DEBUG
+#if ITERM_DEBUG
         assertQueue()
 #endif
         tokenQueue.removeAllNormalPriority()
@@ -674,7 +679,7 @@ private class TokenExecutorImpl {
     func scheduleHighPriorityTask(_ task: @escaping TokenExecutorTask, syncAllowed: Bool) {
         taskQueue.append(task)
         if syncAllowed {
-#if DEBUG
+#if ITERM_DEBUG
             assertQueue()
 #endif
             if executingCount == 0 {
@@ -839,6 +844,12 @@ private class TokenExecutorImpl {
         sideEffectScheduler.markNeedsUpdateDeferredByHalfPeriod()
     }
 
+    // See TokenExecutor.expediteForTitleChange().
+    func expediteForTitleChange() {
+        sideEffectScheduler.markNeedsUpdate(deferredBy: Self.titleChangeDeferral,
+                                            notMoreOftenThan: Self.titleChangeMinimumInterval)
+    }
+
     // Any queue
     func setSideEffectFlag(value: Int64) {
         noteStateSideEffectScheduled()
@@ -906,7 +917,7 @@ private class TokenExecutorImpl {
         }
     }
 
-#if DEBUG
+#if ITERM_DEBUG || DEBUG
     private func assertQueue() {
         iTermGCD.assertSafe(forMutationQueue: queue)
     }
@@ -919,7 +930,7 @@ private class TokenExecutorImpl {
 
     private func execute() {
         DLog("execute()")
-#if DEBUG
+#if ITERM_DEBUG
         assertQueue()
 #endif
         if TokenExecutor.enableTimingStats {
@@ -1128,7 +1139,7 @@ private class TokenExecutorImpl {
 
     func rollBackCurrentToken() {
         if gDebugLogging.boolValue { DLog("roll back current token") }
-#if DEBUG
+#if ITERM_DEBUG
         assertQueue()
 #endif
         commit = false
@@ -1157,7 +1168,7 @@ private class TokenExecutorImpl {
 
     private func executeHighPriorityTasks(until stopCondition: () -> Bool) {
         if gDebugLogging.boolValue { DLog("begin") }
-#if DEBUG
+#if ITERM_DEBUG
         assertQueue()
 #endif
         executingCount += 1
@@ -1307,6 +1318,12 @@ class PeriodicScheduler: NSObject {
     // reset in when `period` is longer than a caller can tolerate. Guarded by mutex.
     private var pendingResetDeadline: DispatchTime?
     private var resetGeneration = 0
+    // State for markNeedsUpdate(deferredBy:notMoreOftenThan:). The next request's deadline
+    // must be at least the minimum interval after rateLimitedIntervalStart: the deadline
+    // given to the most recent request, or the time of the flush that served it if that
+    // came sooner. Guarded by mutex.
+    private var rateLimitedIntervalStart: DispatchTime?
+    private var rateLimitedFlushPending = false
 
     @objc(initWithQueue:period:block:)
     init(_ queue: DispatchQueue, period: TimeInterval, action: @escaping () -> ()) {
@@ -1354,14 +1371,64 @@ class PeriodicScheduler: NSObject {
     private func armDeferredFlush(delay explicitDelay: TimeInterval?) {
         let now = DispatchTime.now()
         mutex.sync {
-            let delay = explicitDelay ?? (_period / 2.0)
             _needsUpdate = true
-            if let pendingDeferredDeadline, pendingDeferredDeadline <= now + delay {
-                DLog("A deferred flush is already armed and is at least this soon")
+            armDeferredFlushLocked(delay: explicitDelay ?? (_period / 2.0), from: now)
+        }
+    }
+
+    // Caller must hold the mutex. Arms a deferred flush `delay` from `now` unless the one
+    // already armed is at least that soon.
+    private func armDeferredFlushLocked(delay: TimeInterval, from now: DispatchTime) {
+        if let pendingDeferredDeadline, pendingDeferredDeadline <= now + delay {
+            DLog("A deferred flush is already armed and is at least this soon")
+            return
+        }
+        DLog("Arm deferred flush \(delay) from now")
+        deferAfterDelay(delay, from: now)
+    }
+
+    // Like markNeedsUpdate(deferred:) but escapes `period` when it is longer than
+    // `minimumInterval`, so the flush comes `deferral` from now even while throttled.
+    // A request's deadline is at least `minimumInterval` after the flush that served the
+    // previous request, which bounds how often this can flush. A request made while an
+    // earlier one is still owed a flush does nothing, because that flush drains everything
+    // queued before it.
+    //
+    // When `period` is no longer than `minimumInterval` there is nothing to escape, so
+    // this is an ordinary deferred request. That keeps it from adding flushes on top of a
+    // visible session's own rate.
+    //
+    // The motivating case is a title change in a hidden session: the tab bar shows it
+    // even though the session's contents are hidden, so an animated title would otherwise
+    // advance only once per background period.
+    @objc(markNeedsUpdateDeferredBy:notMoreOftenThan:)
+    func markNeedsUpdate(deferredBy deferral: TimeInterval,
+                         notMoreOftenThan minimumInterval: TimeInterval) {
+        let now = DispatchTime.now()
+        mutex.sync {
+            _needsUpdate = true
+            guard minimumInterval < _period else {
+                armDeferredFlushLocked(delay: deferral, from: now)
                 return
             }
-            DLog("Arm deferred flush \(delay) from now")
-            deferAfterDelay(delay, from: now)
+            if rateLimitedFlushPending {
+                DLog("A rate-limited flush is already owed and will carry this update")
+                return
+            }
+            var deadline = now + deferral
+            if let rateLimitedIntervalStart, rateLimitedIntervalStart + minimumInterval > deadline {
+                deadline = rateLimitedIntervalStart + minimumInterval
+            }
+            rateLimitedIntervalStart = deadline
+            rateLimitedFlushPending = true
+            let delay = TimeInterval(deadline.uptimeNanoseconds - now.uptimeNanoseconds) / TimeInterval(NSEC_PER_SEC)
+            DLog("Arm rate-limited flush \(delay) from now")
+            armDeferredFlushLocked(delay: delay, from: now)
+            if _updatePending {
+                // The deferred flush would find the scheduler throttled, so the reset has to
+                // come at the same deadline for the flush to happen then.
+                pullInArmedResetLocked(within: delay)
+            }
         }
     }
 
@@ -1505,6 +1572,12 @@ class PeriodicScheduler: NSObject {
 
         resetAfterDelay(_period)
         _needsUpdate = false
+        if rateLimitedFlushPending {
+            // Measure the next request's interval from this flush, which may have come
+            // before the deadline the owed request was given.
+            rateLimitedFlushPending = false
+            rateLimitedIntervalStart = DispatchTime.now()
+        }
         DLog("Periodic scheduler performing action")
         action()
     }

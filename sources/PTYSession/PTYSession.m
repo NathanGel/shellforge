@@ -31,7 +31,6 @@
 #import "NSTextField+iTerm.h"
 #import "NSThread+iTerm.h"
 #import "NSURL+iTerm.h"
-#import "NSUserDefaults+iTerm.h"
 #import "NSView+RecursiveDescription.h"
 #import "NSView+iTerm.h"
 #import "NSWindow+PSM.h"
@@ -96,13 +95,11 @@
 #import "iTermBadgeLabel.h"
 #import "iTermBuiltInFunctions.h"
 #import "iTermBuriedSessions.h"
-#import "iTermCacheableImage.h"
 #import "iTermCapturedOutputMark.h"
 #import "iTermCarbonHotKeyController.h"
 #import "iTermCharacterSource.h"
 #import "iTermColorMap.h"
 #import "iTermColorPresets.h"
-#import "iTermColorSuggester.h"
 #import "iTermCommandHistoryCommandUseMO+Additions.h"
 #import "iTermCommandRunnerPool.h"
 #import "iTermComposerManager.h"
@@ -150,6 +147,7 @@
 #import "iTermPrintGuard.h"
 #import "iTermProcessCache.h"
 #import "iTermProfilePreferences.h"
+#import "iTermProfileReadRecorder.h"
 #import "iTermPromptOnCloseReason.h"
 #import "iTermRateLimitedUpdate.h"
 #import "iTermRawKeyMapper.h"
@@ -169,12 +167,13 @@
 #import "iTermSessionLauncher.h"
 #import "iTermSessionNameController.h"
 #import "iTermSessionTitleBuiltInFunction.h"
-#import "iTermSetFindStringNotification.h"
 #import "iTermSharedImageStore.h"
 #import "iTermShellHistoryController.h"
+#import "iTermLSOF.h"
 #import "iTermShortcut.h"
 #import "iTermShortcutInputView.h"
 #import "iTermSlowOperationGateway.h"
+#import "iTermSyntheticConfParser.h"
 #import "iTermSnippetsModel.h"
 #import "iTermSoundPlayer.h"
 #import "iTermStandardKeyMapper.h"
@@ -198,7 +197,6 @@
 #import "iTermUserDefaults.h"
 #import "iTermUserDefaultsObserver.h"
 #import "iTermVariableReference.h"
-#import "iTermVariableScope+Global.h"
 #import "iTermVariableScope+Session.h"
 #import "iTermVariableScope.h"
 #import "iTermWarning.h"
@@ -248,6 +246,7 @@ NSString *const PTYCommandDidExitUserInfoKeyDirectory = @"Directory";
 NSString *const PTYCommandDidExitUserInfoKeyDataSource = @"Data Source";
 NSString *const PTYCommandDidExitUserInfoKeyStartLine = @"Line";
 NSString *const PTYCommandDidExitUserInfoKeyLineCount = @"Count";
+NSString *const PTYCommandDidExitUserInfoKeyDroppedLineCount = @"Dropped Count";
 NSString *const PTYCommandDidExitUserInfoKeyURL = @"URL";
 
 NSString *const kPTYSessionTmuxFontDidChange = @"kPTYSessionTmuxFontDidChange";
@@ -258,11 +257,13 @@ static NSString *const kSilenceAnnoyingBellAutomatically = @"NoSyncSilenceAnnoyi
 static NSString *const kTurnOffMouseReportingOnHostChangeUserDefaultsKey = @"NoSyncTurnOffMouseReportingOnHostChange";
 static NSString *const kTurnOffFocusReportingOnHostChangeUserDefaultsKey = @"NoSyncTurnOffFocusReportingOnHostChange";
 static NSString *const kTurnOffDEC2048OnHostChangeUserDefaultsKey = @"NoSyncTurnOffDEC2048OnHostChange";
+static NSString *const kTurnOffDEC2031OnHostChangeUserDefaultsKey = @"NoSyncTurnOffDEC2031OnHostChange";
 
 // This used to be only for host change but now it also runs off an expectation
 static NSString *const kTurnOffMouseReportingOnAutodetectAnnouncementIdentifier = @"TurnOffMouseReportingOnHostChange";
 static NSString *const kTurnOffFocusReportingOnHostChangeAnnouncementIdentifier = @"TurnOffFocusReportingOnHostChange";
 static NSString *const kTurnOffDEC2048OnAutodetectAnnouncementIdentifier = @"TurnOffDEC2048OnHostChange";
+static NSString *const kTurnOffDEC2031OnAutodetectAnnouncementIdentifier = @"TurnOffDEC2031OnHostChange";
 
 static NSString *const kShellIntegrationOutOfDateAnnouncementIdentifier =
     @"kShellIntegrationOutOfDateAnnouncementIdentifier";
@@ -347,6 +348,7 @@ static NSString *const SESSION_ARRANGEMENT_CHANNEL_ID = @"Channel ID";  // NSStr
 static NSString *const SESSION_ARRANGEMENT_TIMESTAMP_BASELINE = @"Timestamp Baseline"; // NSNumber
 static NSString *const SESSION_ARRANGEMENT_BROWSER_TARGET = @"Browser Target";  // String
 static NSString *const SESSION_ARRANGEMENT_TAB_STATUS = @"Tab Status";  // NSDictionary
+static NSString *const SESSION_ARRANGEMENT_SNOOZE = @"Snooze";  // NSDictionary, opaque to PTYSession. See iTermSessionStatusController.
 static NSString *const SESSION_ARRANGEMENT_SESSION_NOTE = @"Session Note";  // NSDictionary (graph-encoded)
 static NSString *const SESSION_ARRANGEMENT_CLIPPINGS = @"Clippings";  // NSArray<NSDictionary<NSString *, NSString *> *>, see PTYSessionClipping. Belongs to the leader of the peer group.
 static NSString *const SESSION_ARRANGEMENT_CLIPPINGS_VISIBLE = @"Clippings Visible";  // BOOL
@@ -356,9 +358,11 @@ static NSString *const SESSION_ARRANGEMENT_AUTO_SEND_CLIPPINGS_WHEN_IDLE = @"Aut
 static NSString *const SESSION_ARRANGEMENT_AUTO_REQUEST_REVIEW_WHEN_IDLE = @"Auto Request Review When Idle";  // BOOL. Main session's toolbar toggle state.
 static NSString *const SESSION_ARRANGEMENT_FRAMER_PANE = @"Framer Pane";  // NSDictionary from -framerPaneArrangement: a workgroup peer running as a pane of its leader's framer, which it reattaches to after a restart.
 static NSString *const SESSION_ARRANGEMENT_WORKGROUP = @"Workgroup";  // NSDictionary, opaque to PTYSession. Owned by iTermWorkgroupRestoration. Present on the visible/anchor member of a peer group; embeds the other (buried) members' arrangements so the workgroup can be rebuilt on relaunch.
+static NSString *const SESSION_ARRANGEMENT_AGENT_CONVERSATION = @"Agent Conversation";  // NSDictionary from iTermAgentConversationRecord. Only saved with contents.
 static NSString *const SESSION_ARRANGEMENT_CODE_REVIEW_LAST_PROMPT = @"Code Review Last Prompt";  // NSString. The prompt text the user last submitted in a code-review session, so a reload after restore defaults to their edited prompt.
 static NSString *const SESSION_ARRANGEMENT_INLINE_CHAT_ID = @"Inline Chat ID";  // NSString. Chat hosted in this session's inline AI chat gutter panel.
 static NSString *const SESSION_ARRANGEMENT_INLINE_CHAT_VISIBLE = @"Inline Chat Visible";  // BOOL. Whether that panel was showing.
+static NSString *const SESSION_ARRANGEMENT_KITTY_DND = @"Kitty DnD";  // NSDictionary. The program's Kitty drag-and-drop registrations, restored only when reattaching to it.
 
 // Keys for dictionary in SESSION_ARRANGEMENT_PROGRAM
 NSString *const kProgramType = @"Type";  // Value will be one of the kProgramTypeXxx constants.
@@ -419,7 +423,9 @@ typedef NS_ENUM(NSUInteger, iTermSSHState) {
 
 typedef NS_ENUM(NSUInteger, PTYSessionTurdType) {
     PTYSessionTurdTypeMouseReporting,
-    PTYSessionTurdTypeDEC2048
+    PTYSessionTurdTypeDEC2048,
+    // Unsolicited light/dark mode reports (CSI ? 997 ; Ps n).
+    PTYSessionTurdTypeDEC2031
 };
 
 @interface PTYSession(AppSwitching)<iTermAppSwitchingPreventionDetectorDelegate>
@@ -430,6 +436,8 @@ typedef NS_ENUM(NSUInteger, PTYSessionTurdType) {
 // this, and the gateway stops reading while it is full. Made when the session first becomes a
 // gateway and kept, so a monitor waiting on it is never left with a stale one.
 @property (atomic, retain) iTermByteBudget *tmuxOutputBudget;
+// Creates the Kitty drag-and-drop bridge on first use.
+@property (nonatomic, readonly) iTermKittyDnDBridge *lazyKittyDnDBridge;
 @end
 
 // Background-drawing delegate used when rendering a screenshot. It forwards to the
@@ -465,6 +473,10 @@ typedef NS_ENUM(NSUInteger, PTYSessionTurdType) {
 @end
 
 @implementation PTYSession {
+    // For -knownWorkingDirectory when nothing else knows the directory.
+    BOOL _knownWorkingDirectoryLookupInProgress;
+    NSTimeInterval _knownWorkingDirectoryLastLookupTime;
+    NSString *_knownWorkingDirectoryLookupResult;
     // See -isTmuxBuried and -hasBeenTmuxBuried.
     BOOL _tmuxBuried;
     BOOL _hasBeenTmuxBuried;
@@ -692,6 +704,9 @@ typedef NS_ENUM(NSUInteger, PTYSessionTurdType) {
 
     // Absolute line number where touchbar status changed.
     long long _statusChangedAbsLine;
+    // The absolute line a Stop Scrolling trigger matched, to scroll to once this thread's copy of
+    // the screen has it, or -1.
+    long long _stopScrollingAbsLine;
 
     iTermUpdateCadenceController *_cadenceController;
 
@@ -707,6 +722,8 @@ typedef NS_ENUM(NSUInteger, PTYSessionTurdType) {
     iTermSwiftyString *_badgeSwiftyString;
     iTermSwiftyString *_autoNameSwiftyString;
     iTermSwiftyString *_subtitleSwiftyString;
+    // Evaluates rich tab content lines. nil while rich tab content is off.
+    iTermTabContentEvaluator *_tabContentEvaluator;
     iTermSwiftyString *_backgroundImageSwiftyString;
 
     // Owns the session's tab status and when a status scoped to an operation
@@ -721,6 +738,15 @@ typedef NS_ENUM(NSUInteger, PTYSessionTurdType) {
     // heard about. Copied from each report rather than counted here, so a
     // side effect that never arrived cannot leave the two out of step for good.
     NSInteger _progressGenerationSeen;
+
+    // Takes down an OSC 9;4 progress bar that has gone without an update for
+    // too long. Not retained: the run loop holds it until it fires. Each
+    // report moves its fire date instead of scheduling another timer.
+    NSTimer *_progressExpirationTimer;
+    // The newest OSC 9;4 report, which the timer takes down only if nothing
+    // has changed the bar since.
+    VT100ScreenProgress _expiringProgress;
+    NSInteger _expiringProgressGeneration;
 
     // Set while the OSC 7501 records are changing the tab status.
     BOOL _applyingProgramStatus;
@@ -749,7 +775,10 @@ typedef NS_ENUM(NSUInteger, PTYSessionTurdType) {
     iTermVariableReference *_jobPidRef;
     iTermCacheableImage *_customIcon;
     CGContextRef _metalContext;
-    CGContextRef _metalContextDoubleWidth;  // 2x size, created on demand for DECDWL/DECDHL
+    // For DECDWL and DECDHL glyphs. Created on first use and released along with _metalContext.
+    CGContextRef _metalContextDoubleWidth;
+    // The glyph size in pixels that _metalContext was made for.
+    CGSize _metalContextScaledGlyphSize;
     BOOL _errorCreatingMetalContext;
 
     id<iTermKeyMapper> _keyMapper;
@@ -818,7 +847,7 @@ typedef NS_ENUM(NSUInteger, PTYSessionTurdType) {
 
     // Have we finished loading the address book and color map initially?
     BOOL _profileInitialized;
-    iTermUserDefaultsObserver *_disableTransparencyInKeyWindowObserver;
+    iTermUserDefaultsObserver *_userDefaultsObserver;
     VT100MutableScreenConfiguration *_config;
 
     BOOL _profileDidChange;
@@ -896,6 +925,7 @@ typedef NS_ENUM(NSUInteger, PTYSessionTurdType) {
     // colors and the minimal-theme appearance, which is expensive).
     NSColor *_browserBackgroundColor;
     iTermRateLimitedUpdate *_browserBackgroundColorRateLimit;
+    iTermRateLimitedUpdate *_wordAtCursorRateLimit;
 
     // Disables short-lived session warning so the user can read the error.
     BOOL _execDidFail;
@@ -1090,6 +1120,7 @@ typedef NS_ENUM(NSUInteger, PTYSessionTurdType) {
         _customEscapeSequenceNotifications = [[NSMutableDictionary alloc] init];
         _metalDisabledTokens = [[NSMutableSet alloc] init];
         _statusChangedAbsLine = -1;
+        _stopScrollingAbsLine = -1;
         _nameController = [[iTermSessionNameController alloc] init];
         _nameController.delegate = self;
         _metalGlue = [[iTermMetalGlue alloc] init];
@@ -1107,14 +1138,16 @@ typedef NS_ENUM(NSUInteger, PTYSessionTurdType) {
         iTermStandardKeyMapper *standardKeyMapper = [[iTermStandardKeyMapper alloc] init];
         standardKeyMapper.delegate = self;
         _keyMapper = standardKeyMapper;
-        _disableTransparencyInKeyWindowObserver = [[iTermUserDefaultsObserver alloc] init];
-        [_disableTransparencyInKeyWindowObserver observeKey:kPreferenceKeyDisableTransparencyForKeyWindow block:^{
+        _userDefaultsObserver = [[iTermUserDefaultsObserver alloc] init];
+        [_userDefaultsObserver observeKey:kPreferenceKeyDisableTransparencyForKeyWindow block:^{
             dispatch_async(dispatch_get_main_queue(), ^{
                 [weakSelf useTransparencyDidChange];
             });
         }];
         _expect = [[iTermExpect alloc] initDry:YES];
         _eventTriggerEvaluator = [[iTermEventTriggerEvaluator alloc] initWithSessionDescription:_guid];
+        // The screen has no delegate to perform trigger actions until -setScreenSize:parent:.
+        [_eventTriggerEvaluator holdFiring];
         __weak VT100Screen *weakScreen = _screen;
         _eventTriggerEvaluator.fireTriggerHandler = ^(Trigger *trigger, NSArray<NSString *> *capturedStrings, BOOL useInterpolation) {
             [weakScreen fireEventTrigger:trigger capturedStrings:capturedStrings useInterpolation:useInterpolation];
@@ -1239,8 +1272,7 @@ typedef NS_ENUM(NSUInteger, PTYSessionTurdType) {
                                                                selector:@selector(activeSpaceDidChange:)
                                                                    name:NSWorkspaceActiveSpaceDidChangeNotification
                                                                  object:nil];
-        [[iTermUserDefaults userDefaults] it_addObserverForKey:kPreferenceKeyTabStyle
-                                                              block:^(id _Nonnull newValue) {
+        [_userDefaultsObserver observeKey:kPreferenceKeyTabStyle block:^{
             [weakSelf themeDidChange];
         }];
         [NSApp addObserver:self
@@ -1332,6 +1364,7 @@ ITERM_WEAKLY_REFERENCEABLE
     [_nonTextPasteHelper release];
     [_backgroundImage release];
     [_antiIdleTimer invalidate];
+    [_progressExpirationTimer invalidate];
     [_cadenceController release];
     [_originalProfile release];
     [_liveSession release];
@@ -1352,6 +1385,7 @@ ITERM_WEAKLY_REFERENCEABLE
     [_userVariables release];
     [_program release];
     [_customShell release];
+    [_agentConversation release];
     [_environment release];
     [_commands release];
     [_bellRate release];
@@ -1362,6 +1396,7 @@ ITERM_WEAKLY_REFERENCEABLE
     [_substitutions release];
     [_automaticProfileSwitcher release];
     [_directoryTracker release];
+    [_knownWorkingDirectoryLookupResult release];
 
     [_keyLabels release];
     [_keyLabelsStack release];
@@ -1381,6 +1416,8 @@ ITERM_WEAKLY_REFERENCEABLE
     [_badgeSwiftyString release];
     [_backgroundImageSwiftyString release];
     [_subtitleSwiftyString release];
+    [_tabContentEvaluator invalidate];
+    [_tabContentEvaluator release];
     [_tabStatusController release];
     [_programStatusController release];
     [_programStatusNotifier release];
@@ -1401,9 +1438,7 @@ ITERM_WEAKLY_REFERENCEABLE
     if (_metalContext) {
         CGContextRelease(_metalContext);
     }
-    if (_metalContextDoubleWidth) {
-        CGContextRelease(_metalContextDoubleWidth);
-    }
+    [self releaseMetalContextDoubleWidth];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 
     [_backgroundImageRotator release];
@@ -1414,9 +1449,13 @@ ITERM_WEAKLY_REFERENCEABLE
     }
 
     [_cursorGuideColor release];
+    [_badgeColor release];
+    [_resolvedTabColor release];
     [_browserBackgroundColor release];
     [_browserBackgroundColorRateLimit invalidate];
     [_browserBackgroundColorRateLimit release];
+    [_wordAtCursorRateLimit invalidate];
+    [_wordAtCursorRateLimit release];
     [_textview release];  // I'm not sure it's ever nonnil here
     [_currentMarkOrNotePosition release];
     [_graphicSource release];
@@ -1454,7 +1493,7 @@ ITERM_WEAKLY_REFERENCEABLE
     [_asyncFilter release];
     [_contentSubscribers release];
     [_foundingArrangement release];
-    [_disableTransparencyInKeyWindowObserver release];
+    [_userDefaultsObserver release];
     [_preferredProxyIcon release];
     [_savedStateForZoom release];
     [_config release];
@@ -1722,6 +1761,7 @@ ITERM_WEAKLY_REFERENCEABLE
                      externalAttributeIndex:iTermImmutableMetadataGetExternalAttributesIndex(metadata)
                                continuation:continuation
                                    rtlFound:metadata.rtlFound
+                                 imageFound:metadata.imageFound
                               lineAttribute:metadata.lineAttribute];
         }];
     }];
@@ -1973,6 +2013,13 @@ ITERM_WEAKLY_REFERENCEABLE
                 // Input broadcasting is not restored.
                 continue;
             }
+            if ([key isEqualToString:iTermVariableKeyStatusDetail] ||
+                [key isEqualToString:iTermVariableKeyStatusColor]) {
+                // Comes from the tab status, which is restored below and sets
+                // it. A detail saved without a status to go with it would
+                // otherwise come back on its own.
+                continue;
+            }
             if ([key isEqualToString:iTermVariableKeySessionID] ||
                 [key isEqualToString:iTermVariableKeySessionTermID]) {
                 // Identity is owned by _guid/-setGuid: and the global session map;
@@ -2069,6 +2116,12 @@ ITERM_WEAKLY_REFERENCEABLE
         if (restoredTabStatus) {
             [aSession.tabStatusController adoptRestoredStatus:restoredTabStatus];
             [[iTermSessionStatusController instance] tabStatusDidChange:restoredTabStatus];
+            // After the status, whose restoration would otherwise wake it.
+            NSDictionary *snooze = [NSDictionary castFrom:arrangement[SESSION_ARRANGEMENT_SNOOZE]];
+            if (snooze) {
+                [[iTermSessionStatusController instance] restoreSnoozeFromArrangement:snooze
+                                                                            sessionID:aSession.guid];
+            }
         }
     }
     if (didRestoreContents && attachedToServer) {
@@ -2080,6 +2133,12 @@ ITERM_WEAKLY_REFERENCEABLE
         }
         if (arrangement[SESSION_ARRANGEMENT_CURSOR_GUIDE]) {
             aSession.textview.highlightCursorLine = [arrangement[SESSION_ARRANGEMENT_CURSOR_GUIDE] boolValue];
+        }
+        // The program registered for drag-and-drop once, at startup, and is still
+        // running, so it will not register again.
+        NSDictionary *kittyDnDState = [NSDictionary castFrom:arrangement[SESSION_ARRANGEMENT_KITTY_DND]];
+        if (kittyDnDState) {
+            [aSession.lazyKittyDnDBridge restoreRegistrationState:kittyDnDState];
         }
         [aSession.directoryTracker recordLastRemoteHost:aSession.screen.lastRemoteHost];
     }
@@ -2122,8 +2181,16 @@ ITERM_WEAKLY_REFERENCEABLE
         if (arrangementProfile) {
             if (arrangementProfile[KEY_NAME] == nil ||
                 arrangementProfile[KEY_GUID] == nil) {
-                [aSession.naggingController offerToFixSessionWithBrokenArrangementProfileIn:arrangementName
-                                                                                       guid:arrangement[SESSION_ARRANGEMENT_GUID]];
+                // Assigning a profile saves it into the named arrangement, finding this session
+                // there by its GUID. Without both there is nothing to save it to.
+                NSString *sessionGUID = arrangement[SESSION_ARRANGEMENT_GUID];
+                if (arrangementName && sessionGUID) {
+                    [aSession.naggingController offerToFixSessionWithBrokenArrangementProfileIn:arrangementName
+                                                                                           guid:sessionGUID];
+                } else {
+                    DLog(@"Not offering to fix the broken profile: arrangement name %@, session GUID %@",
+                         arrangementName, sessionGUID);
+                }
             }
         }
     }
@@ -2180,6 +2247,22 @@ ITERM_WEAKLY_REFERENCEABLE
                                           partialAttachments:nil
                                                      options:nil];
     return [session retain];
+}
+
+// Whether the arrangement records how the session's program was launched (command, substitutions,
+// and so on) so restoration can reuse it instead of recomputing the command from the profile. Very
+// old arrangements predate these keys. The environment is not required: arrangements encoded without
+// contents omit it on purpose, and restoration then launches with an empty one (issue 13216).
++ (BOOL)arrangementHasSavedProgramData:(NSDictionary *)arrangement {
+    NSDictionary *program = [NSDictionary castFrom:arrangement[SESSION_ARRANGEMENT_PROGRAM]];
+    NSString *type = program[kProgramType];
+    if (![type isEqualToString:kProgramTypeShellLauncher] &&
+        ![type isEqualToString:kProgramTypeCommand] &&
+        ![type isEqualToString:kProgramTypeCustomShell]) {
+        return NO;
+    }
+    return (arrangement[SESSION_ARRANGEMENT_IS_UTF_8] != nil &&
+            arrangement[SESSION_ARRANGEMENT_SUBSTITUTIONS] != nil);
 }
 
 + (PTYSession *)sessionFromArrangement:(NSDictionary *)arrangement
@@ -2382,7 +2465,7 @@ ITERM_WEAKLY_REFERENCEABLE
     [aSession loadInitialColorTableAndResetCursorGuide];
     aSession.delegate = delegate;
 
-    BOOL haveSavedProgramData = YES;
+    const BOOL haveSavedProgramData = [self arrangementHasSavedProgramData:arrangement];
     if ([arrangement[SESSION_ARRANGEMENT_PROGRAM] isKindOfClass:[NSDictionary class]]) {
         NSDictionary *dict = arrangement[SESSION_ARRANGEMENT_PROGRAM];
         if ([dict[kProgramType] isEqualToString:kProgramTypeShellLauncher]) {
@@ -2392,11 +2475,7 @@ ITERM_WEAKLY_REFERENCEABLE
         } else if ([dict[kProgramType] isEqualToString:kProgramTypeCustomShell]) {
             aSession.program = [ITAddressBookMgr shellLauncherCommandWithCustomShell:dict[kCustomShell]];
             aSession.customShell = dict[kCustomShell];
-        } else {
-            haveSavedProgramData = NO;
         }
-    } else {
-        haveSavedProgramData = NO;
     }
     if (arrangement[SESSION_ARRANGEMENT_PENDING_JUMPS]) {
         aSession->_pendingJumps = [[[NSArray castFrom:arrangement[SESSION_ARRANGEMENT_PENDING_JUMPS]] mapWithBlock:^id _Nullable(id  _Nonnull data) {
@@ -2406,14 +2485,15 @@ ITERM_WEAKLY_REFERENCEABLE
 
     if (arrangement[SESSION_ARRANGEMENT_ENVIRONMENT]) {
         aSession.environment = arrangement[SESSION_ARRANGEMENT_ENVIRONMENT];
-    } else {
-        haveSavedProgramData = NO;
+    }
+
+    NSDictionary *agentConversation = [NSDictionary castFrom:arrangement[SESSION_ARRANGEMENT_AGENT_CONVERSATION]];
+    if (agentConversation) {
+        aSession.agentConversation = [[[iTermAgentConversationRecord alloc] initWithDictionary:agentConversation] autorelease];
     }
 
     if (arrangement[SESSION_ARRANGEMENT_IS_UTF_8]) {
         aSession.isUTF8 = [arrangement[SESSION_ARRANGEMENT_IS_UTF_8] boolValue];
-    } else {
-        haveSavedProgramData = NO;
     }
 
     aSession.shortLivedSingleUse = [arrangement[SESSION_ARRANGEMENT_SHORT_LIVED_SINGLE_USE] boolValue];
@@ -2425,8 +2505,6 @@ ITERM_WEAKLY_REFERENCEABLE
 
     if (arrangement[SESSION_ARRANGEMENT_SUBSTITUTIONS]) {
         aSession.substitutions = arrangement[SESSION_ARRANGEMENT_SUBSTITUTIONS];
-    } else {
-        haveSavedProgramData = NO;
     }
 
     if (arrangement[SESSION_ARRANGEMENT_REUSABLE_COOKIE]) {
@@ -2440,6 +2518,10 @@ ITERM_WEAKLY_REFERENCEABLE
                             (arrangement[SESSION_ARRANGEMENT_BROWSER_STATE] != nil || contents) &&
                             [iTermAdvancedSettingsModel restoreWindowContents]);
     BOOL attachedToServer = NO;
+    // Set when restoration starts a new job in place of one that is gone, which is when an agent
+    // conversation that was running here can be offered for resuming.
+    __block BOOL relaunchedWithContents = NO;
+    __block NSString *relaunchDirectory = nil;
     // Opaque workgroup peer-group descriptor, owned by
     // iTermWorkgroupRestoration. Read once: used both by the inhibit-relaunch
     // decision below and by the restoration-coordinator registration later.
@@ -2703,6 +2785,13 @@ ITERM_WEAKLY_REFERENCEABLE
             const BOOL forceOldCWD = (contents != nil ||
                                       [options[PTYSessionArrangementOptionsForceOldCWD] boolValue]) && oldCWD.length;
             DLog(@"Running command...");
+            // Contents mean system window restoration (or something like it, such as undoing a
+            // close): the arrangement describes this session, not a new copy of it. An archive
+            // (such as undoing a close after the live undo window) restores contents too but
+            // never launches a shell (it exits once its contents are in place), so it is not a
+            // relaunch: offering to resume an agent there would type into an exited session.
+            relaunchedWithContents = (contents != nil && !isArchive);
+            relaunchDirectory = forceOldCWD ? oldCWD : nil;
 
             NSDictionary *environmentArg = @{};
             NSString *commandArg = nil;
@@ -2801,6 +2890,14 @@ ITERM_WEAKLY_REFERENCEABLE
                                            tmuxDCSIdentifier:tmuxDCSIdentifier
                                               missingProfile:missingProfile];
         [aSession didFinishInitialization];
+        if (relaunchedWithContents) {
+            NSArray *savedAncestors = [NSArray castFrom:arrangement[SESSION_ARRANGEMENT_FOREGROUND_JOB_ANCESTORS]];
+            [[iTermAgentConversationResumeOffers shared] sessionDidRelaunch:aSession
+                                                            launchDirectory:relaunchDirectory
+                                                     foregroundJobAncestors:[savedAncestors filteredArrayUsingBlock:^BOOL(id element) {
+                return [element isKindOfClass:[NSString class]];
+            }]];
+        }
     };
     if ([aSession.profile[KEY_AUTOLOG] boolValue]) {
         [aSession retain];
@@ -2846,7 +2943,7 @@ ITERM_WEAKLY_REFERENCEABLE
     return [[[iTermAsciicastMetadata alloc] initWithWidth:_screen.width
                                                    height:_screen.height
                                                   command:_program ?: @""
-                                                    title:[[self name] stringByTrimmingTrailingWhitespace] ?: @""
+                                                    title:[[self name] it_stringByTrimmingTrailingWhitespace] ?: @""
                                               environment:environment
                                                        fg:[iTermProfilePreferences colorForKey:KEY_FOREGROUND_COLOR
                                                                                           dark:dark
@@ -3021,6 +3118,11 @@ ITERM_WEAKLY_REFERENCEABLE
 
     [self updateMetalDriver];
 
+    // Deliver event triggers that fired before the session was set up, such as a Variable
+    // Changed trigger on a tab variable that changed when a split pane joined its tab. This
+    // waits until the view, text view, grid size, terminal, and shell delegate are in place,
+    // since the held actions run now.
+    [_eventTriggerEvaluator resumeFiring];
     return YES;
 }
 
@@ -3121,7 +3223,7 @@ ITERM_WEAKLY_REFERENCEABLE
     // For non-live resizes (zoom, programmatic, etc.), refresh search immediately.
     // For live resizes, windowDidEndLiveResize: will handle it.
     if (!self.textview.window.inLiveResize) {
-        [self refreshSearchAfterResize];
+        [self refreshSearchIfActiveScrollingToFirstResult:YES];
     }
 }
 
@@ -3549,8 +3651,10 @@ ITERM_WEAKLY_REFERENCEABLE
     }
 
     NSString *suiteName = [iTermUserDefaults customSuiteName];
-    if (suiteName) {
-        env[@"IT2_SUITE"] = suiteName;
+    // Clients use IT2_SUITE only to find this instance's Application Support folder.
+    NSString *suiteDirectoryName = [iTermUserDefaults customSuiteDirectoryName];
+    if (suiteDirectoryName) {
+        env[@"IT2_SUITE"] = suiteDirectoryName;
     }
 
     [PTYSession applyIT2AppPathTo:env
@@ -4229,6 +4333,7 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
 - (void)terminate {
     RLog(@"terminate called from %@", [NSThread callStackSymbols]);
     [iTermShellforgeSignals ended:self.guid];  // Shellforge: its counters and typed prompt go with it.
+    [self cancelRemoteCommandBecauseSessionEnded];
     // tmuxMode is cleared below, before observers are notified.
     const BOOL wasTmuxClient = (self.tmuxMode == TMUX_CLIENT);
     [self forgetAITitleState];
@@ -4277,6 +4382,9 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
         [self stopTrackingRemoteTmuxPane];
     } else if (self.tmuxMode == TMUX_GATEWAY) {
         [_tmuxController detach];
+        // Once the gateway is released nothing reads tmux's replies, so answer now the
+        // commands that asked to be told when tmux will never reply.
+        [_tmuxGateway failCommandsThatWillNeverBeAnswered];
         [_tmuxGateway release];
         _tmuxGateway = nil;
     }
@@ -4328,6 +4436,9 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
     [[NSNotificationCenter defaultCenter] postNotificationName:iTermSessionWillTerminateNotification
                                                         object:self
                                                       userInfo:@{ iTermSessionWillTerminateWasTmuxClientKey: @(wasTmuxClient) }];
+    // Session Ended triggers fired in -setExited: above. Removing this session changes its tab's
+    // variables, and so does closing the rest of the window, so stop observing them now.
+    [_eventTriggerEvaluator stopFiring];
     [_delegate removeSession:self];
 
     _screen.delegate = nil;
@@ -4492,6 +4603,7 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
         _textview.delegate = self;
         _screen.terminalEnabled = YES;
         _screen.delegate = self;
+        [_eventTriggerEvaluator resumeFiring];
         if ([iTermAdvancedSettingsModel showLocationsInScrollbar] && [iTermAdvancedSettingsModel showMarksInScrollbar]) {
             _screen.intervalTreeObserver = self;
         }
@@ -4501,6 +4613,9 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
         NSDictionary *shortcutDictionary = [iTermProfilePreferences objectForKey:KEY_SESSION_HOTKEY inProfile:self.profile];
         iTermShortcut *shortcut = [iTermShortcut shortcutWithDictionary:shortcutDictionary];
         [[iTermSessionHotkeyController sharedInstance] setShortcut:shortcut forSession:self];
+
+        // The window's rich tab content settings may have changed meanwhile.
+        [self updateTabContent];
 
         [_view autorelease];  // This balances a retain in -terminate prior to calling -makeTerminationUndoable
         [[NSNotificationCenter defaultCenter] postNotificationName:PTYSessionRevivedNotification object:self];
@@ -5019,7 +5134,7 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
                                     userInfo:@{ NSLocalizedDescriptionKey: @"Session is not a tmux client" }];
         return nil;
     }
-    iTermTmuxOptionMonitor *mon = [_userTmuxOptionMonitors objectPassingTest:^BOOL(iTermTmuxOptionMonitor *candidate, NSUInteger index, BOOL *stop) {
+    iTermTmuxOptionMonitor *mon = [_userTmuxOptionMonitors it_objectPassingTest:^BOOL(iTermTmuxOptionMonitor *candidate, NSUInteger index, BOOL *stop) {
         return [candidate.format isEqualToString:tmuxFormat];
     }];
     if (!mon) {
@@ -5189,6 +5304,7 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
     }
 
     RLog(@"  brokenPipe: set exited = YES");
+    [self cancelRemoteCommandBecauseSessionEnded];
     // This posts PTYSessionExitedDidChangeNotification, so the sleep-prevention coordinator stops
     // counting this dead-but-open pane as a Prevent Sleep requester.
     [self cleanUpAfterBrokenPipe];
@@ -5264,6 +5380,11 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
     if (_shortLivedSingleUse) {
         return;
     }
+    if (![self.naggingController sessionEndedWithExecFailure:_execDidFail]) {
+        // Suppressed, so there is nothing to keep the content out from under. Leave it in place.
+        DLog(@"Restart announcement not shown; not moving screen content");
+        return;
+    }
     // The announcement covers the top rows of the session. Move short output, such as a custom
     // command's, down so it isn't hidden behind it.
     [_screen performBlockWithJoinedThreads:^(VT100Terminal *terminal,
@@ -5271,7 +5392,6 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
                                              id<VT100ScreenDelegate> delegate) {
         [mutableState moveScreenContentToBottom];
     }];
-    [self.naggingController sessionEndedWithExecFailure:_execDidFail];
 }
 
 - (BOOL)isRestartable {
@@ -6043,7 +6163,10 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
 }
 
 - (NSColor *)tabColorInProfile:(NSDictionary *)profile {
-    const BOOL dark = _screen.colorMap.darkMode;
+    return [self tabColorInProfile:profile dark:_screen.colorMap.darkMode];
+}
+
+- (NSColor *)tabColorInProfile:(NSDictionary *)profile dark:(BOOL)dark {
     if ([iTermProfilePreferences boolForTabColorKey:KEY_USE_TAB_COLOR dark:dark profile:profile]) {
         return [iTermProfilePreferences colorForTabColorKey:KEY_TAB_COLOR dark:dark profile:profile];
     }
@@ -6088,9 +6211,10 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
         [_overriddenFields addObject:KEY_CUSTOM_COMMAND];
     }
 
+    [self updateColorBaselinesFromSharedProfile:_originalProfile toSharedProfile:updatedProfile];
+
     if (!self.isDivorced) {
-        [self setPreferencesFromAddressBookEntry:updatedProfile];
-        [self setProfile:updatedProfile];
+        [self applyUpdatedProfile:updatedProfile];
         return;
     }
 
@@ -6160,8 +6284,30 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
 
     // Update saved state.
     [[ProfileModel sessionsInstance] setBookmark:temp withGuid:temp[KEY_GUID]];
-    [self setPreferencesFromAddressBookEntry:temp];
-    [self setProfile:temp];
+    [self applyUpdatedProfile:temp];
+}
+
+// A color baseline in _preEscapeSequenceColors is the value that a reset of an
+// escape-sequence color puts back. When the shared profile changes, a baseline
+// equal to the shared profile's old value is taken to have come from the
+// shared profile, so it is replaced with the new value; NSNull stands for a
+// key the profile lacks. A baseline that differs is taken to be a color set
+// for this session alone, and is kept.
+- (void)updateColorBaselinesFromSharedProfile:(NSDictionary *)oldSharedProfile
+                              toSharedProfile:(NSDictionary *)newSharedProfile {
+    for (NSString *key in [_preEscapeSequenceColors allKeys]) {
+        if (![self isColorBaselineKey:key]) {
+            continue;
+        }
+        id oldSharedValue = oldSharedProfile[key] ?: [NSNull null];
+        if (![_preEscapeSequenceColors[key] isEqual:oldSharedValue]) {
+            continue;
+        }
+        id newSharedValue = newSharedProfile[key] ?: [NSNull null];
+        DLog(@"Shared profile changed %@; update its color baseline from %@ to %@",
+             key, oldSharedValue, newSharedValue);
+        _preEscapeSequenceColors[key] = newSharedValue;
+    }
 }
 
 - (void)sessionProfileDidChange {
@@ -6180,7 +6326,12 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
     for (NSString *aKey in keys) {
         NSObject *sharedValue = _originalProfile[aKey];
         NSObject *newSessionValue = updatedProfile[aKey];
-        BOOL isEqual = [newSessionValue isEqual:sharedValue];
+        // Sending isEqual: to nil answers NO, so two missing values are
+        // compared with +object:isEqualToObject:, which treats them as equal.
+        // A key that neither profile has then stops being overridden, and the
+        // session follows the shared profile for it again, for example after a
+        // program resets a color the profile lacks.
+        BOOL isEqual = [NSObject object:newSessionValue isEqualToObject:sharedValue];
         BOOL isOverridden = [_overriddenFields containsObject:aKey];
         if (!isEqual && !isOverridden) {
             DLog(@"%p: %@ is now overridden because %@ != %@", self, aKey, newSessionValue, sharedValue);
@@ -6191,10 +6342,18 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
         }
     }
     DLog(@"After session profile change overridden keys are: %@", _overriddenFields);
-    [self setPreferencesFromAddressBookEntry:updatedProfile];
-    [self setProfile:updatedProfile];
+    [self applyUpdatedProfile:updatedProfile];
     [[NSNotificationCenter defaultCenter] postNotificationName:kSessionProfileDidChange
                                                         object:_profile[KEY_GUID]];
+}
+
+// Reloads this session from a changed version of its profile, doing only as much work as the
+// difference between the current profile and the new one calls for. See ProfileReloadScope.swift.
+- (void)applyUpdatedProfile:(Profile *)updatedProfile {
+    iTermProfileReloadPlan *plan = [iTermProfileReloadPlan planFromProfile:_profile
+                                                                 toProfile:updatedProfile];
+    [self setPreferencesFromAddressBookEntry:updatedProfile plan:plan];
+    [self setProfile:updatedProfile plan:plan];
 }
 
 - (BOOL)reloadProfile {
@@ -6265,6 +6424,18 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
     [self setBackgroundImagePath:_backgroundImageRotator.currentImage];
 }
 
+
+// A malformed profile (for example, a hand-edited or dynamic profile) can hold something other than
+// a color dictionary, and messaging it with -colorValueForKey: would throw.
+- (NSColor *)colorForKey:(NSString *)key inProfile:(Profile *)profile {
+    NSDictionary *dict = [NSDictionary castFrom:[iTermProfilePreferences objectForKey:key inProfile:profile]];
+    if (!dict) {
+        DLog(@"Profile value for %@ is not a color dictionary; using the default", key);
+        dict = [NSDictionary castFrom:[iTermProfilePreferences defaultObjectForKey:key]];
+    }
+    return [dict colorValueForKey:key];
+}
+
 - (void)loadColorsFromProfile:(Profile *)aDict {
     // Shellforge: Shellforge's colours over the profile's while the terminal match is on.
     aDict = [iTermShellforgeTerminalMatch profileForColors:aDict keeping:_overriddenFields];
@@ -6282,6 +6453,15 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
         }
     }] mutableCopy] autorelease];
     [self load16ANSIColorsFromProfile:aDict darkMode:dark into:colorTable];
+
+    // Seed the badge and tab color caches before touching the color map: a change to the
+    // background or foreground synchronously re-renders the badge and, in the Minimal tab style,
+    // recomputes the tab colors, both from these caches. These are the only places the badge and
+    // tab colors are read from a profile.
+    self.badgeColor = [iTermProfilePreferences colorForKey:KEY_BADGE_COLOR dark:dark profile:aDict];
+    self.resolvedTabColor = [self tabColorInProfile:aDict dark:dark];
+    self.tabColorResolved = YES;
+
     const BOOL didUseSelectedTextColor = [iTermProfilePreferences boolForKey:iTermAmendedColorKey(KEY_USE_SELECTED_TEXT_COLOR, self.profile, dark) inProfile:self.profile];
     const BOOL willUseSelectedTextColor = [iTermProfilePreferences boolForKey:iTermAmendedColorKey(KEY_USE_SELECTED_TEXT_COLOR, aDict, dark) inProfile:aDict];
 
@@ -6292,17 +6472,18 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
         [_textview updatePortholeColorsWithUseSelectedTextColor:willUseSelectedTextColor
                                                     deferUpdate:YES];
     }
-    self.cursorGuideColor = [[iTermProfilePreferences objectForKey:iTermAmendedColorKey(KEY_CURSOR_GUIDE_COLOR, aDict, dark)
-                                                         inProfile:aDict] colorValueForKey:iTermAmendedColorKey(KEY_CURSOR_GUIDE_COLOR, aDict, dark)];
+    self.cursorGuideColor = [self colorForKey:iTermAmendedColorKey(KEY_CURSOR_GUIDE_COLOR, aDict, dark) inProfile:aDict];
     if (!_cursorGuideSettingHasChanged) {
         _textview.highlightCursorLine = [iTermProfilePreferences boolForKey:iTermAmendedColorKey(KEY_USE_CURSOR_GUIDE, aDict, dark)
                                                                   inProfile:aDict];
     }
+    // The badge image caches its fill color. If the background or foreground changed above, the
+    // color map callback already re-rendered it; this covers a badge color change on its own.
+    [_textview recomputeBadgeLabel];
 
     self.useActivePaneBorder = [iTermProfilePreferences boolForKey:iTermAmendedColorKey(KEY_USE_ACTIVE_PANE_BORDER, aDict, dark)
                                                          inProfile:aDict];
-    self.activePaneBorderColor = [[iTermProfilePreferences objectForKey:iTermAmendedColorKey(KEY_ACTIVE_PANE_BORDER_COLOR, aDict, dark)
-                                                              inProfile:aDict] colorValueForKey:iTermAmendedColorKey(KEY_ACTIVE_PANE_BORDER_COLOR, aDict, dark)];
+    self.activePaneBorderColor = [self colorForKey:iTermAmendedColorKey(KEY_ACTIVE_PANE_BORDER_COLOR, aDict, dark) inProfile:aDict];
     [self updateFloatingPaneOutlineColor];
 
     [self setSmartCursorColor:[iTermProfilePreferences boolForKey:iTermAmendedColorKey(KEY_SMART_CURSOR_COLOR, aDict, dark)
@@ -6313,14 +6494,21 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
     self.textview.hdrCursorEnabled = hdrCursorEnabled;
     self.textview.hdrCursorBrightness = [iTermProfilePreferences floatForKey:iTermAmendedColorKey(KEY_HDR_CURSOR_BRIGHTNESS, aDict, dark)
                                                                    inProfile:aDict];
-    if (_view.hdrCursorEnabled != hdrCursorEnabled) {
-        _view.hdrCursorEnabled = hdrCursorEnabled;
-        // The metal framebuffer pixel format is fp16 only when the HDR cursor is
-        // on, and it is baked into the driver's pipeline states at creation time.
-        // So a change while metal is active needs a driver rebuild; bounceMetal
-        // tears the tab's metal views down and rebuilds them with the new
-        // per-session format. The legacy renderer reads the setting per draw and
-        // needs no rebuild.
+    const BOOL hdrTextEnabled = [iTermProfilePreferences boolForKey:iTermAmendedColorKey(KEY_HDR_TEXT, aDict, dark)
+                                                          inProfile:aDict];
+    self.textview.hdrTextEnabled = hdrTextEnabled;
+    self.textview.hdrTextBrightness = [iTermProfilePreferences floatForKey:iTermAmendedColorKey(KEY_HDR_TEXT_BRIGHTNESS, aDict, dark)
+                                                                 inProfile:aDict];
+    const BOOL hadHDRFramebuffer = _view.wantsHDRFramebuffer;
+    _view.hdrCursorEnabled = hdrCursorEnabled;
+    _view.hdrTextEnabled = hdrTextEnabled;
+    if (_view.wantsHDRFramebuffer != hadHDRFramebuffer) {
+        // The metal framebuffer pixel format is fp16 only when the HDR cursor or
+        // HDR text is on, and it is baked into the driver's pipeline states at
+        // creation time. So a change while metal is active needs a driver
+        // rebuild; bounceMetal tears the tab's metal views down and rebuilds them
+        // with the new per-session format. The legacy renderer reads the setting
+        // per draw and needs no rebuild.
         if (_useMetal) {
             [self.delegate sessionRebuildMetal];
         }
@@ -6584,9 +6772,111 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
 
 - (void)setPreferencesFromAddressBookEntry:(NSDictionary *)aePrefs {
     _modeHandler.mode = iTermSessionModeDefault;
+    NSDictionary *profile = aePrefs;
+#if DEBUG
+    // Lint the colors reload scope: nothing outside reloadColorsFromProfile: may read a
+    // colors-scope key, or else the colors-only reload would leave that reader stale. See
+    // ProfileReloadScope.swift.
+    //
+    // Two recorders: one wraps the profile being applied, and one stands in for _profile while
+    // the reload runs. The second catches readers that consult the live profile (self.profile)
+    // instead of the one being applied. Any colors-scope read through it is a leak, even inside
+    // the colors section, because during a reload the live profile holds the old colors.
+    iTermProfileReadRecorder *recorder = nil;
+    if (aePrefs) {
+        recorder = [[[iTermProfileReadRecorder alloc] initWithProfile:aePrefs] autorelease];
+        profile = recorder;
+    }
+    iTermProfileReadRecorder *liveRecorder = nil;
+    Profile *liveProfile = nil;
+    if (_profile) {
+        liveRecorder = [[iTermProfileReadRecorder alloc] initWithProfile:_profile];
+        // Take over the ivar's reference to the real profile and give the ivar its own
+        // reference to the recorder, so a setProfile: during the reload balances correctly.
+        liveProfile = _profile;
+        _profile = [liveRecorder retain];
+    }
+#endif
     [_screen performBlockWithJoinedThreads:^(VT100Terminal *terminal, VT100ScreenMutableState *mutableState, id<VT100ScreenDelegate> delegate) {
-        [self reallySetPreferencesFromAddressBookEntry:aePrefs terminal:terminal];
+        [self reallySetPreferencesFromAddressBookEntry:profile terminal:terminal];
     }];
+#if DEBUG
+    if (liveRecorder) {
+        if (_profile == liveRecorder) {
+            [_profile release];
+            _profile = liveProfile;
+        } else {
+            // Something replaced _profile during the reload, so the real profile we were holding
+            // for it is no longer wanted.
+            [liveProfile release];
+        }
+    }
+    NSMutableSet<NSString *> *leaked = [NSMutableSet set];
+    if (recorder) {
+        [leaked unionSet:recorder.colorsScopeKeysReadOutsideColorsSection];
+    }
+    if (liveRecorder) {
+        [leaked unionSet:liveRecorder.colorsScopeKeysReadOutsideColorsSection];
+    }
+    NSArray<NSString *> *backtrace = recorder.firstLeakBacktrace ?: liveRecorder.firstLeakBacktrace;
+    ITAssertWithMessage(leaked.count == 0,
+                        @"Colors-scope profile keys %@ were read outside reloadColorsFromProfile: (or read from the live profile during the reload). Either move the reader into reloadColorsFromProfile: and have it read the profile being applied, or move the key out of the colors scope in ProfileReloadScope.swift. First offending read:\n%@",
+                        leaked,
+                        [backtrace componentsJoinedByString:@"\n"]);
+    [liveRecorder release];
+#endif
+}
+
+// Reloads only as much of the profile as the plan says changed. When the plan calls for
+// everything this is the full reload; see ProfileReloadScope.swift for how plans are made.
+- (void)setPreferencesFromAddressBookEntry:(NSDictionary *)aePrefs
+                                      plan:(iTermProfileReloadPlan *)plan {
+    DLog(@"%@: reload with plan %@", self, plan);
+    if (!aePrefs || plan.reloadsEverything) {
+        [self setPreferencesFromAddressBookEntry:aePrefs];
+        return;
+    }
+    // Every changed key is in the colors scope.
+    [self reloadColorsFromProfile:aePrefs];
+}
+
+// The colors scope of a profile reload. Everything that reads a colors-scope key (see
+// iTermProfileReloadScopes.colorsScopeKeys) during a reload must live here, because when only
+// colors change this is all that runs. It may also read other keys freely. The full reload calls
+// this too, so the two paths cannot drift apart. In debug builds the full reload asserts that no
+// colors-scope key is read outside this method.
+- (void)reloadColorsFromProfile:(Profile *)aDict {
+    iTermProfileReadRecorder *recorder = [iTermProfileReadRecorder castFrom:aDict];
+    recorder.inColorsSection = YES;
+
+    [self loadColorsFromProfile:aDict];
+
+    // ansiColorsMatchingForeground:andBackground:inBookmark does an equality comparison, so
+    // iTermProfilePreferences is not used here.
+    // Shellforge: worked out from the terminal match's colours while it is on, as the session draws.
+    NSDictionary *colorDict = [iTermShellforgeTerminalMatch profileForColors:aDict keeping:_overriddenFields];
+    [self setColorFgBgVariable:[self ansiColorsMatchingForeground:colorDict[[self amendedColorKey:KEY_FOREGROUND_COLOR]]
+                                                    andBackground:colorDict[[self amendedColorKey:KEY_BACKGROUND_COLOR]]
+                                                       inBookmark:colorDict]];
+
+    if (self.isTmuxClient) {
+        // loadColorsFromProfile: just resolved the tab color from aDict.
+        NSColor *tabColor = self.tabColor;
+        [self.tmuxController setTabColorString:tabColor ? [tabColor hexString] : iTermTmuxTabColorNone
+                                 forWindowPane:self.tmuxPane];
+    }
+
+    // Publish the live palette as colors.* variables so bindings on them update.
+    [_colorScopeVariables reloadFromColorMap:_screen.colorMap];
+
+    // Mark colors and the auto composer separator derive from the color map rather than from the
+    // profile, so repaint and refresh them whenever the colors are reloaded. The full reload does
+    // this again at its end for settings that are not colors; doing it here too is cheap and keeps
+    // every colors-only caller (escape sequences, appearance changes) correct.
+    [_textview requestDelegateRedraw];
+    [self updateAutoComposerSeparatorVisibility];
+
+    recorder.inColorsSection = NO;
 }
 
 - (void)reallySetPreferencesFromAddressBookEntry:(NSDictionary *)aePrefs
@@ -6603,11 +6893,12 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
     }
     DLog(@"%@: set prefs to address book entry:\n%@", self, aDict);
 
-    if ([self isTmuxClient] && ![_profile[KEY_NAME] isEqualToString:aePrefs[KEY_NAME]]) {
+    // The new profile may have no name; the helper gives what -isEqualToString: gave for nil.
+    if ([self isTmuxClient] && !iTermObjectIsEqualToString(_profile[KEY_NAME], aePrefs[KEY_NAME])) {
         _tmuxTitleOutOfSync = YES;
     }
 
-    [self loadColorsFromProfile:aDict];
+    [self reloadColorsFromProfile:aDict];
 
     // background image
     const iTermBackgroundImageSourceMode sourceMode =
@@ -6634,15 +6925,6 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
     }
     [self setBackgroundImageMode:[iTermProfilePreferences unsignedIntegerForKey:KEY_BACKGROUND_IMAGE_MODE
                                                                       inProfile:aDict]];
-
-    // Color scheme
-    // ansiColorsMatchingForeground:andBackground:inBookmark does an equality comparison, so
-    // iTermProfilePreferences is not used here.
-    // Shellforge: worked out from the terminal match's colours while it is on, as the session draws.
-    NSDictionary *colorDict = [iTermShellforgeTerminalMatch profileForColors:aDict keeping:_overriddenFields];
-    [self setColorFgBgVariable:[self ansiColorsMatchingForeground:colorDict[[self amendedColorKey:KEY_FOREGROUND_COLOR]]
-                                                    andBackground:colorDict[[self amendedColorKey:KEY_BACKGROUND_COLOR]]
-                                                       inBookmark:colorDict]];
 
     // transparency
     [self setTransparency:[iTermProfilePreferences floatForKey:KEY_TRANSPARENCY inProfile:aDict]];
@@ -6804,24 +7086,12 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
         }
     }
 
-    if (self.isTmuxClient) {
-        NSDictionary *tabColorDict = [iTermProfilePreferences objectForTabColorKey:KEY_TAB_COLOR dark:_screen.colorMap.darkMode profile:aDict];
-        if (![iTermProfilePreferences boolForTabColorKey:KEY_USE_TAB_COLOR dark:_screen.colorMap.darkMode profile:aDict]) {
-            tabColorDict = nil;
-        }
-        NSColor *tabColor = [ITAddressBookMgr decodeColor:tabColorDict];
-        [self.tmuxController setTabColorString:tabColor ? [tabColor hexString] : iTermTmuxTabColorNone
-                                 forWindowPane:self.tmuxPane];
-    }
-
     NSDictionary *bindings = [NSDictionary castFrom:[iTermProfilePreferences objectForKey:KEY_BINDINGS inProfile:aDict]];
 
-    // Seed the colors.* scope from the live palette before (re)creating bindings so
-    // any colors.* binding, whether palette-owned (i:N) or a user-authored
-    // colors.ansi.yellow, resolves to a real color on its first evaluation rather
-    // than an empty string. didChange keeps it live afterward.
-    [_colorScopeVariables reloadFromColorMap:_screen.colorMap];
-
+    // reloadColorsFromProfile: seeded the colors.* scope from the live palette above, so any
+    // colors.* binding created here, whether palette-owned (i:N) or a user-authored
+    // colors.ansi.yellow, resolves to a real color on its first evaluation rather than an
+    // empty string. didChange keeps it live afterward.
     DLog(@"bindings=%@", bindings);
     if (bindings) {
         [self removeBindings];
@@ -6915,7 +7185,10 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
 }
 
 - (void)setSubtitleFormat:(NSString *)subtitleFormat {
-    if ([subtitleFormat isEqualToString:_subtitleSwiftyString.swiftyString]) {
+    // The current format is nil the first time, before there is a subtitle
+    // string. -isEqualToString: is declared nonnull and returns NO for nil.
+    NSString *currentFormat = _subtitleSwiftyString.swiftyString;
+    if (currentFormat && [subtitleFormat isEqualToString:currentFormat]) {
         return;
     }
     __weak __typeof(self) weakSelf = self;
@@ -6941,8 +7214,60 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
     _subtitleSwiftyString.swiftyString = subtitleFormat;
 }
 
+#pragma mark - Rich tab content
+
+// The settings of the window this session is in, or nil when it's in none
+// (for example, while buried).
+- (iTermTabContentConfiguration *)tabContentConfiguration {
+    return [self.delegate sessionTabContentConfiguration];
+}
+
+// Creates, updates, or tears down the evaluator for rich tab content lines to
+// match the settings of the window this session is in. The window calls this
+// when they change, and so does the session when it moves to another tab.
+- (void)updateTabContent {
+    iTermTabContentConfiguration *configuration = [self tabContentConfiguration];
+    if (!configuration.enabled) {
+        if (_tabContentEvaluator) {
+            [_tabContentEvaluator invalidate];
+            [_tabContentEvaluator release];
+            _tabContentEvaluator = nil;
+            [self.delegate sessionTabContentDidChange:self];
+        }
+        return;
+    }
+    if (!_tabContentEvaluator) {
+        __weak __typeof(self) weakSelf = self;
+        _tabContentEvaluator = [[iTermTabContentEvaluator alloc] initWithScope:self.variablesScope onChange:^{
+            __typeof(self) strongSelf = weakSelf;
+            [strongSelf.delegate sessionTabContentDidChange:strongSelf];
+        }];
+    }
+    [_tabContentEvaluator updateWithConfiguration:configuration];
+}
+
+- (NSArray<PSMTabRichLine *> *)tabContentLines {
+    // Check the setting too, so the evaluator can never outlive it even if a
+    // change is missed (for example while a session is closed and awaiting
+    // Undo Close).
+    if (![self tabContentConfiguration].enabled) {
+        return nil;
+    }
+    return _tabContentEvaluator.richLines;
+}
+
+- (iTermTabContentSnapshot *)tabContentSnapshot {
+    if (![self tabContentConfiguration].enabled) {
+        return nil;
+    }
+    return _tabContentEvaluator.snapshot;
+}
+
 - (void)setBadgeFormat:(NSString *)badgeFormat {
-    if ([badgeFormat isEqualToString:_badgeSwiftyString.swiftyString]) {
+    // The current format is nil the first time, before there is a badge
+    // string. -isEqualToString: is declared nonnull and returns NO for nil.
+    NSString *currentFormat = _badgeSwiftyString.swiftyString;
+    if (currentFormat && [badgeFormat isEqualToString:currentFormat]) {
         return;
     }
     __weak __typeof(self) weakSelf = self;
@@ -7063,6 +7388,64 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
     return _badgeSwiftyString.evaluatedString;
 }
 
+- (NSString *)knownWorkingDirectory {
+    NSString *path = self.variablesScope.path;
+    if (path.length > 0) {
+        [self forgetKnownWorkingDirectoryLookup];
+        return path;
+    }
+    if (self.isBrowserSession) {
+        return nil;
+    }
+    // A restored session's path variable comes from shell integration's
+    // marks, and a session without shell integration gets one only after
+    // the poller notices output, but the tracker may already know. Prefer
+    // the local directory: a restored lastDirectory may be on a host the
+    // session is no longer connected to.
+    NSString *local = _directoryTracker.lastLocalDirectory;
+    if (local.length > 0) {
+        [self forgetKnownWorkingDirectoryLookup];
+        return local;
+    }
+    NSString *last = _directoryTracker.lastDirectory;
+    if (last.length > 0) {
+        [self forgetKnownWorkingDirectoryLookup];
+        return last;
+    }
+    if (_knownWorkingDirectoryLookupResult.length > 0) {
+        return _knownWorkingDirectoryLookupResult;
+    }
+    // Callers poll, so don't look again soon after a lookup found nothing.
+    static const NSTimeInterval retryInterval = 5;
+    const NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (_knownWorkingDirectoryLookupInProgress ||
+        now - _knownWorkingDirectoryLastLookupTime < retryInterval) {
+        return nil;
+    }
+    DLog(@"No known directory for %@; look it up", self);
+    _knownWorkingDirectoryLookupInProgress = YES;
+    _knownWorkingDirectoryLastLookupTime = now;
+    __weak __typeof(self) weakSelf = self;
+    [_directoryTracker asyncCurrentLocalWorkingDirectoryWithCompletion:^(NSString *pwd) {
+        DLog(@"Found directory %@ for %@", pwd, weakSelf);
+        PTYSession *strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        strongSelf->_knownWorkingDirectoryLookupInProgress = NO;
+        [strongSelf->_knownWorkingDirectoryLookupResult release];
+        strongSelf->_knownWorkingDirectoryLookupResult = [pwd copy];
+    }];
+    return nil;
+}
+
+// Something better knows the directory, so a lookup's result would be stale
+// the next time it's needed.
+- (void)forgetKnownWorkingDirectoryLookup {
+    [_knownWorkingDirectoryLookupResult release];
+    _knownWorkingDirectoryLookupResult = nil;
+}
+
 - (BOOL)isAtShellPrompt {
     return _screen.commandRange.start.x >= 0;
 }
@@ -7118,6 +7501,8 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
     if (delegate) {
         [self didAssignDelegate];
     }
+    // A different tab may be in a window with different settings.
+    [self updateTabContent];
 }
 
 - (NSString *)name {
@@ -7640,9 +8025,10 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
     return _profile ?: @{};
 }
 
-- (void)setProfile:(Profile *)newProfile {
-    assert(newProfile);
-
+// Leaves a trail in the ProfileModel log for every profile swap so that a divorced session
+// ending up with a profile that lives only in the shared model can be diagnosed from a debug log.
+// Every path that replaces _profile must call this.
+- (void)logProfileSwapTo:(Profile *)newProfile {
     NSString *oldGUID = _profile[KEY_GUID];
     NSString *newGUID = newProfile[KEY_GUID];
 
@@ -7662,11 +8048,18 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
                                self, newGUID, [NSThread callStackSymbols]]];
         }
     }
+}
 
-    DLog(@"Set profile to one with guid %@\n%@", newProfile[KEY_GUID], [NSThread callStackSymbols]);
-
-    NSMutableDictionary *mutableProfile = [[newProfile mutableCopy] autorelease];
-    // This is the most practical way to migrate the bopy of a
+// Replaces _profile with a migrated copy of newProfile. Both setProfile: and setProfile:plan: must
+// store the profile the same way: the colors-only plan diffs _profile against the model's copy,
+// and a key present in one but not the other would make every diff fall back to the full reload.
+// Every change to the contents of _profile passes through here (debug builds also wrap _profile
+// briefly in a read recorder with the same contents while applying a profile), so this is also
+// where the observers of the session's profile, such as a browser session's, are told that it may
+// have changed.
+- (void)storeProfile:(Profile *)newProfile {
+    NSMutableDictionary *mutableProfile = [newProfile mutableCopy];
+    // This is the most practical way to migrate the copy of a
     // profile that's stored in a saved window arrangement. It doesn't get
     // saved back into the arrangement, unfortunately.
     [ProfileModel migratePromptOnCloseInMutableBookmark:mutableProfile];
@@ -7680,6 +8073,20 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
         [mutableProfile removeObjectForKey:KEY_INITIAL_TEXT];
         [mutableProfile removeObjectForKey:@"Shellforge Initial Text Once"];
     }
+    [_profile release];
+    _profile = mutableProfile;
+    [self profileMayHaveChanged];
+}
+
+- (void)setProfile:(Profile *)newProfile {
+    assert(newProfile);
+
+    [self logProfileSwapTo:newProfile];
+
+    DLog(@"Set profile to one with guid %@\n%@", newProfile[KEY_GUID], [NSThread callStackSymbols]);
+
+    const CGFloat previousRightExtra = [self desiredRightExtra];
+    [self storeProfile:newProfile];
 
     NSString *originalGuid = newProfile[KEY_ORIGINAL_GUID];
     if (originalGuid) {
@@ -7694,13 +8101,10 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
     }
     if (!_originalProfile) {
         // This is normally taken when a new session is being created.
-        _originalProfile = [NSDictionary dictionaryWithDictionary:mutableProfile];
+        _originalProfile = [NSDictionary dictionaryWithDictionary:_profile];
         [_originalProfile retain];
     }
 
-    const CGFloat previousRightExtra = [self desiredRightExtra];
-    [_profile release];
-    _profile = [mutableProfile retain];
     if (previousRightExtra != self.desiredRightExtra) {
         [self.delegate.realParentWindow rightExtraDidChange];
     }
@@ -7712,6 +8116,24 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
     [_nameController setNeedsUpdate];
     _profileDidChange = YES;
     [self sync];
+}
+
+// Like setProfile: but skips the work that the plan says is unaffected by what changed.
+- (void)setProfile:(Profile *)newProfile plan:(iTermProfileReloadPlan *)plan {
+    if (plan.reloadsEverything) {
+        [self setProfile:newProfile];
+        return;
+    }
+    // Only colors changed. Swap in the new profile and refresh the things that derive from colors
+    // but are not driven by the color map: the window blend, the tab color, per-pane title bars,
+    // and the saved arrangement. The session name, right-gutter size, and screen config do not
+    // depend on colors, so the heavier parts of setProfile: are skipped.
+    [self logProfileSwapTo:newProfile];
+    [self storeProfile:newProfile];
+    [self invalidateBlend];
+    [[_delegate realParentWindow] invalidateRestorableState];
+    [[_delegate realParentWindow] updateTabColors];
+    [_delegate sessionDidUpdatePreferencesFromProfile:self];
 }
 
 - (NSString *)programType {
@@ -7808,7 +8230,8 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
             return anObject.dictionaryValue;
         }];
     }
-    if (includeContents) {
+    // Duplication never leaves memory, so keep the environment for it even without contents.
+    if (includeContents || [options[PTYSessionArrangementOptionsForDuplication] boolValue]) {
         result[SESSION_ARRANGEMENT_ENVIRONMENT] = self.environment ?: @{};
     }
     result[SESSION_ARRANGEMENT_IS_UTF_8] = @(self.isUTF8);
@@ -7836,6 +8259,11 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
             }];
         }
         result[SESSION_ARRANGEMENT_VARIABLES] = [self encodableArrangementVariables];
+        // Only with contents: a saved window arrangement or a duplicate is a new session, which
+        // must not offer to resume a conversation another session is still running.
+        if (_agentConversation) {
+            result[SESSION_ARRANGEMENT_AGENT_CONVERSATION] = _agentConversation.dictionaryValue;
+        }
         // Save the foreground-job ancestry so that on restore we can re-derive job-ended edges
         // for jobs that were running at save but have died by the time the session is restored.
         if (_eventTriggerEvaluator.foregroundJobAncestors.count > 0) {
@@ -8011,9 +8439,17 @@ webViewConfiguration:(WKWebViewConfiguration *)webViewConfiguration
     result[SESSION_ARRANGEMENT_WORKING_DIRECTORY] = pwd ? pwd : @"";
 
     if (includeContents) {
+        NSDictionary *kittyDnDState = _kittyDnDBridge.registrationState;
+        if (kittyDnDState) {
+            result[SESSION_ARRANGEMENT_KITTY_DND] = kittyDnDState;
+        }
         NSDictionary *tabStatusDict = [_tabStatusController.statusIfPresent arrangementDictionary];
         if (tabStatusDict) {
             result[SESSION_ARRANGEMENT_TAB_STATUS] = tabStatusDict;
+            NSDictionary *snooze = [[iTermSessionStatusController instance] snoozeArrangementForSessionID:self.guid];
+            if (snooze) {
+                result[SESSION_ARRANGEMENT_SNOOZE] = snooze;
+            }
         }
         if (_sessionNoteModel.hasContent) {
             [result encodeChildWithKey:SESSION_ARRANGEMENT_SESSION_NOTE
@@ -8760,6 +9196,7 @@ static NSString *const PTYSessionComposerPrefixUserDataKeyDetectedByTrigger = @"
         [_overriddenFields removeAllObjects];
         [_originalProfile release];
         _originalProfile = nil;
+        [self forgetPreEscapeSequenceColors];
         self.profile = newProfile;
         [self setPreferencesFromAddressBookEntry:newProfile];
         [_naggingController didRepairSavedArrangement];
@@ -8785,40 +9222,61 @@ static NSString *const PTYSessionComposerPrefixUserDataKeyDetectedByTrigger = @"
             [_cadenceController liveResizeDidEnd];
         }
         // Refresh search after resize ends - coordinates are now stable
-        [self refreshSearchAfterResize];
+        [self refreshSearchIfActiveScrollingToFirstResult:YES];
     }
 }
 
-- (void)refreshSearchAfterResize {
-    // Only refresh if a search was actively being displayed.
-    // For permanent status bar, the find component is always visible.
-    // For dropdown/temporary, only refresh if the find driver is currently visible.
-    BOOL searchWasActive = NO;
+// Is a search being displayed? For the permanent status bar the find component
+// is always visible so check for a query; for the dropdown or temporary status
+// bar check whether the find driver is visible.
+- (BOOL)searchIsActive {
     if (_view.findDriverType == iTermSessionViewFindDriverPermanentStatusBar) {
-        // Permanent status bar - search is active if driver has a query
-        searchWasActive = _view.findDriver.findString.length > 0;
-    } else {
-        // Dropdown or temporary status bar - search is active if visible
-        searchWasActive = _view.findDriver.isVisible;
+        return _view.findDriver.findString.length > 0;
     }
+    return _view.findDriver.isVisible;
+}
 
-    if (!searchWasActive) {
-        DLog(@"refreshSearchAfterResize: search was not active, skipping");
+// Re-runs the current search from scratch if one is being displayed. Used when
+// the thing being searched changes under the search: the width changed, or the
+// selected command (which restricts the search) changed. Scrolling to the first
+// result also selects it so the count shows a position; pass NO when the user
+// did not ask for the view to move.
+- (void)refreshSearchIfActiveScrollingToFirstResult:(BOOL)scrollToFirstResult {
+    if (![self searchIsActive]) {
+        DLog(@"refreshSearchIfActive: search was not active, skipping");
         return;
     }
 
     // Use lastQuery/lastMode since query/mode are cleared when cancel() is called during resize
     NSString *query = _screen.searchEngine.lastQuery;
     iTermFindMode mode = _screen.searchEngine.lastMode;
-    DLog(@"refreshSearchAfterResize: query=%@ mode=%d", query, (int)mode);
+    DLog(@"refreshSearchIfActive: query=%@ mode=%d scroll=%@", query, (int)mode, @(scrollToFirstResult));
     if (query.length > 0) {
-        DLog(@"refreshSearchAfterResize: starting search via find driver");
+        DLog(@"refreshSearchIfActive: starting search via find driver");
         // Use the find driver to restart the search - this ensures the timer
         // is scheduled to consume results and update the UI.
-        // We use refreshSearchResultsForQuery which scrolls to the first result,
-        // selecting it so the count displays properly.
         [_view createFindDriverIfNeeded];
-        [_view.findDriver refreshSearchResultsForQuery:query mode:mode];
+        [_view.findDriver refreshSearchResultsForQuery:query
+                                                  mode:mode
+                                   scrollToFirstResult:scrollToFirstResult];
+    }
+}
+
+// Call after _selectedScreenMark changes. The search is restricted to the
+// selected command, so the results found so far are for the wrong range and
+// the search must run again. Never scroll to the first result: a plain click
+// in the terminal selects the command under it and typing deselects it, and
+// neither should move the view.
+- (void)selectedCommandDidChange {
+    const BOOL refresh = [self searchIsActive];
+    if (refresh) {
+        // The search is about to start over, so drop the results now rather
+        // than letting the range update prune them one at a time.
+        [_textview clearHighlights:NO];
+    }
+    [self updateSearchRange];
+    if (refresh) {
+        [self refreshSearchIfActiveScrollingToFirstResult:NO];
     }
 }
 
@@ -9095,7 +9553,7 @@ static NSString *const PTYSessionComposerPrefixUserDataKeyDetectedByTrigger = @"
 DLog(args); \
 [logs addObject:[NSString stringWithFormat:args]]; \
 [ProfileModel log:[NSString stringWithFormat:args]]; \
-} while (0)
+} while (0)  // Needs a local NSMutableArray named logs. Evaluates args 2 times, 3 with debug logging on.
 
 - (NSString *)divorceAddressBookEntryFromPreferences {
     Profile *bookmark = [self profile];
@@ -9463,7 +9921,9 @@ extendResultsAcrossSoftBoundaries:(BOOL)extendResultsAcrossSoftBoundaries {
         return;
     }
     DLog(@"%@: findDriver=%@, filterMode=%@", self, findDriver, @(findDriver.filterMode));
-    if ([filter isEqualToString:_filter] && _asyncFilter.mode == findDriver.filterMode) {
+    // _filter is nil while there is no filter. -isEqualToString: is declared nonnull and
+    // returns NO for nil.
+    if (_filter && [filter isEqualToString:_filter] && _asyncFilter.mode == findDriver.filterMode) {
         DLog(@"%@: Filter unchanged (filter='%@', mode=%@), returning early", self, _filter, @(_asyncFilter.mode));
         return;
     }
@@ -9587,7 +10047,7 @@ extendResultsAcrossSoftBoundaries:(BOOL)extendResultsAcrossSoftBoundaries {
 - (NSImage *)snapshot {
     DLog(@"Session %@ calling refresh", self);
     [_textview refresh];
-    return [_view snapshot];
+    return [_view it_snapshot];
 }
 
 - (NSImage *)terminalContentSnapshot {
@@ -9614,7 +10074,7 @@ extendResultsAcrossSoftBoundaries:(BOOL)extendResultsAcrossSoftBoundaries {
             return metalImage;
         }
     }
-    return [_view snapshot];
+    return [_view it_snapshot];
 }
 
 - (NSImage *)screenshotBackgroundSliceForRect:(NSRect)sliceRect ofTotalSize:(NSSize)totalSize {
@@ -9781,7 +10241,33 @@ extendResultsAcrossSoftBoundaries:(BOOL)extendResultsAcrossSoftBoundaries {
 }
 
 - (CGContextRef)metalGlueContextDoubleWidth {
+    if (_metalContextDoubleWidth || !_metalContext) {
+        return _metalContextDoubleWidth;
+    }
+    // Double-width glyphs use a larger radius for overflow room.
+    const int maxParts = iTermTextureMapMaxCharacterParts * 2 + 1;
+    const CGSize size = CGSizeMake(_metalContextScaledGlyphSize.width * maxParts,
+                                   _metalContextScaledGlyphSize.height * maxParts);
+    DLog(@"allocate double-width metal context of size %@", NSStringFromSize(size));
+    _metalContextDoubleWidth = CGBitmapContextCreate(NULL,
+                                                     size.width,
+                                                     size.height,
+                                                     8,
+                                                     size.width * 4,
+                                                     CGBitmapContextGetColorSpace(_metalContext),
+                                                     CGBitmapContextGetBitmapInfo(_metalContext));
+    if (_metalContextDoubleWidth) {
+        CGContextClearRect(_metalContextDoubleWidth, CGRectMake(0, 0, size.width, size.height));
+    }
     return _metalContextDoubleWidth;
+}
+
+// Frames that are still drawing keep their own reference, so this is safe while they run.
+- (void)releaseMetalContextDoubleWidth {
+    if (_metalContextDoubleWidth) {
+        CGContextRelease(_metalContextDoubleWidth);
+        _metalContextDoubleWidth = NULL;
+    }
 }
 
 + (CGColorSpaceRef)metalColorSpace {
@@ -9814,6 +10300,7 @@ extendResultsAcrossSoftBoundaries:(BOOL)extendResultsAcrossSoftBoundaries {
         DLog(@"No window");
         CGContextRelease(_metalContext);
         _metalContext = NULL;
+        [self releaseMetalContextDoubleWidth];
         return;
     }
 
@@ -9829,10 +10316,8 @@ extendResultsAcrossSoftBoundaries:(BOOL)extendResultsAcrossSoftBoundaries {
         CGContextRelease(_metalContext);
         _metalContext = NULL;
     }
-    if (_metalContextDoubleWidth) {
-        CGContextRelease(_metalContextDoubleWidth);
-        _metalContextDoubleWidth = NULL;
-    }
+    [self releaseMetalContextDoubleWidth];
+    _metalContextScaledGlyphSize = CGSizeMake(size.width * scale, size.height * scale);
     DLog(@"allocate new metal context of size %@", NSStringFromSize(scaledSize));
     const CGBitmapInfo bitmapInfo = CGBitmapInfoMake(kCGImageAlphaPremultipliedFirst,
                                                      kCGImageComponentInteger,
@@ -9846,20 +10331,6 @@ extendResultsAcrossSoftBoundaries:(BOOL)extendResultsAcrossSoftBoundaries {
                                           [PTYSession metalColorSpace],
                                           bitmapInfo);
     CGContextClearRect(_metalContext, CGRectMake(0, 0, scaledSize.width, scaledSize.height));
-
-    // Double-width context uses a larger radius for overflow room.
-    const int dwMaxParts = iTermTextureMapMaxCharacterParts * 2 + 1;
-    CGSize dwSize = CGSizeMake(size.width * scale * dwMaxParts,
-                               size.height * scale * dwMaxParts);
-    _metalContextDoubleWidth = CGBitmapContextCreate(NULL,
-                                                      dwSize.width,
-                                                      dwSize.height,
-                                                      8,
-                                                      dwSize.width * 4,
-                                                      [PTYSession metalColorSpace],
-                                                      bitmapInfo);
-    memset(CGBitmapContextGetData(_metalContextDoubleWidth), 0,
-           CGBitmapContextGetBytesPerRow(_metalContextDoubleWidth) * (size_t)dwSize.height);
 }
 
 - (BOOL)metalAllowed {
@@ -10081,6 +10552,7 @@ extendResultsAcrossSoftBoundaries:(BOOL)extendResultsAcrossSoftBoundaries {
             CGContextRelease(_metalContext);
             _metalContext = NULL;
         }
+        [self releaseMetalContextDoubleWidth];
     }
     [_textview requestDelegateRedraw];
     [_cadenceController changeCadenceIfNeeded];
@@ -11525,7 +11997,8 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
     // The local it2 finds its socket by suite, so a second instance running under -suite can be
     // told apart from the main one, and it asks THIS bundle for a cookie rather than whatever
     // IT2_APP_PATH the tmux server froze into every pane when some other build started it.
-    return @{ @"suite": [iTermUserDefaults customSuiteName] ?: @"iTerm2",
+    // it2 treats the suite as the name of the Application Support folder, so advertise that.
+    return @{ @"suite": [iTermUserDefaults customSuiteDirectoryName] ?: @"iTerm2",
               @"app": [[NSBundle mainBundle] bundlePath] };
 }
 
@@ -11560,6 +12033,17 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
         [_tmuxController didLearnLayout:layout forWindow:windowId];
         return NO;
     }
+    // Whenever tmux resizes a zoomed window, even to the size it already has, it unzooms it,
+    // announces the unzoomed layout, and zooms it again. Fitting the window to the unzoomed layout
+    // would ask for a size that suits the unzoomed panes, and the zoomed layout that follows would
+    // ask for one that suits the zoomed pane, and so on forever. An unzoom notification can't be
+    // told apart from a real unzoom when it arrives, so instead of fitting the window to it, ask
+    // tmux for the window's layout. By the time tmux answers it has zoomed the window again if the
+    // unzoom was transient, and the answer fits the window to whichever layout is real.
+    const BOOL possiblyTransientUnzoom = (only &&
+                                          tab.isMaximized &&
+                                          zoomed != nil &&
+                                          !zoomed.boolValue);
     const BOOL result = [_tmuxController setLayoutInTab:tab
                                                toLayout:layout
                                           visibleLayout:visibleLayout
@@ -11567,12 +12051,18 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
     // Do this after the opener for any new panes has registered them.
     [_tmuxController didLearnLayout:layout forWindow:windowId];
     if (result && only) {
-        [_tmuxController adjustWindowSizeIfNeededForTabs:@[ tab ]];
+        if (possiblyTransientUnzoom) {
+            DLog(@"Refresh the layout of window %d rather than fitting the window to a possibly transient unzoom", windowId);
+            [_tmuxController refreshLayoutOfWindow:windowId];
+        } else {
+            [_tmuxController adjustWindowSizeIfNeededForTabs:@[ tab ]];
+        }
     }
     return result;
 }
 
 - (void)tmuxWindowAddedWithId:(int)windowId {
+    [_tmuxController tmuxWindowDidAdd:windowId];
     if (![_tmuxController window:windowId]) {
         [_tmuxController openWindowWithId:windowId
                               intentional:NO
@@ -11589,6 +12079,7 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
     } else if ([_tmuxController isParkedWindow:windowId]) {
         [_tmuxController parkedWindowDidClose:windowId];
     }
+    [_tmuxController tmuxWindowDidClose:windowId];
     [_tmuxController windowsChanged];
 }
 
@@ -11631,17 +12122,7 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
 // nothing is running tmux in it, so leave tmux mode before anything is typed into the shell (QA
 // finding F-832). Another job, like ssh, can't be told apart from tmux, so it is trusted.
 + (BOOL)processNameIsAShell:(NSString *)name {
-    static NSSet<NSString *> *shells;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        shells = [[NSSet alloc] initWithArray:@[ @"zsh", @"bash", @"sh", @"fish", @"tcsh", @"csh",
-                                                 @"ksh", @"dash", @"nu", @"xonsh", @"elvish" ]];
-    });
-    NSString *base = name.lastPathComponent;
-    if ([base hasPrefix:@"-"]) {
-        base = [base substringFromIndex:1];
-    }
-    return base.length > 0 && [shells containsObject:base];
+    return [iTermLSOF processNameIsAShell:name];
 }
 
 - (void)stopRestoredTmuxModeIfNoTmuxIsRunning {
@@ -11755,6 +12236,9 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
     }
 
     [_tmuxController detach];
+    // Once the gateway is released nothing reads tmux's replies, so answer now the
+    // commands that asked to be told when tmux will never reply.
+    [_tmuxGateway failCommandsThatWillNeverBeAnswered];
     [self dismissPendingIT2Prompts];
     // Autorelease the gateway because it called this function so we can't free
     // it immediately.
@@ -12225,10 +12709,15 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
     if (result.namedMarksChanged) {
         [[[[iTermNamedMarksDidChangeNotification alloc] initWithSessionGuid:self.guid] autorelease] post];
     }
+    [self refreshAfterSync:result];
+}
+
+- (void)refreshAfterSync:(VT100SyncResult)result {
     // It's important to refresh after sync so that, for example, PTYTextView
     // can convert click coordinates to model values correctly. I added this
     // late in the game so it might cause problems.
     [_textview refreshAfterSync:result];
+    [self scrollToPendingStopScrollingLine];
 }
 
 - (void)screenSyncExpect:(VT100ScreenMutableState *)mutableState {
@@ -12244,16 +12733,14 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
     const VT100SyncResult result = [self syncCheckingTriggers:VT100ScreenTriggerCheckTypeNone
                                                 resetOverflow:NO];
     DLog(@"Sync done");
-    // See comment in screenSync:
-    [_textview refreshAfterSync:result];
+    [self refreshAfterSync:result];
 }
 
 - (void)syncCheckingTriggers:(VT100ScreenTriggerCheckType)checkTriggers {
     DLog(@"syncCheckingTriggers:%@", @(checkTriggers));
     const VT100SyncResult result = [self syncCheckingTriggers:checkTriggers resetOverflow:NO];
     DLog(@"Sync done");
-    // See comment in screenSync:
-    [_textview refreshAfterSync:result];
+    [self refreshAfterSync:result];
 }
 
 // Only main-thread-initiated syncs take this route.
@@ -12751,6 +13238,7 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
         case KEY_ACTION_SWAP_WITH_PREVIOUS_PANE:
         case KEY_ACTION_ALERT_ON_NEXT_MARK:
         case KEY_ACTION_COPY_MODE:
+        case KEY_ACTION_SET_CHARACTER_ENCODING:
             return NO;
 
         case KEY_ACTION_TOGGLE_SETTING:
@@ -13201,6 +13689,23 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
         case KEY_ACTION_TOGGLE_MOUSE_REPORTING:
             [self setXtermMouseReportingEverAllowed:![self xtermMouseReporting]];
             break;
+        case KEY_ACTION_SET_CHARACTER_ENCODING: {
+            const NSStringEncoding encoding = (NSStringEncoding)action.parameter.integerValue;
+            if (encoding == 0 || ![NSString it_isAvailableStringEncoding:encoding]) {
+                DLog(@"Ignoring set-character-encoding binding with unavailable encoding %@", action.parameter);
+                break;
+            }
+            // Persist into the session's divorced profile so Edit Session and
+            // session restores reflect the change; reloadProfile applies it live.
+            [self setSessionSpecificProfileValues:@{ KEY_CHARACTER_ENCODING: @(encoding) }];
+            [_view showUnobtrusiveMessage:[NSString stringWithFormat:NSLocalizedStringWithDefaultValue(@"KeyBindingAction.SetCharacterEncodingToast",
+                                                                                                      nil,
+                                                                                                      [NSBundle mainBundle],
+                                                                                                      @"Character encoding set to %@",
+                                                                                                      @"Message shown in the session after changing the character encoding with a key binding; %@ is the name of the encoding"),
+                                          [NSString localizedNameOfStringEncoding:encoding]]];
+            break;
+        }
         case KEY_ACTION_INVOKE_SCRIPT_FUNCTION:
             [self invokeFunctionCall:action.parameter
                                scope:self.variablesScope
@@ -13306,7 +13811,7 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
         }
 
         default:
-            XLog(@"Unknown key action %@", action);
+            RLog(@"Unknown key action %@", action);
             break;
     }
 }
@@ -14269,6 +14774,10 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
     [self asyncCurrentLocalWorkingDirectory:completion];
 }
 
+- (NSString *)textViewKnownLocalWorkingDirectory {
+    return _directoryTracker.verifiedLocalDirectory;
+}
+
 // NOTE: This will not fetch the current directory if it's not already known to avoid blocking
 // the main thread. Don't use this unless you have to be synchronous.
 // Use asyncGetCurrentLocatioNWithCompletion instead.
@@ -15072,6 +15581,20 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
 
 }
 
+// We don't want a really short expectation because it'll fire when it oughtn't.
+static NSUInteger PTYSessionMinimumTurdLength(PTYSessionTurdType turdType) {
+    switch (turdType) {
+        case PTYSessionTurdTypeMouseReporting:
+        case PTYSessionTurdTypeDEC2048:
+            return 7;
+        case PTYSessionTurdTypeDEC2031:
+            // The dark mode report leaves only "997;1n" after the shell eats the
+            // ESC [ ?, but it's distinctive enough to match on.
+            return 6;
+    }
+    return 7;
+}
+
 - (void)detectTurdsForReportData:(NSData *)data type:(PTYSessionTurdType)turdType {
     DLog(@"Will report %@ (%@)", [data stringWithEncoding:NSUTF8StringEncoding], [[data stringWithEncoding:NSUTF8StringEncoding] hexEncodedString]);
     NSMutableData *modified = nil;
@@ -15113,8 +15636,7 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
                                length:0];
     }
     NSString *string = [modified stringWithEncoding:NSUTF8StringEncoding];
-    // We don't want a really short expectation because it'll fire when it oughtn't.
-    if (string.length > 6) {
+    if (string.length >= PTYSessionMinimumTurdLength(turdType)) {
         __weak __typeof(self) weakSelf = self;
         DLog(@"Expect %@ (%@), regex %@", string, string.hexEncodedString, string.it_escapedForRegex);
         _turdDetector = [_expect expectRegularExpression:[string it_escapedForRegex]
@@ -15159,6 +15681,19 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
                                                      id<VT100ScreenDelegate> delegate) {
                 if (terminal.sendResizeNotifications) {
                     [self turnOffDEC2048OrOffer:terminal];
+                }
+            }];
+            break;
+        case PTYSessionTurdTypeDEC2031:
+            DLog(@"begin");
+            if ([iTermAdvancedSettingsModel noSyncNeverAskAboutDEC2031Frustration]) {
+                return;
+            }
+            [_screen performBlockWithJoinedThreads:^(VT100Terminal *terminal,
+                                                     VT100ScreenMutableState *mutableState,
+                                                     id<VT100ScreenDelegate> delegate) {
+                if (terminal.sendUnsolicitedDarkModeDSR) {
+                    [self turnOffDEC2031OrOffer:terminal];
                 }
             }];
             break;
@@ -15227,9 +15762,16 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
     // PS2 prefixes / right-prompts inside `outerRange`. At a live prompt
     // it's the still-unfinished prompt mark; otherwise it's the most
     // recent command mark (commandDidEndWithRange: promoted it).
-    id<VT100ScreenMarkReading> mark = self.isAtShellPrompt
-        ? [_screen lastPromptMark]
-        : [_screen lastCommandMark];
+    id<VT100ScreenMarkReading> mark;
+    if (self.isAtShellPrompt) {
+        // A right prompt the shell hid because the command grew into it leaves an exclusion over
+        // cells that now hold command text. Command history drops such exclusions when the
+        // command ends; do the same here so the selection matches it.
+        [_screen dropStaleExcludedSubrangesOfLastPromptMark];
+        mark = [_screen lastPromptMark];
+    } else {
+        mark = [_screen lastCommandMark];
+    }
     return [iTermSubSelection subSelectionsInRange:outerRange
                                 excludingSubranges:mark.excludedSubranges
                                              width:_screen.width];
@@ -15260,6 +15802,17 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
 }
 
 - (NSColor *)textViewBadgeColor {
+    // Cached by loadColorsFromProfile: rather than read from _profile here. Reading the live
+    // profile at draw time would hide this dependency from the colors reload scope and from the
+    // debug linter that checks it. See ProfileReloadScope.swift.
+    //
+    // The cache is empty only before the first colors load, and the badge can be laid out during
+    // session setup before then. Reading the live profile here is fine in that window: no reload
+    // has run yet, so the linter is not watching, and the colors load that seeds the cache is the
+    // first thing a reload does.
+    if (_badgeColor) {
+        return _badgeColor;
+    }
     return [iTermProfilePreferences colorForKey:KEY_BADGE_COLOR dark:_screen.colorMap.darkMode profile:_profile];
 }
 
@@ -15372,6 +15925,21 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
     if (_textview.window.firstResponder != _textview) {
         return;
     }
+    // This runs on every refresh, so don't extract the word more often than the touch bar shows it.
+    if (!_wordAtCursorRateLimit) {
+        _wordAtCursorRateLimit = [[iTermRateLimitedUpdate alloc] initWithName:@"Word at cursor"
+                                                              minimumInterval:0.5];
+    }
+    __weak __typeof(self) weakSelf = self;
+    [_wordAtCursorRateLimit performRateLimitedBlock:^{
+        [weakSelf updateWordAtCursor];
+    }];
+}
+
+- (void)updateWordAtCursor {
+    if (_textview.window.firstResponder != _textview) {
+        return;
+    }
     iTermTextExtractor *textExtractor = [[[iTermTextExtractor alloc] initWithDataSource:_screen] autorelease];
     // It would be nice to support bidi here, but on the other hand that would mean thinking about the touch bar. Revisit this when death is cured.
     NSString *word = [textExtractor fastWordAt:VT100GridCoordMake(_screen.cursorX - 1, _screen.cursorY + _screen.numberOfScrollbackLines - 1)];
@@ -15399,6 +15967,21 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
 }
 
 - (void)notifyTerminalOfDarknessChange {
+    __block NSData *report = nil;
+    [_screen performBlockWithJoinedThreads:^(VT100Terminal *terminal, VT100ScreenMutableState *mutableState, id<VT100ScreenDelegate> delegate) {
+        report = [[mutableState unsolicitedDarkModeReport] retain];
+    }];
+    [report autorelease];
+    if (!report) {
+        return;
+    }
+    // A program may have turned on DEC 2031 and exited without turning it off. If the shell
+    // echoes the report back, offer to turn it off (issue 13228). The expectation must be in
+    // place before the report is written so it can't miss a quick echo.
+    if (![iTermAdvancedSettingsModel noSyncNeverAskAboutDEC2031Frustration] &&
+        ![self hasAnnouncementWithIdentifier:kTurnOffDEC2031OnAutodetectAnnouncementIdentifier]) {
+        [self detectTurdsForReportData:report type:PTYSessionTurdTypeDEC2031];
+    }
     [_screen performBlockWithJoinedThreads:^(VT100Terminal *terminal, VT100ScreenMutableState *mutableState, id<VT100ScreenDelegate> delegate) {
         [mutableState darknessDidChange];
     }];
@@ -15562,6 +16145,11 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
     const NSRect anchorRect = NSUnionRect(NSUnionRect(NSUnionRect(topLeft, topRight), bottomLeft), bottomRight);
     const NSRect visibleAnchorRect = NSIntersectionRect(anchorRect, visibleRect);
     return [_view convertRect:visibleAnchorRect fromView:_textview];
+}
+
+- (void)textViewQueueAnnouncement:(iTermAnnouncementViewController *)announcement
+                       identifier:(NSString *)identifier {
+    [self queueAnnouncement:announcement identifier:identifier];
 }
 
 - (BOOL)textViewShowHoverURL:(NSString *)url anchor:(VT100GridWindowedRange)anchor {
@@ -16003,6 +16591,14 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
     [[_delegate realParentWindow] dockFloatingSession:self];
 }
 
+- (BOOL)textViewCanFloatPane {
+    return [[_delegate realParentWindow] canFloatTiledSession:self];
+}
+
+- (void)textViewFloatPane {
+    [[_delegate realParentWindow] floatTiledSession:self];
+}
+
 - (void)textViewRaiseFloatingPaneToFront:(BOOL)toFront {
     if ([_delegate respondsToSelector:@selector(sessionRaiseFloatingPane:toFront:)]) {
         [_delegate sessionRaiseFloatingPane:self toFront:toFront];
@@ -16103,12 +16699,15 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
     }
 }
 
-- (void)textViewShowJSONPromotion {
-    if ([self.textview.replacementPayloadsForSelection anyWithBlock:^BOOL(iTermSelectionReplacement *replacement) {
+- (BOOL)textViewShowJSONPromotion {
+    if (![self.textview.replacementPayloadsForSelection anyWithBlock:^BOOL(iTermSelectionReplacement *replacement) {
         return replacement.kind == iTermSelectionReplacementKindJson;
     }]) {
-        [self.naggingController showJSONPromotion];
+        DLog(@"Not showing JSON promotion because the selection has no JSON replacement");
+        return NO;
     }
+    [self.naggingController showJSONPromotion];
+    return YES;
 }
 
 - (void)textViewUserDidClickPathMark:(id<iTermPathMarkReading>)pathMark {
@@ -16711,7 +17310,6 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
 }
 
 - (void)screenResetTailFind {
-    _screen.savedFindContextAbsPos = 0;
     [_screen.searchEngine updateSnapshot];
     [_screen.searchEngine invalidateLastStartPosition];
     [_tailFindController reset];
@@ -16815,9 +17413,10 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
                                isPlainText:(BOOL)plainText
                                 foreground:(screen_char_t)fg
                                 background:(screen_char_t)bg
-                                  atPrompt:(BOOL)atPrompt {
+                                  atPrompt:(BOOL)atPrompt
+                                  encoding:(NSStringEncoding)encoding {
     if (plainText) {
-        [self logCooked:[string dataUsingEncoding:_screen.terminalEncoding]
+        [self logCooked:[string dataUsingEncoding:encoding]
              foreground:fg
              background:bg
                atPrompt:atPrompt];
@@ -17467,13 +18066,18 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
     NSRect screenFrame = [self screenWindowScreenFrame];
     NSRect windowFrame = [self screenWindowFrame];
     NSSize cellSize = [self screenCellSize];
+    // A zero or non-finite cell size (a session with no font metrics) makes
+    // the growth NaN or infinite, and converting that to int is undefined.
+    // Such a dimension does not grow: the answer is the current grid size.
     {
         const CGFloat roomToGrow = screenFrame.size.height - windowFrame.size.height;
-        result.height = _screen.height + roomToGrow / cellSize.height;
+        const CGFloat growth = roomToGrow / cellSize.height;
+        result.height = _screen.height + (isfinite(growth) ? growth : 0);
     }
     {
         const CGFloat roomToGrow = screenFrame.size.width - windowFrame.size.width;
-        result.width = _screen.width + roomToGrow / cellSize.width;
+        const CGFloat growth = roomToGrow / cellSize.width;
+        result.width = _screen.width + (isfinite(growth) ? growth : 0);
     }
     return result;
 }
@@ -17607,7 +18211,10 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
 }
 
 - (int)screenWindowIndex {
-    return [[iTermController sharedInstance] indexOfTerminal:(PseudoTerminal *)[_delegate realParentWindow]];
+    const NSUInteger index = [[iTermController sharedInstance] indexOfTerminal:(PseudoTerminal *)[_delegate realParentWindow]];
+    // A window that is not registered gives NSNotFound. Callers treat a
+    // negative index as no window.
+    return index == NSNotFound ? -1 : (int)index;
 }
 
 - (int)screenTabIndex {
@@ -17664,8 +18271,9 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
 }
 
 - (void)screenMoveSelectionUpBy:(int)n
-                       inRegion:(VT100GridRect)region {
-    [_textview moveSelectionUpBy:n inRegion:region];
+                       inRegion:(VT100GridRect)region
+                   regionAbsTop:(long long)regionAbsTop {
+    [_textview moveSelectionUpBy:n inRegion:region regionAbsTop:regionAbsTop];
 }
 
 - (iTermSelection *)screenSelection {
@@ -17699,8 +18307,13 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
     [[_delegate realParentWindow] incrementBadge];
 }
 
-- (void)screenGetWorkingDirectoryWithCompletion:(void (^)(NSString *))completion {
-    DLog(@"screenGetWorkingDirectoryWithCompletion");
+- (void)screenGetWorkingDirectoryForReportedChange:(BOOL)reportedChange
+                                        completion:(void (^)(NSString *))completion {
+    DLog(@"screenGetWorkingDirectoryForReportedChange:%@", @(reportedChange));
+    if (reportedChange) {
+        // Before adding the completion, so it isn't given a poll from before the report.
+        [_directoryTracker directoryChangeReportedWithoutDirectory];
+    }
     [_directoryTracker addOneTimeCompletion:completion];
     [_directoryTracker poll];
 }
@@ -18020,7 +18633,19 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
     [_pasteHelper unblock];
 }
 
-- (void)screenPromptDidEndWithMark:(id<VT100ScreenMarkReading>)mark {
+- (void)screenPromptDidEndWithMark:(id<VT100ScreenMarkReading>)mark
+                           command:(NSString *)command
+                            cursor:(VT100GridAbsCoord)cursor
+                  workingDirectory:(NSString *)workingDirectory
+                          encoding:(NSStringEncoding)encoding {
+    // Not inline: this runs as a side effect, and resuming an agent conversation writes input.
+    __weak __typeof(self) weakSelfForResume = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        PTYSession *strongSelf = weakSelfForResume;
+        if (strongSelf) {
+            [[iTermAgentConversationResumeOffers shared] sessionDidShowPrompt:strongSelf];
+        }
+    });
     if (_eventTriggerEvaluator.hasPromptDetectedTrigger) {
         [_eventTriggerEvaluator promptDetected];
     }
@@ -18032,7 +18657,10 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
             notification.promptNotification = [[[ITMPromptNotification alloc] init] autorelease];
             notification.promptNotification.session = self.guid;
             notification.promptNotification.prompt.placeholder = @"";
-            notification.promptNotification.prompt.prompt = [self getPromptResponseForMark:mark];
+            notification.promptNotification.prompt.prompt = [self getPromptResponseForMark:mark
+                                                                            currentCommand:[self currentCommandFallingBackTo:command]
+                                                                                    cursor:cursor
+                                                                          workingDirectory:workingDirectory];
             if (mark) {
                 notification.promptNotification.uniquePromptId = mark.guid;
             }
@@ -18046,7 +18674,7 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
             for (ScreenCharArray *line in lines) {
                 NSString *string = (line == lines.lastObject) ? line.stringValue : line.stringValueIncludingNewline;
                 string = [string stringByAppendingString:@" "];
-                [self logCooked:[string dataUsingEncoding:_screen.terminalEncoding]
+                [self logCooked:[string dataUsingEncoding:encoding]
                      foreground:(screen_char_t){0}
                      background:(screen_char_t){0}
                        atPrompt:NO];
@@ -18201,6 +18829,16 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
     return [self setProfile:newProfile preservingName:preservingName adjustWindow:YES];
 }
 
+// Forgets the colors saved when a program changed a color with an escape sequence. Those colors
+// belong to the profile the session had at the time, so once the session's profile is replaced by
+// a different one, a later reset (OSC 110 and the like, or clearing the tab color) must not write
+// them back. With nothing saved, a color reset takes its color from _originalProfile, which both
+// callers leave set to the new profile, and clearing the tab color keeps the new profile's tab
+// color settings.
+- (void)forgetPreEscapeSequenceColors {
+    [_preEscapeSequenceColors removeAllObjects];
+}
+
 - (BOOL)setProfile:(NSDictionary *)newProfile
     preservingName:(BOOL)preserveName
       adjustWindow:(BOOL)adjustWindow {
@@ -18220,6 +18858,7 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
         [dict setObject:theName forKey:KEY_NAME];
     }
 
+    [self forgetPreEscapeSequenceColors];
     _windowAdjustmentDisabled = !adjustWindow;
     [self setProfile:dict];
     [self setPreferencesFromAddressBookEntry:dict];
@@ -18251,7 +18890,7 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
             [self setPasteboard:NSPasteboardNameGeneral];
         }
     } else {
-        XLog(@"Clipboard access denied for CopyToClipboard");
+        RLog(@"Clipboard access denied for CopyToClipboard");
     }
 }
 
@@ -18389,7 +19028,7 @@ typedef NS_ENUM(NSUInteger, PTYSessionTmuxReport) {
                         return [NSURL fileURLWithPath:[anObject.path stringByDeletingLastPathComponent]];
                     }
                 } else {
-                    XLog(@"Could not find %@", anObject.path);
+                    RLog(@"Could not find %@", anObject.path);
                     return nil;
                 }
             }];
@@ -18603,7 +19242,7 @@ static NSString *PTYSessionDECRQCRANoLabel(void) {
     NSString *theFormat = [base64Format stringByBase64DecodingStringWithEncoding:self.encoding];
     iTermParsedExpression *parsedExpression = [iTermExpressionParser parsedExpressionWithInterpolatedString:theFormat scope:self.variablesScope];
     if ([parsedExpression containsAnyFunctionCall]) {
-        XLog(@"Rejected control-sequence provided badge format containing function calls: %@", theFormat);
+        RLog(@"Rejected control-sequence provided badge format containing function calls: %@", theFormat);
         [self showSimpleWarningAnnouncment:NSLocalizedStringWithDefaultValue(@"PTYSession.UnsafeBadgeFormat", nil, [NSBundle mainBundle], @"The application attempted to set the badge to a value that would invoke a function call. For security reasons, this is not allowed and the badge was not updated.", @"Warning that a badge format was rejected because it contained a function call")
                                 identifier:@"UnsaveBadgeFormatRejected"];
         return;
@@ -18612,7 +19251,7 @@ static NSString *PTYSessionDECRQCRANoLabel(void) {
         [self setSessionSpecificProfileValues:@{ KEY_BADGE_FORMAT: theFormat }];
         _textview.badgeLabel = [self badgeLabel];
     } else {
-        XLog(@"Badge is not properly base64 encoded: %@", base64Format);
+        RLog(@"Badge is not properly base64 encoded: %@", base64Format);
     }
 }
 
@@ -19016,6 +19655,12 @@ static NSString *PTYSessionDECRQCRANoLabel(void) {
 }
 
 - (NSColor *)tabColor {
+    // Cached by loadColorsFromProfile: rather than read from _profile here, for the same reasons
+    // as textViewBadgeColor. Before the first colors load no reload has run yet, so reading the
+    // live profile is harmless.
+    if (_tabColorResolved) {
+        return _resolvedTabColor;
+    }
     return [self tabColorInProfile:_profile];
 }
 
@@ -19308,6 +19953,21 @@ static NSString *PTYSessionDECRQCRANoLabel(void) {
     }
 }
 
+- (void)turnOffDEC2031OrOffer:(VT100Terminal *)terminal {
+    DLog(@"begin");
+    switch ([[self suppressionForTurdType:PTYSessionTurdTypeDEC2031] savedAlwaysOrNeverChoice]) {
+        case iTermSavedAlwaysOrNeverChoiceAsk:
+            [self offerToStopMakingTurds:PTYSessionTurdTypeDEC2031];
+            break;
+        case iTermSavedAlwaysOrNeverChoiceAlways:
+            DLog(@"Turn off DEC 2031 automatically");
+            terminal.sendUnsolicitedDarkModeDSR = NO;
+            break;
+        case iTermSavedAlwaysOrNeverChoiceNever:
+            break;
+    }
+}
+
 - (void)turnOffDEC2048OrOffer:(VT100Terminal *)terminal {
     DLog(@"begin");
     switch ([[self suppressionForTurdType:PTYSessionTurdTypeDEC2048] savedAlwaysOrNeverChoice]) {
@@ -19351,6 +20011,10 @@ static NSString *PTYSessionDECRQCRANoLabel(void) {
         if (terminal.sendResizeNotifications) {
             DLog(@"Turning off DEC 2048 mode");
             terminal.sendResizeNotifications = NO;
+        }
+        if (terminal.sendUnsolicitedDarkModeDSR) {
+            DLog(@"Turning off DEC 2031 mode");
+            terminal.sendUnsolicitedDarkModeDSR = NO;
         }
     }];
 }
@@ -19414,6 +20078,9 @@ static NSString *PTYSessionDECRQCRANoLabel(void) {
         case PTYSessionTurdTypeDEC2048:
             return [iTermAnnouncementSuppression suppressionWithUserDefaultsKey:kTurnOffDEC2048OnHostChangeUserDefaultsKey
                                                                           title:NSLocalizedStringWithDefaultValue(@"PTYSession.ResizeReportingLeftOn", nil, [NSBundle mainBundle], @"Looks like resize reporting was left on when an ssh session ended unexpectedly or an app misbehaved. Turn it off?", @"Announcement offering to turn off resize reporting that was left enabled")];
+        case PTYSessionTurdTypeDEC2031:
+            return [iTermAnnouncementSuppression suppressionWithUserDefaultsKey:kTurnOffDEC2031OnHostChangeUserDefaultsKey
+                                                                          title:NSLocalizedStringWithDefaultValue(@"PTYSession.DarkModeReportingLeftOn", nil, [NSBundle mainBundle], @"Looks like light/dark mode change reporting was left on when an ssh session ended unexpectedly or an app misbehaved. Turn it off?", @"Announcement offering to turn off reporting of light/dark color scheme changes (DEC mode 2031) that was left enabled")];
         case PTYSessionTurdTypeMouseReporting:
             return [iTermAnnouncementSuppression suppressionWithUserDefaultsKey:kTurnOffMouseReportingOnHostChangeUserDefaultsKey
                                                                           title:NSLocalizedStringWithDefaultValue(@"PTYSession.MouseReportingLeftOn", nil, [NSBundle mainBundle], @"Looks like mouse reporting was left on when an ssh session ended unexpectedly or an app misbehaved. Turn it off?", @"Announcement offering to turn off mouse reporting that was left enabled")];
@@ -19427,6 +20094,9 @@ static NSString *PTYSessionDECRQCRANoLabel(void) {
     switch (turdType) {
         case PTYSessionTurdTypeDEC2048:
             identifier = kTurnOffDEC2048OnAutodetectAnnouncementIdentifier;
+            break;
+        case PTYSessionTurdTypeDEC2031:
+            identifier = kTurnOffDEC2031OnAutodetectAnnouncementIdentifier;
             break;
         case PTYSessionTurdTypeMouseReporting:
             identifier = kTurnOffMouseReportingOnAutodetectAnnouncementIdentifier;
@@ -19458,6 +20128,9 @@ static NSString *PTYSessionDECRQCRANoLabel(void) {
                     switch (turdType) {
                         case PTYSessionTurdTypeDEC2048:
                             terminal.sendResizeNotifications = NO;
+                            break;
+                        case PTYSessionTurdTypeDEC2031:
+                            terminal.sendUnsolicitedDarkModeDSR = NO;
                             break;
                         case PTYSessionTurdTypeMouseReporting:
                             terminal.mouseMode = MOUSE_REPORTING_NONE;
@@ -19640,15 +20313,12 @@ static NSString *PTYSessionDECRQCRANoLabel(void) {
 // Convert a title into a string that is safe to transmit in a report.
 // The goal is to make it hard for an attacker to issue a report that could be part of a command.
 - (NSString *)reportSafeTitle:(NSString *)unsafeTitle {
-    NSCharacterSet *unsafeSet = [NSCharacterSet characterSetWithCharactersInString:@"|;\r\n\e"];
-    NSString *result = unsafeTitle;
-    NSRange range;
-    range = [result rangeOfCharacterFromSet:unsafeSet];
-    while (range.location != NSNotFound) {
-        result = [result stringByReplacingCharactersInRange:range withString:@" "];
-        range = [result rangeOfCharacterFromSet:unsafeSet];
-    }
-    return result;
+    // Strip every control character (CR, LF, ESC, ^O and other C0/C1 controls
+    // that the shell would act on if a report reached its input) and every shell
+    // metacharacter. Stripping only | and ; let && and $(...) through. The
+    // composed title can include bytes from a user variable (SetUserVar accepts
+    // base64, so any byte), so this uses the shared report sanitizer.
+    return [unsafeTitle stringByReplacingReportUnsafeCharactersWithSpace];
 }
 
 - (BOOL)allowTitleReporting {
@@ -19727,7 +20397,7 @@ static NSString *PTYSessionDECRQCRANoLabel(void) {
     return [_textview rangeOfVisibleLines];
 }
 
-- (void)screenDidReceiveKittyDragAndDrop:(NSString *)content {
+- (iTermKittyDnDBridge *)lazyKittyDnDBridge {
     if (!_kittyDnDBridge) {
         __weak __typeof(self) weakSelf = self;
         _kittyDnDBridge = [[iTermKittyDnDBridge alloc] initWithDataSource:self
@@ -19735,7 +20405,11 @@ static NSString *PTYSessionDECRQCRANoLabel(void) {
             [weakSelf screenSendReportData:data];
         }];
     }
-    [_kittyDnDBridge handleInboundSequence:content];
+    return _kittyDnDBridge;
+}
+
+- (void)screenDidReceiveKittyDragAndDrop:(NSString *)content {
+    [self.lazyKittyDnDBridge handleInboundSequence:content];
 }
 
 - (iTermConductor *)kittyDnDConductor {
@@ -19803,14 +20477,6 @@ static NSString *PTYSessionDECRQCRANoLabel(void) {
     [_textview updateCursor:[NSApp currentEvent]];
 }
 
-- (void)screenFoldRange:(NSRange)range {
-    if (_screen.terminalSoftAlternateScreenMode) {
-        DLog(@"Declining to fold in alternate screen mode");
-        return;
-    }
-    [_screen foldAbsLineRange:range];
-}
-
 - (void)screenDidShiftLinesAtAbsLine:(long long)absLine
                                   by:(long long)delta
                                 mark:(id<iTermWidthSavingMark>)mark
@@ -19851,14 +20517,15 @@ static NSString *PTYSessionDECRQCRANoLabel(void) {
 #pragma mark - FinalTerm
 
 - (NSString *)currentCommand {
+    return [self currentCommandFallingBackTo:[_screen currentCommandText]];
+}
+
+// The composer's text when the auto composer is up, else `command`, the text in the command range.
+- (NSString *)currentCommandFallingBackTo:(NSString *)command {
     if (self.haveAutoComposer) {
         return _composerManager.contents;
     }
-    if (_screen.commandRange.start.x < 0) {
-        return nil;
-    } else {
-        return [_screen commandInRange:_screen.commandRange];
-    }
+    return command;
 }
 
 - (NSString *)currentCommandUpToCursor {
@@ -20011,31 +20678,47 @@ static NSString *PTYSessionDECRQCRANoLabel(void) {
     }
 }
 
-- (void)screenCommandDidAbortOnLine:(int)line
-                        outputRange:(VT100GridCoordRange)outputRange
-                            command:(NSString *)command
-                               mark:(id<VT100ScreenMarkReading>)mark {
-    [_appSwitchingPreventionDetector commandDidFinishWithStatus:-1];
-    NSDictionary *userInfo = @{
-        PTYCommandDidExitUserInfoKeyRemoteHost: (id)[_screen remoteHostOnLine:line] ?: (id)[NSNull null],
-        PTYCommandDidExitUserInfoKeyDirectory: (id)[_screen workingDirectoryOnLine:line] ?: (id)[NSNull null],
-        PTYCommandDidExitUserInfoKeyDataSource: self.screen,
-        PTYCommandDidExitUserInfoKeyStartLine: @(outputRange.start.y),
-        PTYCommandDidExitUserInfoKeyLineCount: @(outputRange.end.y - outputRange.start.y + 1),
+// Posts PTYCommandDidExitNotification for a command that exited (with `exitCode`) or was aborted
+// (`exitCode` nil). Observers read the output from `output`, which is also the data source; it is
+// nil when nothing registered as a consumer, in which case the output keys are left out.
+- (void)postCommandDidExitNotificationWithOutput:(iTermCommandOutput *)output
+                                            mark:(id<VT100ScreenMarkReading>)mark
+                                         command:(NSString *)command
+                                        exitCode:(NSNumber *)exitCode {
+    NSMutableDictionary *userInfo = [NSMutableDictionary dictionaryWithDictionary:@{
         PTYCommandDidExitUserInfoKeyCommand: (id)command ?: (id)[NSNull null],
-        PTYCommandDidExitUserInfoKeyURL: [self urlForPromptMark:mark]};
-    userInfo = [userInfo dictionaryByRemovingNullValues];
+        PTYCommandDidExitUserInfoKeyURL: [self urlForPromptMark:mark] }];
+    if (output) {
+        userInfo[PTYCommandDidExitUserInfoKeyRemoteHost] = output.remoteHost;
+        userInfo[PTYCommandDidExitUserInfoKeyDirectory] = output.workingDirectory;
+        userInfo[PTYCommandDidExitUserInfoKeyDataSource] = output;
+        userInfo[PTYCommandDidExitUserInfoKeyStartLine] = @(output.startLine);
+        userInfo[PTYCommandDidExitUserInfoKeyLineCount] = @(output.lineCount);
+        userInfo[PTYCommandDidExitUserInfoKeyDroppedLineCount] = @(output.droppedLineCount);
+    }
+    if (exitCode) {
+        userInfo[PTYCommandDidExitUserInfoKeyExitCode] = exitCode;
+    }
+    NSDictionary *finalUserInfo = [userInfo dictionaryByRemovingNullValues];
     // This runs in a side-effect and notification observers might want a modal runloop.
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter] postNotificationName:PTYCommandDidExitNotification
                                                             object:_guid
-                                                          userInfo:userInfo];
+                                                          userInfo:finalUserInfo];
     });
+}
+
+- (void)screenCommandDidAbortWithOutput:(iTermCommandOutput *)output
+                                command:(NSString *)command
+                                   mark:(id<VT100ScreenMarkReading>)mark {
+    [_appSwitchingPreventionDetector commandDidFinishWithStatus:-1];
+    [self postCommandDidExitNotificationWithOutput:output mark:mark command:command exitCode:nil];
 }
 
 - (void)screenCommandDidExitWithCode:(int)code
                    keyReportingFlags:(VT100TerminalKeyReportingFlags)keyReportingFlags
-                                mark:(id<VT100ScreenMarkReading>)maybeMark {
+                                mark:(id<VT100ScreenMarkReading>)maybeMark
+                              output:(iTermCommandOutput *)output {
     [self maybeOfferToResetKeyReportingModeWithFlags:keyReportingFlags];
     if (_eventTriggerEvaluator.hasCommandFinishedTrigger) {
         NSTimeInterval duration = 0;
@@ -20063,25 +20746,10 @@ static NSString *PTYSessionDECRQCRANoLabel(void) {
     }];
 
     if (maybeMark) {
-        const VT100GridRange lineRange = [_screen lineNumberRangeOfInterval:maybeMark.entry.interval];
-        const int line = lineRange.location;
-        const VT100GridCoordRange outputRange = [_screen rangeOfOutputForCommandMark:maybeMark];
-        NSDictionary *userInfo = @{
-            PTYCommandDidExitUserInfoKeyCommand: maybeMark.fullCommand ?: (id)[NSNull null],
-            PTYCommandDidExitUserInfoKeyExitCode: @(maybeMark.code),
-            PTYCommandDidExitUserInfoKeyRemoteHost: (id)[_screen remoteHostOnLine:line] ?: (id)[NSNull null],
-            PTYCommandDidExitUserInfoKeyDirectory: (id)[_screen workingDirectoryOnLine:line] ?: (id)[NSNull null],
-            PTYCommandDidExitUserInfoKeyDataSource: self.screen,
-            PTYCommandDidExitUserInfoKeyStartLine: @(outputRange.start.y),
-            PTYCommandDidExitUserInfoKeyLineCount: @(outputRange.end.y - outputRange.start.y + 1),
-            PTYCommandDidExitUserInfoKeyURL: [self urlForPromptMark:maybeMark] };
-        userInfo = [userInfo dictionaryByRemovingNullValues];
-        // This runs in a side-effect and notification observers might want a modal runloop.
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [[NSNotificationCenter defaultCenter] postNotificationName:PTYCommandDidExitNotification
-                                                                object:_guid
-                                                              userInfo:userInfo];
-        });
+        [self postCommandDidExitNotificationWithOutput:output
+                                                  mark:maybeMark
+                                               command:maybeMark.fullCommand
+                                              exitCode:@(maybeMark.code)];
     }
 }
 
@@ -20093,6 +20761,10 @@ static NSString *PTYSessionDECRQCRANoLabel(void) {
     BOOL dirty = NO;
     if (![NSObject object:_config.sessionGuid isEqualToObject:_guid]) {
         _config.sessionGuid = _guid;
+        dirty = YES;
+    }
+    if (![NSObject object:_config.stableID isEqualToObject:_stableID]) {
+        _config.stableID = _stableID;
         dirty = YES;
     }
 
@@ -20256,6 +20928,7 @@ static NSString *PTYSessionDECRQCRANoLabel(void) {
         _config.postUserNotifications = [iTermProfilePreferences boolForKey:KEY_BOOKMARK_USER_NOTIFICATIONS inProfile:_profile];
         _config.cursorBlinks = [iTermProfilePreferences boolForKey:KEY_BLINKING_CURSOR inProfile:_profile];
         _config.allowTitleReporting = [iTermProfilePreferences boolForKey:KEY_ALLOW_TITLE_REPORTING inProfile:_profile];
+        _config.allowTitleSetting = [iTermProfilePreferences boolForKey:KEY_ALLOW_TITLE_SETTING inProfile:_profile];
         _config.allowAlternateMouseScroll = [iTermProfilePreferences boolForKey:KEY_ALLOW_ALTERNATE_MOUSE_SCROLL inProfile:_profile];
 
         dirty = YES;
@@ -20708,6 +21381,12 @@ static const NSTimeInterval PTYSessionFocusReportBellSquelchTimeIntervalThreshol
                                                                                      completion:completion];
 }
 
+- (void)asyncFreshInitialDirectoryForNewSession:(void (^)(NSString *pwd))completion {
+    [_directoryTracker asyncInitialDirectoryForNewSessionWithSshIdentity:nil
+                                                                   fresh:YES
+                                                              completion:completion];
+}
+
 - (void)asyncCurrentLocalWorkingDirectory:(void (^)(NSString *pwd))completion {
     [_directoryTracker asyncCurrentLocalWorkingDirectoryWithCompletion:completion];
 }
@@ -20721,13 +21400,15 @@ static const NSTimeInterval PTYSessionFocusReportBellSquelchTimeIntervalThreshol
                                      remoteHost:(id<VT100RemoteHostReading>)remoteHost
                                   withDirectory:(NSString *)directory
                                        pushType:(VT100ScreenWorkingDirectoryPushType)pushType
+                                       locality:(VT100ScreenWorkingDirectoryLocality)locality
                                        accepted:(BOOL)accepted {
-    DLog(@"screenLogWorkingDirectoryOnAbsoluteLine:%@ remoteHost:%@ withDirectory:%@ pushType:%@ accepted:%@",
-         @(absLine), remoteHost, directory, @(pushType), @(accepted));
+    DLog(@"screenLogWorkingDirectoryOnAbsoluteLine:%@ remoteHost:%@ withDirectory:%@ pushType:%@ locality:%@ accepted:%@",
+         @(absLine), remoteHost, directory, @(pushType), @(locality), @(accepted));
     [_directoryTracker screenLogWorkingDirectoryOnAbsoluteLine:absLine
                                                     remoteHost:remoteHost
                                                  withDirectory:directory
                                                       pushType:pushType
+                                                      locality:locality
                                                       accepted:accepted];
 }
 
@@ -20869,7 +21550,11 @@ static const NSTimeInterval PTYSessionFocusReportBellSquelchTimeIntervalThreshol
 }
 
 - (void)updateStatusChangedLine {
-    _statusChangedAbsLine = _screen.cursorY - 1 + _screen.numberOfScrollbackLines + _screen.totalScrollbackOverflow;
+    [self updateStatusChangedLineWithAbsLineOfCursor:_screen.absoluteLineNumberOfCursor];
+}
+
+- (void)updateStatusChangedLineWithAbsLineOfCursor:(long long)absLineOfCursor {
+    _statusChangedAbsLine = absLineOfCursor;
 }
 
 - (void)restoreKeyLabels:(NSDictionary *)labels updateStatusChangedLine:(BOOL)updateStatusChangedLine {
@@ -20890,7 +21575,9 @@ static const NSTimeInterval PTYSessionFocusReportBellSquelchTimeIntervalThreshol
     }];
 }
 
-- (void)screenSetLabel:(NSString *)label forKey:(NSString *)keyName {
+- (void)screenSetLabel:(NSString *)label
+                forKey:(NSString *)keyName
+       absLineOfCursor:(long long)absLineOfCursor {
     if (!_keyLabels) {
         _keyLabels = [[NSMutableDictionary alloc] init];
     }
@@ -20901,7 +21588,7 @@ static const NSTimeInterval PTYSessionFocusReportBellSquelchTimeIntervalThreshol
         _keyLabels[keyName] = [[label copy] autorelease];
     }
     if ([keyName isEqualToString:@"status"] && changed) {
-        [self updateStatusChangedLine];
+        [self updateStatusChangedLineWithAbsLineOfCursor:absLineOfCursor];
     }
     [_delegate sessionKeyLabelsDidChange:self];
 }
@@ -21189,15 +21876,17 @@ static const NSTimeInterval PTYSessionFocusReportBellSquelchTimeIntervalThreshol
     NSString *identifier = @"NoSyncSuppressDownloadConfirmation";
     *promptIfBig = YES;
     const BOOL wasSilenced = [iTermWarning identifierIsSilenced:identifier];
+    // imgcat sends a full path. Only the file's own name is useful here.
+    NSString *const displayName = name.lastPathComponent;
     NSString *title;
     NSString *heading;
     if (displayInline) {
         title = [NSString stringWithFormat:NSLocalizedStringWithDefaultValue(@"PTYSession.TerminalInitiatedDisplay", nil, [NSBundle mainBundle], @"The terminal has initiated display of a file named “%1$@” of size %2$@. Allow it?", @"Prompt asking whether to allow terminal-initiated display of a file; first placeholder is the filename, second is the size"),
-                 name, [NSString it_formatBytes:size]];
+                 displayName, [NSString it_formatBytes:size]];
         heading = NSLocalizedStringWithDefaultValue(@"PTYSession.AllowDisplayHeading", nil, [NSBundle mainBundle], @"Allow Terminal-Initiated Display?", @"Heading for a prompt asking whether to allow terminal-initiated display");
     } else {
         title = [NSString stringWithFormat:NSLocalizedStringWithDefaultValue(@"PTYSession.TerminalInitiatedTransfer", nil, [NSBundle mainBundle], @"The terminal has initiated transfer of a file named “%1$@” of size %2$@. Download it?", @"Prompt asking whether to allow terminal-initiated download of a file; first placeholder is the filename, second is the size"),
-                 name, [NSString it_formatBytes:size]];
+                 displayName, [NSString it_formatBytes:size]];
         heading = NSLocalizedStringWithDefaultValue(@"PTYSession.AllowDownloadHeading", nil, [NSBundle mainBundle], @"Allow Terminal-Initiated Download?", @"Heading for a prompt asking whether to allow terminal-initiated download");
     }
     const iTermWarningSelection selection =
@@ -22093,6 +22782,10 @@ static const int iTermNestedFramerRecoveryMaximumExtensions = 4;
 
 - (BOOL)popupWindowShouldAvoidChangingWindowOrderOnClose {
     return [iTermPreferences boolForKey:kPreferenceKeyFocusFollowsMouse] && ![self.delegate sessionBelongsToHotkeyWindow:self];
+}
+
+- (NSColor *)popupWindowBackgroundColor {
+    return self.effectiveUnprocessedBackgroundColor;
 }
 
 - (VT100Screen *)popupVT100Screen {
@@ -23397,10 +24090,11 @@ static const int iTermNestedFramerRecoveryMaximumExtensions = 4;
 }
 
 - (void)textViewReloadSelectedCommand {
-    if ([iTermPreferences boolForKey:kPreferenceKeyClickToSelectCommand] == NO) {
-        if (self.selectedCommandMark) {
-            _selectedScreenMark = nil;
-        }
+    if ([iTermPreferences boolForKey:kPreferenceKeyClickToSelectCommand] == NO &&
+        self.selectedCommandMark) {
+        _selectedScreenMark = nil;
+        [self selectedCommandDidChange];
+        return;
     }
     [self updateSearchRange];
 }
@@ -23459,11 +24153,12 @@ static const int iTermNestedFramerRecoveryMaximumExtensions = 4;
     assert(mark == nil || mark.isPrompt);
     id<VT100ScreenMarkReading> previous = _selectedScreenMark;
     _selectedScreenMark = mark;
-    [self updateSearchRange];
-    _screen.savedFindContextAbsPos = 0;
-    if (previous != _selectedScreenMark) {
-        [_textview requestDelegateRedraw];
+    if (previous == _selectedScreenMark) {
+        [self updateSearchRange];
+        return;
     }
+    [self selectedCommandDidChange];
+    [_textview requestDelegateRedraw];
 }
 
 - (VT100GridAbsCoordRange)textViewCoordRangeForCommandAndOutputAtMark:(id<iTermMark>)mark {
@@ -23613,8 +24308,7 @@ static const int iTermNestedFramerRecoveryMaximumExtensions = 4;
         return;
     }
     _selectedScreenMark = nil;
-    [self updateSearchRange];
-    _screen.savedFindContextAbsPos = 0;
+    [self selectedCommandDidChange];
     [_textview requestDelegateRedraw];
 }
 
@@ -23831,7 +24525,9 @@ static const int iTermNestedFramerRecoveryMaximumExtensions = 4;
 - (void)sessionViewDidChangeEffectiveAppearance {
     [self sync];
     if ([iTermProfilePreferences boolForKey:KEY_USE_SEPARATE_COLORS_FOR_LIGHT_AND_DARK_MODE inProfile:self.profile]) {
-        [self loadColorsFromProfile:self.profile];
+        // The other appearance's colors apply now. Go through the same entry point as a profile
+        // change so the derived state (colorFgBg, the tmux tab color, colors.* variables) follows.
+        [self reloadColorsFromProfile:self.profile];
     }
 }
 
@@ -23971,7 +24667,11 @@ static const int iTermNestedFramerRecoveryMaximumExtensions = 4;
 
 - (void)removeContentSubscriber:(id<iTermContentSubscriber>)contentSubscriber {
     DLog(@"Remove content subscriber %@\n%@", contentSubscriber, [NSThread callStackSymbols]);
-    [_contentSubscribers removeObject:contentSubscriber];
+    // A session with no filter passes nil. -removeObject: is declared nonnull and does
+    // nothing with nil.
+    if (contentSubscriber) {
+        [_contentSubscribers removeObject:contentSubscriber];
+    }
     [self sync];
 }
 
@@ -24332,6 +25032,23 @@ static const int iTermNestedFramerRecoveryMaximumExtensions = 4;
 }
 
 - (ITMGetPromptResponse *)getPromptResponseForMark:(id<VT100ScreenMarkReading>)mark {
+    const VT100GridAbsCoord cursor = VT100GridAbsCoordMake(_screen.currentGrid.cursor.x,
+                                                           _screen.absoluteLineNumberOfCursor);
+    // promptRange is absolute while workingDirectoryOnLine: takes a line of the current contents.
+    NSString *workingDirectory = mark ? [_screen workingDirectoryOnLine:mark.promptRange.end.y - _screen.totalScrollbackOverflow] : nil;
+    return [self getPromptResponseForMark:mark
+                           currentCommand:self.currentCommand
+                                   cursor:cursor
+                         workingDirectory:workingDirectory];
+}
+
+// `currentCommand` is reported when the mark doesn't have a command yet. `cursor` ends the output
+// range and `workingDirectory` is the directory on the prompt's last line; a prompt notification
+// passes values captured when the prompt ended, since the main thread's copy may be older.
+- (ITMGetPromptResponse *)getPromptResponseForMark:(id<VT100ScreenMarkReading>)mark
+                                    currentCommand:(NSString *)currentCommand
+                                            cursor:(VT100GridAbsCoord)cursor
+                                  workingDirectory:(NSString *)workingDirectory {
     ITMGetPromptResponse *response = [[[ITMGetPromptResponse alloc] init] autorelease];
     if (!mark) {
         response.status = ITMGetPromptResponse_Status_PromptUnavailable;
@@ -24356,13 +25073,13 @@ static const int iTermNestedFramerRecoveryMaximumExtensions = 4;
         response.outputRange = [[[ITMCoordRange alloc] init] autorelease];
         response.outputRange.start.x = mark.outputStart.x;
         response.outputRange.start.y = mark.outputStart.y;
-        response.outputRange.end.x = _screen.currentGrid.cursor.x;
-        response.outputRange.end.y = _screen.currentGrid.cursor.y + _screen.numberOfScrollbackLines + _screen.totalScrollbackOverflow;
+        response.outputRange.end.x = cursor.x;
+        response.outputRange.end.y = cursor.y;
     }
 
-    response.command = mark.fullCommand ?: self.currentCommand;
+    response.command = mark.fullCommand ?: currentCommand;
     response.status = ITMGetPromptResponse_Status_Ok;
-    response.workingDirectory = [_screen workingDirectoryOnLine:mark.promptRange.end.y] ?: self.lastDirectory;
+    response.workingDirectory = workingDirectory ?: self.lastDirectory;
     if (mark.hasCode) {
         response.promptState = ITMGetPromptResponse_State_Finished;
         response.exitStatus = mark.code;
@@ -24382,7 +25099,7 @@ static const int iTermNestedFramerRecoveryMaximumExtensions = 4;
         NSString *key = tuple.firstObject;
         id value = tuple.secondObject;
         if (![iTermProfilePreferences valueIsLegal:value forKey:key]) {
-            XLog(@"Value %@ is not legal for key %@", value, key);
+            RLog(@"Value %@ is not legal for key %@", value, key);
             [scriptHistoryEntry addOutput:[NSString stringWithFormat:@"Value %@ is not legal type for key %@\n", value, key]
                                completion:^{}];
             return ITMSetProfilePropertyResponse_Status_RequestMalformed;
@@ -24450,6 +25167,10 @@ static const int iTermNestedFramerRecoveryMaximumExtensions = 4;
     return _shell.pid;
 }
 
+- (pid_t)directoryTrackerForegroundProcessGroup:(iTermSessionDirectoryTracker *)tracker {
+    return _shell.foregroundProcessGroup;
+}
+
 - (NSString *)directoryTrackerEnvironmentPWD:(iTermSessionDirectoryTracker *)tracker {
     return self.environment[@"PWD"];
 }
@@ -24464,6 +25185,16 @@ static const int iTermNestedFramerRecoveryMaximumExtensions = 4;
 
 - (id<iTermWorkingDirectoryProvider>)directoryTrackerWorkingDirectoryProvider:(iTermSessionDirectoryTracker *)tracker {
     return _shell;
+}
+
+- (void)directoryTracker:(iTermSessionDirectoryTracker *)tracker
+resolveSymlinksInDirectory:(NSString *)directory
+              completion:(void (^)(NSString *))completion {
+    [[iTermSlowOperationGateway sharedInstance] resolvePathOfDirectory:directory
+                                                            completion:^(NSString *resolved) {
+        // Polls get the same treatment (see iTermLSOF), so the two compare as strings.
+        completion(resolved ? [[iTermSyntheticConfParser sharedInstance] pathByReplacingPrefixWithSyntheticRoot:resolved] : nil);
+    }];
 }
 
 - (id<iTermSSHIdentityProvider>)directoryTrackerSSHIdentityProvider:(iTermSessionDirectoryTracker *)tracker {
@@ -24896,8 +25627,12 @@ static const int iTermNestedFramerRecoveryMaximumExtensions = 4;
     return YES;
 }
 
-- (iTermActivityInfo)statusBarActivityInfo {
+- (iTermActivityInfo)activityInfo {
     return _activityInfo;
+}
+
+- (iTermActivityInfo)statusBarActivityInfo {
+    return self.activityInfo;
 }
 
 - (void)statusBarSetFilter:(NSString *)query {
@@ -25177,7 +25912,7 @@ static const int iTermNestedFramerRecoveryMaximumExtensions = 4;
 }
 
 - (void (^)(NSEvent *))shortcutNavigationActionForKeyEquivalent:(NSString *)characters {
-    return [[_textview contentNavigationShortcuts] objectPassingTest:^BOOL(iTermContentNavigationShortcut *shortcut, NSUInteger index, BOOL *stop) {
+    return [[_textview contentNavigationShortcuts] it_objectPassingTest:^BOOL(iTermContentNavigationShortcut *shortcut, NSUInteger index, BOOL *stop) {
         if (shortcut.view.terminating) {
             return NO;
         }
@@ -25684,6 +26419,11 @@ static NSError *PTYSessionBrowserEvalJSError(NSInteger code, NSString *message) 
 - (void)setStatusBarComponentUnreadCountWithCompletion:(void (^)(id, NSError *))completion
                                             identifier:(NSString *)identifier
                                                  count:(NSNumber *)count {
+    NSError *error = [iTermSetStatusBarComponentUnreadCountBuiltInFunction errorForUnreadCount:count.integerValue];
+    if (error) {
+        completion(nil, error);
+        return;
+    }
     [[iTermStatusBarUnreadCountController sharedInstance] setUnreadCountForComponentWithIdentifier:identifier
                                                                                              count:count.integerValue
                                                                                          sessionID:self.guid];
@@ -25697,13 +26437,21 @@ static NSError *PTYSessionBrowserEvalJSError(NSInteger code, NSString *message) 
                                              code:0
                                          userInfo:@{ NSLocalizedDescriptionKey: @"Not a tmux integration session" }];
         completion(nil, error);
+        return;
     }
 
+    if (!_tmuxController.gateway) {
+        // The controller loses its gateway when it detaches. A tmux pane can stay open after
+        // that, still a client of the controller, but nothing can reach tmux from it.
+        [self sendTmuxCommandMethodDidComplete:nil completion:completion];
+        return;
+    }
     [_tmuxController.gateway sendCommand:command
                           responseTarget:self
                         responseSelector:@selector(sendTmuxCommandMethodDidComplete:completion:)
                           responseObject:completion
-                                   flags:kTmuxGatewayCommandShouldTolerateErrors];
+                                   flags:(kTmuxGatewayCommandShouldTolerateErrors |
+                                          kTmuxGatewayCommandFailIfNeverAnswered)];
 }
 
 - (void)sendTmuxCommandMethodDidComplete:(NSString *)result
@@ -25912,7 +26660,7 @@ static NSError *PTYSessionBrowserEvalJSError(NSInteger code, NSString *message) 
 }
 
 - (void)naggingControllerPrettyPrintJSON {
-    iTermSelectionReplacement *replacement = [self.textview.replacementPayloadsForSelection objectPassingTest:^BOOL(iTermSelectionReplacement *candidate, NSUInteger index, BOOL *stop) {
+    iTermSelectionReplacement *replacement = [self.textview.replacementPayloadsForSelection it_objectPassingTest:^BOOL(iTermSelectionReplacement *candidate, NSUInteger index, BOOL *stop) {
         return candidate.kind == iTermSelectionReplacementKindJson;
     }];
     if (replacement) {
@@ -26977,6 +27725,7 @@ getOptionKeyBehaviorLeft:(iTermOptionKeyBehavior *)left
                              externalAttributeIndex:sca.eaIndex
                                        continuation:sca.continuation
                                            rtlFound:sca.metadata.rtlFound
+                                         imageFound:sca.metadata.imageFound
                                       lineAttribute:sca.metadata.lineAttribute];
                 } else {
                     DLog(@"%@: Removing last line from filter results", self);
@@ -27297,17 +28046,44 @@ getOptionKeyBehaviorLeft:(iTermOptionKeyBehavior *)left
 // Scroll so that `absLine` is the last visible onscreen.
 - (void)triggerSideEffectStopScrollingAtLine:(long long)absLine {
     [iTermGCD assertMainQueueSafe];
-    const long long line = absLine - _screen.totalScrollbackOverflow;
-    if (line < 0) {
+    if (absLine < _screen.totalScrollbackOverflow) {
+        // The line has scrolled off, so there is nothing to stop at.
         return;
     }
+    // The matched line may not be in this thread's copy of the screen yet. The trigger paused
+    // token execution until this ran, so the next sync brings it (or shows it has scrolled off),
+    // and the scroll, and with it leaving the tail of the output, wait for that.
+    if (![self stopScrollingAtLineIfPresent:absLine]) {
+        _stopScrollingAbsLine = absLine;
+    }
+}
+
+// Scrolls to the line a Stop Scrolling trigger matched if a sync has brought it since the match.
+// Called after every sync. A line still absent after a sync is dropped rather than kept pending,
+// so a later change in the line count (clearing the buffer, say) doesn't scroll to whatever then
+// sits at that line.
+- (void)scrollToPendingStopScrollingLine {
+    if (_stopScrollingAbsLine < 0) {
+        return;
+    }
+    const long long absLine = _stopScrollingAbsLine;
+    _stopScrollingAbsLine = -1;
+    [self stopScrollingAtLineIfPresent:absLine];
+}
+
+// Scrolls so `absLine` is the last visible line and stops following the output. Does nothing and
+// returns NO if this thread's copy of the screen doesn't have the line, whether it hasn't arrived
+// or has scrolled off, so the view keeps following the output unless there is a line to stop at.
+- (BOOL)stopScrollingAtLineIfPresent:(long long)absLine {
+    const long long line = absLine - _screen.totalScrollbackOverflow;
+    if (line < 0 || line >= _screen.numberOfLines) {
+        return NO;
+    }
+    [[self.view.scrollview ptyVerticalScroller] setUserScroll:YES];
     const int height = MAX(1, _screen.height);
     const int top = MAX(0, line - height + 1);
-    if (_screen.numberOfLines < line) {
-        return;
-    }
     [_textview scrollLineNumberRangeIntoView:VT100GridRangeMake(top, height)];
-    [[self.view.scrollview ptyVerticalScroller] setUserScroll:YES];
+    return YES;
 }
 
 - (void)triggerSideEffectOpenPasswordManagerToAccountName:(NSString * _Nullable)accountName {
@@ -27609,7 +28385,7 @@ static NSString *IT2AuthorizationAnnouncementIdentifier(NSString *guid) {
 }
 
 - (void)conductorAbortWithReason:(NSString *)reason {
-    XLog(@"conductor aborted: %@", reason);
+    RLog(@"conductor aborted: %@", reason);
     [self conductorWillDie];
     if (_conductor.parent == nil && _conductor.clientUniqueID.length) {
         // As for a quit: its it2ssh will still print EndSSH and wait for a newline, which
@@ -27828,6 +28604,8 @@ static NSString *IT2AuthorizationAnnouncementIdentifier(NSString *guid) {
     // a status that expires on its own has no update to read, and the variable
     // would otherwise keep reporting what the program last said.
     self.variablesScope.status = self.tabStatus.statusText;
+    self.variablesScope.statusDetail = self.tabStatus.detailText;
+    self.variablesScope.statusColor = self.tabStatus.statusTextColorHexString;
     [_delegate sessionTabStatusDidChange:self];
 }
 
@@ -27837,13 +28615,14 @@ static NSString *IT2AuthorizationAnnouncementIdentifier(NSString *guid) {
     // status the records put up. cc-status parks counts and turn flags with
     // updates that say nothing about the status, and an update whose
     // preconditions fail is dropped.
-    if (_programStatusController &&
-        status.assertsStatus &&
-        [self.tabStatusController.status preconditionsHoldFor:status]) {
+    const BOOL preconditionsHold = [self.tabStatusController.status preconditionsHoldFor:status];
+    if (_programStatusController && status.assertsStatus && preconditionsHold) {
         [_programStatusController otherWriterDidSetStatus];
     }
     [self.tabStatusController apply:status];
-    if (status.progressPresence == VT100TabStatusUpdateFieldSet) {
+    // A dropped update is dropped whole: its ring would otherwise start or stop beside a status
+    // it did not change, with nothing left to put it right.
+    if (preconditionsHold && status.progressPresence == VT100TabStatusUpdateFieldSet) {
         // The ring goes through the screen exactly as OSC 9;4 does, so the tab bar draws it and
         // the delegate hears that the program reported it (the status controller's cue that an
         // operation ended). The status controller was told first, above, so an update that both
@@ -27873,6 +28652,9 @@ static NSString *IT2AuthorizationAnnouncementIdentifier(NSString *guid) {
             } recordDidChangeState:^(iTermProgramStatusDisplayRecord *record) {
                 [weakSelf programStatusRecordDidChangeState:record];
             }];
+        _programStatusController.hookTabStatus = ^iTermSessionTabStatus * {
+            return weakSelf.tabStatus;
+        };
     }
     return _programStatusController;
 }
@@ -28016,6 +28798,8 @@ static NSString *IT2AuthorizationAnnouncementIdentifier(NSString *guid) {
     }
     [[iTermDockBadgeController sharedInstance] sessionDidLeaveWaiting:_guid];
     self.variablesScope.status = nil;
+    self.variablesScope.statusDetail = nil;
+    self.variablesScope.statusColor = nil;
     [_delegate sessionTabStatusDidChange:self];
 }
 
@@ -28024,6 +28808,50 @@ static NSString *IT2AuthorizationAnnouncementIdentifier(NSString *guid) {
     _progressGenerationSeen = MAX(_progressGenerationSeen, generation);
     [_programStatusController progressProtocolDidReport];
     [self.tabStatusController progressProtocolDidReport:progress];
+    [self scheduleProgressExpirationForProgress:progress generation:generation];
+}
+
+- (void)screenProgressWasRestored:(VT100ScreenProgress)progress
+                       generation:(NSInteger)generation {
+    _progressGenerationSeen = MAX(_progressGenerationSeen, generation);
+    [self scheduleProgressExpirationForProgress:progress generation:generation];
+}
+
+- (void)scheduleProgressExpirationForProgress:(VT100ScreenProgress)progress
+                                   generation:(NSInteger)generation {
+    const NSTimeInterval timeout = [iTermAdvancedSettingsModel progressReportTimeout];
+    if (!VT100ScreenProgressIsVisible(progress) || timeout <= 0) {
+        [_progressExpirationTimer invalidate];
+        _progressExpirationTimer = nil;
+        return;
+    }
+    _expiringProgress = progress;
+    _expiringProgressGeneration = generation;
+    NSDate *const fireDate = [NSDate dateWithTimeIntervalSinceNow:timeout];
+    if (_progressExpirationTimer) {
+        _progressExpirationTimer.fireDate = fireDate;
+        return;
+    }
+    __weak __typeof(self) weakSelf = self;
+    _progressExpirationTimer = [NSTimer scheduledTimerWithTimeInterval:timeout
+                                                               repeats:NO
+                                                                 block:^(NSTimer *timer) {
+        [weakSelf progressExpirationTimerDidFire];
+    }];
+}
+
+- (void)progressExpirationTimerDidFire {
+    _progressExpirationTimer = nil;
+    const VT100ScreenProgress progress = _expiringProgress;
+    const NSInteger generation = _expiringProgressGeneration;
+    DLog(@"Progress %@ from generation %@ went without an update for too long", @(progress), @(generation));
+    // Like the program's own 9;4;0, this is not something the user did, so it
+    // must not end copy mode.
+    [_screen mutateAsynchronouslyKeepingMode:^(VT100Terminal *terminal,
+                                               VT100ScreenMutableState *mutableState,
+                                               id<VT100ScreenDelegate> delegate) {
+        [mutableState expireProgressFromProtocol:progress generation:generation];
+    }];
 }
 
 @end

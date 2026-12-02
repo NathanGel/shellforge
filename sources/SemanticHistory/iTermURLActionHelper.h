@@ -30,7 +30,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 @protocol iTermURLActionHelperDelegate<NSObject>
 - (BOOL)urlActionHelperShouldIgnoreHardNewlines:(iTermURLActionHelper *)helper;
-- (id<iTermImageInfoReading>)urlActionHelper:(iTermURLActionHelper *)helper imageInfoAt:(VT100GridCoord)coord;
+// nil when no image is at coord.
+- (nullable id<iTermImageInfoReading>)urlActionHelper:(iTermURLActionHelper *)helper imageInfoAt:(VT100GridCoord)coord;
 - (iTermTextExtractor *)urlActionHelperNewTextExtractor:(iTermURLActionHelper *)helper;
 - (void)urlActionHelper:(iTermURLActionHelper *)helper workingDirectoryOnLine:(int)line completion:(void (^)(NSString *workingDirectory))completion;
 
@@ -89,6 +90,13 @@ launchProfileInCurrentTerminal:(Profile *)profile
 // that explicitly carries a URL scheme (e.g. https://…). Safe to call while building
 // a context menu.
 - (NSURL * _Nullable)urlForCopyAtCoord:(VT100GridCoord)coord;
+
+// Synchronously returns the action for the OSC 8 hyperlink under the visual `coord`, covering the
+// whole link, or nil when there is none, an image is there, or a shell prompt is there (⌘-click
+// prefers both over the link). It reads only cell attributes and marks, with
+// no semantic history, smart selection or filesystem work, so it is cheap enough for every mouse
+// move. The action has no working directory.
+- (URLAction * _Nullable)hypertextLinkActionAtCoord:(VT100GridCoord)coord;
 
 - (id<iTermCancelable> _Nullable)urlActionForClickAtCoord:(VT100GridCoord)coord
                                    respectingHardNewlines:(BOOL)respectHardNewlines

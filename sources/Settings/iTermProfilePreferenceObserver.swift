@@ -104,25 +104,32 @@ class iTermProfilePreferenceObserver: NSObject {
     }
 
     func value(_ key: String) -> [[AnyHashable: Any]]? {
-        return iTermProfilePreferences.object(forKey: key, inProfile: model.bookmark(withGuid: guid)) as? [[AnyHashable: Any]]
+        return iTermProfilePreferences.object(forKey: key, inProfile: observedProfile) as? [[AnyHashable: Any]]
     }
     func value(_ key: String) -> [String]? {
-        return iTermProfilePreferences.object(forKey: key, inProfile: model.bookmark(withGuid: guid)) as? [String]
+        return iTermProfilePreferences.object(forKey: key, inProfile: observedProfile) as? [String]
     }
     func value(_ key: String) -> String? {
-        return iTermProfilePreferences.string(forKey: key, inProfile: model.bookmark(withGuid: guid))
+        return iTermProfilePreferences.string(forKey: key, inProfile: observedProfile)
     }
     func value(_ key: String) -> Double {
-        return iTermProfilePreferences.double(forKey: key, inProfile: model.bookmark(withGuid: guid))
+        return iTermProfilePreferences.double(forKey: key, inProfile: observedProfile)
     }
     func value(_ key: String) -> Bool {
-        return iTermProfilePreferences.bool(forKey: key, inProfile: model.bookmark(withGuid: guid))
+        return iTermProfilePreferences.bool(forKey: key, inProfile: observedProfile)
+    }
+
+    // The profile the value(_:) accessors read. It is nil when the model no longer has a
+    // profile with this GUID, as after the profile of an open browser session is deleted, and
+    // iTermProfilePreferences then gives each key's default.
+    private var observedProfile: [AnyHashable: Any]? {
+        return model.bookmark(withGuid: guid)
     }
 }
 
 extension iTermProfilePreferenceObserver {
     private func value(for key: String) -> NSObject? {
-        return iTermProfilePreferences.object(forKey: key, inProfile: model.bookmark(withGuid: guid) ?? [:]) as? NSObject
+        return iTermProfilePreferences.object(forKey: key, inProfile: observedProfile) as? NSObject
     }
 
     @objc

@@ -109,13 +109,24 @@ static NSMutableSet<NSString *> *iTermTransferrableFileLockedFileNames(void) {
     assert(false);
 }
 
+- (NSString *)baseNameForFinalDestination:(NSString *)originalBaseName {
+    if (self.isZipOfFolder) {
+        return [originalBaseName stringByAppendingString:@".zip"];
+    }
+    return originalBaseName;
+}
+
+- (BOOL)finalDestinationNeedsPromptForPath:(NSString *)originalBaseName
+                      destinationDirectory:(NSString *)destinationDirectory {
+    NSString *path = [destinationDirectory stringByAppendingPathComponent:[self baseNameForFinalDestination:originalBaseName]];
+    return ([[NSFileManager defaultManager] fileExistsAtPath:path] ||
+            [TransferrableFile fileNameIsLocked:path]);
+}
+
 - (NSString *)finalDestinationForPath:(NSString *)originalBaseName
                  destinationDirectory:(NSString *)destinationDirectory
                                prompt:(BOOL)prompt {
-    NSString *baseName = originalBaseName;
-    if (self.isZipOfFolder) {
-        baseName = [baseName stringByAppendingString:@".zip"];
-    }
+    NSString *baseName = [self baseNameForFinalDestination:originalBaseName];
     NSString *name = baseName;
     NSString *finalDestination = nil;
     int retries = 0;
@@ -257,7 +268,7 @@ static void (^gTransferrableFileNotificationHandlerForTesting)(NSString *, NSStr
 
 - (BOOL)quarantine:(NSString *)path sourceURL:(NSURL *)sourceURL {
     if (!path) {
-        XLog(@"Nil path to quarantine");
+        RLog(@"Nil path to quarantine");
         return NO;
     }
     NSURL *url = [NSURL fileURLWithPath:path];
@@ -270,11 +281,11 @@ static void (^gTransferrableFileNotificationHandlerForTesting)(NSString *, NSStr
                                        forKey:NSURLQuarantinePropertiesKey
                                         error:&error];
         if (!ok) {
-            XLog(@"Get quarantine of %@ failed: %@", path, error);
+            RLog(@"Get quarantine of %@ failed: %@", path, error);
             return NO;
         }
         if (temp && ![temp isKindOfClass:[NSDictionary class]]) {
-            XLog(@"Quarantine of wrong class: %@", NSStringFromClass([temp class]));
+            RLog(@"Quarantine of wrong class: %@", NSStringFromClass([temp class]));
             return NO;
         }
         properties = [[temp ?: @{} mutableCopy] autorelease];
@@ -296,7 +307,7 @@ static void (^gTransferrableFileNotificationHandlerForTesting)(NSString *, NSStr
                                        forKey:NSURLQuarantinePropertiesKey
                                         error:&error];
         if (!ok) {
-            XLog(@"Set quarantine of %@ failed: %@", path, error);
+            RLog(@"Set quarantine of %@ failed: %@", path, error);
             return NO;
         }
     }

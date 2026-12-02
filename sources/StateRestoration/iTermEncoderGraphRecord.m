@@ -194,7 +194,7 @@ NSString *const iTermEncoderGraphRecordGenerationKeySuffix = @"_Generation";
                                                                       andObject:identifier];
         return _index[tuple];
     }
-    return [_graphRecords objectPassingTest:^BOOL(iTermEncoderGraphRecord *element, NSUInteger index, BOOL *stop) {
+    return [_graphRecords it_objectPassingTest:^BOOL(iTermEncoderGraphRecord *element, NSUInteger index, BOOL *stop) {
         return ([element.key isEqualToString:key] &&
                 [identifier isEqualToString:element.identifier]);
     }];
@@ -431,14 +431,16 @@ NSString *const iTermEncoderGraphRecordGenerationKeySuffix = @"_Generation";
         [seen addObject:tuple];
         [children addObject:[child deepCopyForRecovery]];
     }
-    return [[iTermEncoderGraphRecord alloc] initWithPODs:[self.pod copy]
-                                                  graphs:children
-                                              generation:_generation
-                                                     key:_key
-                                              identifier:_identifier
-                                                   rowid:nil
-                                            hasLargeData:NO
-                                                database:nil];
+    iTermEncoderGraphRecord *copy = [[iTermEncoderGraphRecord alloc] initWithPODs:[self.pod copy]
+                                                                           graphs:children
+                                                                       generation:_generation
+                                                                              key:_key
+                                                                       identifier:_identifier
+                                                                            rowid:nil
+                                                                     hasLargeData:NO
+                                                                         database:nil];
+    copy.alwaysEncoded = _alwaysEncoded;
+    return copy;
 }
 
 @end

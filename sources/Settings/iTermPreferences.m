@@ -27,6 +27,8 @@
 #import "iTermUserDefaults.h"
 #import "iTermUserDefaultsObserver.h"
 
+#include <stdatomic.h>
+
 // Defined in PreferencePanel.m. Forward-declared here to avoid pulling the
 // heavyweight PreferencePanel.h into this file.
 extern NSString *const kRefreshTerminalNotification;
@@ -180,6 +182,12 @@ NSString *const kPreferenceKeyHotkeyProfileGuid_Deprecated = @"HotKeyBookmark"; 
 NSString *const kPreferenceKeyHotkeyAutoHides_Deprecated = @"HotkeyAutoHides";  // deprecated
 
 NSString *const kPreferenceKeyCmdClickOpensURLs = @"CommandSelection";
+NSString *const kPreferenceKeyQuickLookUsesBrowserEngine = @"QuickLookUsesBrowserEngine";
+NSString *const kPreferenceKeyQuickLookHoverMode = @"QuickLookHoverMode";
+NSString *const kPreferenceKeyQuickLookHoverDelay = @"QuickLookHoverDelay";
+NSString *const kPreferenceKeyQuickLookHoverAutoCloseDelay = @"QuickLookHoverAutoCloseDelay";
+NSString *const kPreferenceKeyQuickLookHoverDomainAllowlist = @"QuickLookHoverDomainAllowlist";
+NSString *const kPreferenceKeyQuickLookHoverIncludesPlainTextURLs = @"QuickLookHoverIncludesPlainTextURLs";
 NSString *const kPreferenceKeyControlLeftClickBypassesContextMenu = @"PassOnControlClick";
 NSString *const kPreferenceKeyRightClickClickBypassesContextMenu = @"ReportRightClick";
 NSString *const kPreferenceKeyOptionClickMovesCursor = @"OptionClickMovesCursor";
@@ -225,6 +233,7 @@ NSString *const kPreferenceKeySizeChangesAffectProfile = @"Size Changes Affect P
 NSString *const kPreferenceKeyActions = @"Actions";
 NSString *const kPreferenceKeySnippets = @"Snippets";
 NSString *const kPreferenceKeyHTMLTabTitles = @"HTMLTabTitles";
+NSString *const kPreferenceKeyShowTabSwitcherWhenCyclingTabs = @"ShowTabSwitcherWhenCyclingTabs";
 NSString *const kPreferenceKeyDisableTransparencyForKeyWindow = @"DisableTransparencyForKeyWindow";
 NSString *const kPreferenceKeyNeverBlockSystemShutdown = @"NeverBlockSystemShutdown";
 NSString *const kPreferenceKeyMenuActionImages = @"NSMenuEnableActionImages";
@@ -652,7 +661,7 @@ static void iTermPreferencesRefreshFastCachesForKey(NSString *key);
         @"^https://gitlab\\.com/-/project/[a-f0-9]*/uploads/[a-f0-9]*/com\\.googlecode\\.iterm2\\.plist$",
         numbers
     ];
-    NSString *regex = [regexen objectPassingTest:^BOOL(NSString *regex, NSUInteger index, BOOL *stop) {
+    NSString *regex = [regexen it_objectPassingTest:^BOOL(NSString *regex, NSUInteger index, BOOL *stop) {
         return [pasteboardString isMatchedByRegex:regex];
     }];
     if (!regex) {
@@ -726,7 +735,7 @@ static void iTermPreferencesRefreshFastCachesForKey(NSString *key);
         dict = @{ kPreferenceKeyOpenBookmark: @NO,
                   kPreferenceKeyOpenArrangementAtStartup: @NO,
                   kPreferenceKeyAlwaysOpenWindowAtStartup: @NO,
-                  kPreferenceKeyRestoreWindowsToSameSpaces: @NO,
+                  kPreferenceKeyRestoreWindowsToSameSpaces: @YES,
                   kPreferenceKeyOpenNoWindowsAtStartup: @NO,
                   kPreferenceKeyQuitWhenAllWindowsClosed: @NO,
                   kPreferenceKeyConfirmClosingMultipleTabs: @YES,
@@ -907,6 +916,12 @@ static void iTermPreferencesRefreshFastCachesForKey(NSString *key);
                   kPreferenceKeyLanguageAgnosticKeyBindings: @NO,
 
                   kPreferenceKeyCmdClickOpensURLs: @YES,
+                  kPreferenceKeyQuickLookUsesBrowserEngine: @NO,
+                  kPreferenceKeyQuickLookHoverMode: @0,
+                  kPreferenceKeyQuickLookHoverDelay: @0.75,
+                  kPreferenceKeyQuickLookHoverAutoCloseDelay: @1.5,
+                  kPreferenceKeyQuickLookHoverDomainAllowlist: @[],
+                  kPreferenceKeyQuickLookHoverIncludesPlainTextURLs: @NO,
                   kPreferenceKeyControlLeftClickBypassesContextMenu: @NO,
                   kPreferenceKeyRightClickClickBypassesContextMenu: @NO,
                   kPreferenceKeyOptionClickMovesCursor: @YES,
@@ -946,6 +961,7 @@ static void iTermPreferencesRefreshFastCachesForKey(NSString *key);
                   kPreferenceKeyDefaultToolbeltWidth: @250,
                   kPreferenceKeySizeChangesAffectProfile: @NO,
                   kPreferenceKeyHTMLTabTitles: @NO,
+                  kPreferenceKeyShowTabSwitcherWhenCyclingTabs: @NO,
 
                   kPreferenceKeyDisableTransparencyForKeyWindow: @NO,
                   kPreferenceKeyNeverBlockSystemShutdown: @NO,
@@ -1370,23 +1386,36 @@ static BOOL gHideTabBarSuppressedDuringDrag = NO;
 
 @end
 
+// `value` is _Atomic because readers on any thread load it without a lock while
+// a refresh stores it (see iTermPreferencesFastCacheLock()). Both sides use
+// memory_order_relaxed: only the value itself is shared, so no ordering with
+// other memory is needed, and a relaxed load or store of a lock-free scalar is
+// the same single plain instruction as before on arm64 and x86_64. `key` and
+// `onceToken` are written before any read through the dispatch_once, so they
+// stay plain.
 typedef struct {
     NSString *key;
-    BOOL value;
+    _Atomic(BOOL) value;
     dispatch_once_t onceToken;
 } iTermPreferencesBoolCache;
 
 typedef struct {
     NSString *key;
-    int value;
+    _Atomic(int) value;
     dispatch_once_t onceToken;
 } iTermPreferencesIntCache;
 
 typedef struct {
     NSString *key;
-    double value;
+    _Atomic(double) value;
     dispatch_once_t onceToken;
 } iTermPreferencesDoubleCache;
+
+// A type that is not lock-free would make every atomic access call into a
+// lock, which these accessors exist to avoid.
+_Static_assert(__atomic_always_lock_free(sizeof(BOOL), 0), "_Atomic(BOOL) must be lock-free");
+_Static_assert(__atomic_always_lock_free(sizeof(int), 0), "_Atomic(int) must be lock-free");
+_Static_assert(__atomic_always_lock_free(sizeof(double), 0), "_Atomic(double) must be lock-free");
 
 #define FAST_BOOL_ACCESSOR(accessorName, userDefaultsKey) \
 + (BOOL)accessorName { \
@@ -1429,8 +1458,10 @@ typedef struct {
 // newer value -- a lost update. Holding this lock across the read AND the assign
 // makes the last refresher to acquire it read NSUserDefaults at that instant and
 // win, so the cache converges to the current value regardless of thread order.
-// Readers of cache->value do not take the lock (a scalar load is atomic enough);
-// only the refreshers serialize against each other.
+// Readers of cache->value do not take the lock: they do a relaxed atomic load,
+// which can see a value a moment old but never a torn or undefined one. Only the
+// refreshers serialize against each other, and each stores the value with a
+// relaxed atomic store while holding the lock.
 static id iTermPreferencesFastCacheLock(void) {
     static id lock;
     static dispatch_once_t onceToken;
@@ -1449,7 +1480,7 @@ static NSMutableDictionary<NSString *, void (^)(void)> *sFastCacheRefreshBlocks;
 
 static void iTermPreferencesRefreshFastCachesForKey(NSString *key) {
     void (^block)(void);
-    @synchronized (iTermPreferencesFastCacheLock()) {
+    @synchronized (ITNonnilLock(iTermPreferencesFastCacheLock())) {
         block = sFastCacheRefreshBlocks[key];
     }
     // The block re-acquires the lock around its own read+assign, so we don't
@@ -1479,7 +1510,7 @@ static void iTermPreferencesRefreshFastCachesForKey(NSString *key) {
     // (non-computed), and this assert keeps it that way.
     ITAssertWithMessage([self computedObjectDictionary][key] == nil,
                         @"Fast accessor installed on computed key %@", key);
-    @synchronized (iTermPreferencesFastCacheLock()) {
+    @synchronized (ITNonnilLock(iTermPreferencesFastCacheLock())) {
         if (!sFastCacheRefreshBlocks) {
             sFastCacheRefreshBlocks = [[NSMutableDictionary alloc] init];
         }
@@ -1492,34 +1523,34 @@ static void iTermPreferencesRefreshFastCachesForKey(NSString *key) {
 + (BOOL)boolWithCache:(iTermPreferencesBoolCache *)cache {
     dispatch_once(&cache->onceToken, ^{
         [self installFastCacheForKey:cache->key refresh:^{
-            @synchronized (iTermPreferencesFastCacheLock()) {
-                cache->value = [self boolForKey:cache->key];
+            @synchronized (ITNonnilLock(iTermPreferencesFastCacheLock())) {
+                atomic_store_explicit(&cache->value, [self boolForKey:cache->key], memory_order_relaxed);
             }
         }];
     });
-    return cache->value;
+    return atomic_load_explicit(&cache->value, memory_order_relaxed);
 }
 
 + (int)intWithCache:(iTermPreferencesIntCache *)cache {
     dispatch_once(&cache->onceToken, ^{
         [self installFastCacheForKey:cache->key refresh:^{
-            @synchronized (iTermPreferencesFastCacheLock()) {
-                cache->value = [self intForKey:cache->key];
+            @synchronized (ITNonnilLock(iTermPreferencesFastCacheLock())) {
+                atomic_store_explicit(&cache->value, [self intForKey:cache->key], memory_order_relaxed);
             }
         }];
     });
-    return cache->value;
+    return atomic_load_explicit(&cache->value, memory_order_relaxed);
 }
 
 + (double)doubleWithCache:(iTermPreferencesDoubleCache *)cache {
     dispatch_once(&cache->onceToken, ^{
         [self installFastCacheForKey:cache->key refresh:^{
-            @synchronized (iTermPreferencesFastCacheLock()) {
-                cache->value = [self doubleForKey:cache->key];
+            @synchronized (ITNonnilLock(iTermPreferencesFastCacheLock())) {
+                atomic_store_explicit(&cache->value, [self doubleForKey:cache->key], memory_order_relaxed);
             }
         }];
     });
-    return cache->value;
+    return atomic_load_explicit(&cache->value, memory_order_relaxed);
 }
 
 // Only plain keys here: fast accessors must not be used on computed keys (see

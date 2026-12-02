@@ -34,6 +34,7 @@
 #import "NSData+iTerm.h"
 #import "NSDictionary+iTerm.h"
 #import "NSHost+iTerm.h"
+#import "NSStringITerm.h"
 #import "PTYAnnotation.h"
 #import "PTYTriggerEvaluator.h"
 #import "TmuxStateParser.h"
@@ -80,6 +81,10 @@ static const int64_t VT100ScreenMutableStateSideEffectFlagLineBufferDidDropLines
 
 @implementation VT100ScreenMutableState {
     NSString *_uniqueIdentifier;
+    // See imageCodesInHistory.
+    NSMutableIndexSet *_imageCodesInHistory;
+    // While positive, lines appended to a line buffer aren't taken to have entered history.
+    int _imageCodeReportSuppressionCount;
     BOOL _terminalEnabled;
     VT100Terminal *_terminal;
     BOOL _echoProbeShouldSendPassword;
@@ -449,6 +454,25 @@ static BOOL sOSC7DisabledWarningShown;
             return;
         }
         [weakSelf performPausedNoDelegateSideEffect:unpauser block:sideEffect name:name];
+    }];
+}
+
+// Like addPausedNoDelegateSideEffect: but urgent, and the side effect runs even if self has been
+// freed by the time it executes. Use it for a block that must always run, such as one that
+// settles a promise.
+- (void)addUrgentPausedNoDelegateSideEffect:(void (^)(iTermTokenExecutorUnpauser *unpauser))sideEffect
+                                       name:(NSString *)name {
+    DLog(@"[side effects] %@ Add urgent paused no-delegate side effect %@", self.config.sessionGuid, name);
+    __weak __typeof(self) weakSelf = self;
+    iTermTokenExecutorUnpauser *unpauser = [_tokenExecutor pause];
+    [_tokenExecutor addUrgentSideEffect:^{
+        __strong __typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) {
+            DLog(@"[side effects] %@ running after dealloc", name);
+            sideEffect(unpauser);
+            return;
+        }
+        [strongSelf performPausedNoDelegateSideEffect:unpauser block:sideEffect name:name];
     }];
 }
 
@@ -839,9 +863,10 @@ static BOOL sOSC7DisabledWarningShown;
 
     if (!sent && shouldMoveSelectionIfUnsent) {
         const VT100GridRect rect = [grid scrollRegionRect];
+        const long long regionAbsTop = [self absLineOfGridRow:rect.origin.y];
         [self addSideEffect:^(id<VT100ScreenDelegate>  _Nonnull delegate) {
             DLog(@"begin side-effect");
-            [delegate screenMoveSelectionUpBy:1 inRegion:rect];
+            [delegate screenMoveSelectionUpBy:1 inRegion:rect regionAbsTop:regionAbsTop];
         } name:@"appendLineFeed"];
     }
 
@@ -900,17 +925,53 @@ static BOOL sOSC7DisabledWarningShown;
     _triggerEvaluator.disableExecution = saved;
 }
 
+// Appending text doesn't look for image cells, but a line being put back can hold some, and it
+// can be many rows long (such as a whole wrapped paragraph). Append it in pieces of at most half
+// the width, which touch at most two rows even on a double-width line or when a wide character
+// wraps, and flag the cursor's row before and after each piece. Flagging before also covers a row
+// that the piece scrolls into history.
+- (void)appendScreenCharsFlaggingImageRows:(const screen_char_t *)line
+                                    length:(int)length
+                    externalAttributeIndex:(id<iTermExternalAttributeIndexReading>)externalAttributeIndex
+                                  rtlFound:(BOOL)rtlFound {
+    const int maxPieceLength = MAX(1, self.currentGrid.size.width / 2);
+    int start = 0;
+    do {
+        int n = MIN(maxPieceLength, length - start);
+        if (n > 1 && start + n < length && ScreenCharIsDWC_RIGHT(line[start + n])) {
+            // Keep a wide character with its right half.
+            n -= 1;
+        }
+        [self.currentGrid setMayContainImage:YES onLine:self.currentGrid.cursorY];
+        [self appendScreenCharArrayAtCursor:line + start
+                                     length:n
+                     externalAttributeIndex:[externalAttributeIndex subAttributesFromIndex:start maximumLength:n]
+                                   rtlFound:rtlFound
+                                    dwcFree:NO];
+        [self.currentGrid setMayContainImage:YES onLine:self.currentGrid.cursorY];
+        start += n;
+    } while (start < length);
+}
+
 - (void)appendScreenChars:(const screen_char_t *)line
                    length:(int)length
    externalAttributeIndex:(id<iTermExternalAttributeIndexReading>)externalAttributeIndex
              continuation:(screen_char_t)continuation
-                 rtlFound:(BOOL)rtlFound {
+                 rtlFound:(BOOL)rtlFound
+               imageFound:(BOOL)imageFound {
     [self performBlockWithoutTriggers:^{
-        [self appendScreenCharArrayAtCursor:line
-                                     length:length
-                     externalAttributeIndex:externalAttributeIndex
-                                   rtlFound:rtlFound
-                                    dwcFree:NO];
+        if (imageFound) {
+            [self appendScreenCharsFlaggingImageRows:line
+                                              length:length
+                              externalAttributeIndex:externalAttributeIndex
+                                            rtlFound:rtlFound];
+        } else {
+            [self appendScreenCharArrayAtCursor:line
+                                         length:length
+                         externalAttributeIndex:externalAttributeIndex
+                                       rtlFound:rtlFound
+                                        dwcFree:NO];
+        }
         if (continuation.code == EOL_HARD) {
             [self carriageReturn];
             [self appendLineFeed];
@@ -923,6 +984,7 @@ static BOOL sOSC7DisabledWarningShown;
    externalAttributeIndex:(id<iTermExternalAttributeIndexReading>)externalAttributeIndex
              continuation:(screen_char_t)continuation
                  rtlFound:(BOOL)rtlFound
+               imageFound:(BOOL)imageFound
             lineAttribute:(iTermLineAttribute)lineAttribute {
     // Always set the lineAttribute on the target grid line so the append
     // code uses the correct width class. This is essential when the target
@@ -952,7 +1014,8 @@ static BOOL sOSC7DisabledWarningShown;
                      length:len
      externalAttributeIndex:externalAttributeIndex
                continuation:continuation
-                   rtlFound:rtlFound];
+                   rtlFound:rtlFound
+                 imageFound:imageFound];
 }
 
 - (VT100StringConversionConfig)stringConversionConfigWithSoftAlternateScreenMode:(BOOL)mode {
@@ -1020,7 +1083,12 @@ static BOOL sOSC7DisabledWarningShown;
          self.currentGrid.cursorY,
          self.currentGrid.cursorY + [self.linebuffer numLinesWithWidth:self.currentGrid.size.width]);
 
-    assert(self.terminal);
+    if (!self.terminal) {
+        // The session terminated (which disables the terminal) after something like a
+        // disconnection banner was queued to be appended.
+        DLog(@"Not appending because the terminal is disabled");
+        return;
+    }
 
     // Check if we can use the preconverted data from the parser thread.
     BOOL needColorFixup = NO;
@@ -1631,7 +1699,9 @@ static BOOL sOSC7DisabledWarningShown;
     int rightMargin = [self.currentGrid rightMargin];
     const BOOL isDWL = [self.currentGrid currentLineIsDoubleWidth];
 
-    int xPos = x - 1;
+    // A column beyond the width ends up at the right edge or margin like the width does;
+    // clamping it keeps the origin-mode addition below from overflowing.
+    int xPos = MIN(x - 1, self.currentGrid.size.width);
 
     if (isDWL) {
         // Snap margins to character boundaries on double-width lines.
@@ -1657,7 +1727,9 @@ static BOOL sOSC7DisabledWarningShown;
     int topMargin = self.currentGrid.topMargin;
     int bottomMargin = self.currentGrid.bottomMargin;
 
-    yPos = y - 1;
+    // A row beyond the height ends up at the bottom edge or margin like the height does;
+    // clamping it keeps the origin-mode addition below from overflowing.
+    yPos = MIN(y - 1, self.currentGrid.size.height);
 
     if ([self.terminal originMode]) {
         DLog(@"In origin mode. Interpret relative to top margin %d, don't go past bottom margin %d",
@@ -1672,6 +1744,23 @@ static BOOL sOSC7DisabledWarningShown;
     if (self.currentGrid.cursorX == self.width - 1) {
         self.currentGrid.cursorX = self.width;
     }
+}
+
+- (BOOL)cancelPendingWrapRespectingMargins:(BOOL)respectingMargins {
+    VT100Grid *grid = self.currentGrid;
+    if (grid.cursorX != grid.size.width) {
+        return YES;
+    }
+    const int lastColumn = grid.size.width - 1;
+    if (lastColumn < 0) {
+        return NO;
+    }
+    if (respectingMargins && grid.useScrollRegionCols && lastColumn > grid.rightMargin) {
+        DLog(@"Wrap pending outside the left and right margins");
+        return NO;
+    }
+    grid.cursorX = lastColumn;
+    return YES;
 }
 
 - (void)moveScreenContentToBottom {
@@ -1879,7 +1968,8 @@ static BOOL sOSC7DisabledWarningShown;
                                                  VT100GridCoordMake(x2, y2),
                                                  self.currentGrid.size.width);
     if (shouldHonorProtected) {
-        const BOOL foundProtected = [self selectiveEraseRange:VT100GridCoordRangeMake(x1, yStart, x2, y2)
+        // x2 is inclusive but a coord range's end is exclusive.
+        const BOOL foundProtected = [self selectiveEraseRange:VT100GridCoordRangeMake(x1, yStart, x2 + 1, y2)
                                               eraseAttributes:YES];
         const BOOL eraseAll = (x1 == 0 && yStart == 0 && x2 == self.currentGrid.size.width - 1 && y2 == self.currentGrid.size.height - 1);
         if (!foundProtected && eraseAll) {  // xterm has this logic, so we do too. My guess is that it's an optimization.
@@ -1966,9 +2056,10 @@ static BOOL sOSC7DisabledWarningShown;
     }
 
     if (shouldHonorProtected) {
+        // x2 is inclusive but a coord range's end is exclusive.
         [self selectiveEraseRange:VT100GridCoordRangeMake(x1,
                                                           self.currentGrid.cursor.y,
-                                                          x2,
+                                                          x2 + 1,
                                                           self.currentGrid.cursor.y)
                   eraseAttributes:YES];
     } else {
@@ -1982,12 +2073,17 @@ static BOOL sOSC7DisabledWarningShown;
 }
 
 - (void)eraseCharactersAfterCursor:(int)j {
-    if (self.currentGrid.cursorX >= self.currentGrid.size.width) {
-        return;
-    }
     if (j <= 0) {
         return;
     }
+    // Erase Character has no margin check, so with a wrap pending it always erases from the last
+    // column.
+    if (![self cancelPendingWrapRespectingMargins:NO]) {
+        return;
+    }
+    // Erasing more than the width erases to the end of the line, as the width does. Clamping
+    // keeps the doubling and the additions below from overflowing.
+    j = MIN(j, self.currentGrid.size.width);
     if ([self.currentGrid currentLineIsDoubleWidth]) {
         j *= 2;
     }
@@ -2045,6 +2141,7 @@ static BOOL sOSC7DisabledWarningShown;
 - (BOOL)selectiveEraseRange:(VT100GridCoordRange)range eraseAttributes:(BOOL)eraseAttributes {
     __block BOOL foundProtected = NO;
     const screen_char_t dc = self.currentGrid.defaultChar;
+    iTermExternalAttribute *fillEA = eraseAttributes ? [self.currentGrid externalAttributeForFillChar:&dc] : nil;
     [self.currentGrid mutateCharactersInRange:range
                                       dwcFree:YES
                                         block:^(screen_char_t *sct,
@@ -2055,7 +2152,7 @@ static BOOL sOSC7DisabledWarningShown;
             foundProtected = YES;
             return;
         }
-        VT100ScreenEraseCell(sct, eaOut, eraseAttributes, &dc);
+        VT100ScreenEraseCell(sct, eaOut, eraseAttributes, &dc, fillEA);
     }];
     [self clearTriggerLine];
     return foundProtected;
@@ -2064,11 +2161,12 @@ static BOOL sOSC7DisabledWarningShown;
 void VT100ScreenEraseCell(screen_char_t *sct,
                           iTermExternalAttribute **eaOut,
                           BOOL eraseAttributes,
-                          const screen_char_t *defaultChar) {
+                          const screen_char_t *defaultChar,
+                          iTermExternalAttribute *fillAttribute) {
     if (eraseAttributes) {
         *sct = *defaultChar;
         sct->code = ' ';
-        *eaOut = nil;
+        *eaOut = fillAttribute;
         return;
     }
     sct->code = ' ';
@@ -2214,6 +2312,9 @@ void VT100ScreenEraseCell(screen_char_t *sct,
     }];
 
     [self.linebuffer clear];
+    // History is empty, so no image has a cell there. A code left behind would keep an image
+    // drawn over on screen from being released.
+    [_imageCodesInHistory removeAllIndexes];
     [self resetScrollbackOverflow];
     // The bulkMoveObjects above rewrote every surviving fold's absolute coordinate, so the cached
     // bottommost-fold line is stale.
@@ -2375,6 +2476,7 @@ void VT100ScreenEraseCell(screen_char_t *sct,
          externalAttributeIndex:iTermImmutableMetadataGetExternalAttributesIndex(savedLine.metadata)
                    continuation:savedLine.continuation
                        rtlFound:savedLine.metadata.rtlFound
+                     imageFound:savedLine.metadata.imageFound
                   lineAttribute:savedLine.metadata.lineAttribute];
 
         // Restore marks on that line.
@@ -2424,6 +2526,8 @@ void VT100ScreenEraseCell(screen_char_t *sct,
         [iTermRCClearToEndNotification postWithGuid:self.uniqueIdentifier
                                                absY:absLine
                                   intervalConverter:intervalConverter];
+        // That moved resilient coordinates in the tree's marks, which the tree can't see.
+        [self.mutableIntervalTree noteContentsChanged];
     }
 
     [self addSideEffect:^(id<VT100ScreenDelegate>  _Nonnull delegate) {
@@ -2459,6 +2563,14 @@ void VT100ScreenEraseCell(screen_char_t *sct,
 }
 
 - (void)removeLastLine {
+    // Every line moved into the line buffer below comes back except the one removed.
+    [self performBlockAddingImageCodesOnlyInLastLinesOfHistory:^int{
+        [self reallyRemoveLastLine];
+        return 0;
+    }];
+}
+
+- (void)reallyRemoveLastLine {
     DLog(@"BEGIN removeLastLine with cursor at %@", VT100GridCoordDescription(self.currentGrid.cursor));
     const int preHocNumberOfLines = [self.linebuffer numberOfWrappedLinesWithWidth:self.width];
     const int numberOfLinesAppended = [self.currentGrid appendLines:self.currentGrid.numberOfLinesUsed
@@ -2696,6 +2808,12 @@ void VT100ScreenEraseCell(screen_char_t *sct,
     NSArray<iTermTuple<Interval *, id<IntervalTreeObject>> *> *updates =
     [objects mapWithBlock:^id _Nullable(id<IntervalTreeObject> note) {
         if (note.entry.interval.location < screenInterval.location) {
+            if (screenInterval.location < 1) {
+                // The object starts at a negative location and the screen starts at 0, so
+                // the truncated interval would end before 0, which Interval can't represent.
+                DLog(@"Not truncating %@ because the screen starts at %@", note, @(screenInterval.location));
+                return nil;
+            }
             // Truncate note so that it ends just before screen.
             // Subtract 1 because end coord is inclusive of y even when x is 0.
             Interval *newInterval = [Interval intervalWithLocation:note.entry.interval.location
@@ -2867,8 +2985,13 @@ void VT100ScreenEraseCell(screen_char_t *sct,
 }
 
 - (void)copyFrom:(VT100GridRect)source to:(VT100GridCoord)dest {
-    id<VT100GridReading> copy = [self.currentGrid copy];
     const VT100GridSize size = self.currentGrid.size;
+    if (dest.x >= size.width || dest.y >= size.height) {
+        // Every destination cell would be off the screen. Returning early also keeps the
+        // destination arithmetic below from overflowing for a huge destination.
+        return;
+    }
+    id<VT100GridReading> copy = [self.currentGrid copy];
     [copy enumerateCellsInRect:source
                          block:^(VT100GridCoord sourceCoord,
                                  screen_char_t sct,
@@ -2906,7 +3029,7 @@ void VT100ScreenEraseCell(screen_char_t *sct,
         if (self.protectedMode == VT100TerminalProtectedModeDEC && sct->guarded) {
             return;
         }
-        VT100ScreenEraseCell(sct, eaOut, NO, &dc);
+        VT100ScreenEraseCell(sct, eaOut, NO, &dc, nil);
     }];
     [self clearTriggerLine];
 }
@@ -3072,7 +3195,9 @@ void VT100ScreenEraseCell(screen_char_t *sct,
 }
 
 - (void)backTab:(int)n {
-    for (int i = 0; i < n; i++) {
+    // Once the cursor reaches the left edge the remaining iterations do nothing, so stop there
+    // rather than looping once per count.
+    for (int i = 0; i < n && self.currentGrid.cursorX > 0; i++) {
         // TODO: respect left-right margins
         if (self.currentGrid.cursorX > 0) {
             self.currentGrid.cursorX = self.currentGrid.cursorX - 1;
@@ -3354,21 +3479,8 @@ void VT100ScreenEraseCell(screen_char_t *sct,
         return @(theKey);
     }];
     [self.mutableMarkCache removeMarks:objects onLines:keys];
+    [self lastCommandMarkCacheWillRemoveMarks:objects];
     [objects enumerateObjectsUsingBlock:^(VT100ScreenMark * _Nonnull obj, NSUInteger idx, BOOL * _Nonnull stop) {
-        // Only invalidate the cache when the mark being removed IS the cached
-        // last-command mark. Removing any other mark can't change which command
-        // mark is last, so nilling it unconditionally just forces the next
-        // -lastCommandMark (assignCurrentCommandEndDate calls it on every OSC
-        // 133 prompt) to re-walk the whole interval tree via
-        // reverseLimitEnumerator. Under a redraw firehose that churns marks
-        // every frame, that made every prompt pay for a full walk. Compare
-        // against the raw cache, not -lastCommandMark, so the test itself
-        // doesn't trigger the walk. This is one of several per-prompt tree
-        // walks (see also -lastRemoteHost); the runaway memory it fed is bounded
-        // separately by the per-token autoreleasepool. See issue #12992.
-        if (obj == self.cachedLastCommandMark) {
-            self.lastCommandMark = nil;
-        }
         VT100ScreenMark *screenMark = [VT100ScreenMark castFrom:obj];
         if (screenMark.name) {
             [self.namedMarks removeObjectsPassingTest:^BOOL(id  _Nullable obj) {
@@ -3386,8 +3498,8 @@ void VT100ScreenEraseCell(screen_char_t *sct,
         // -[mutableIntervalTree removeObject:] / bulkRemoveObjects: directly
         // and BYPASS this hook, so the registry stays correct for those
         // (mark survives the operation, entry is re-set by the matching
-        // addObject:). commandWasAborted: / abortSpecificAidMark: also use
-        // the direct path; they do their own explicit registry cleanup.
+        // addObject:). commandWasAborted / abortSpecificAidMark: call this hook
+        // themselves before their direct removal, and also prune the registry.
         if (screenMark.aid != nil &&
             self.marksByAid[screenMark.aid] == screenMark) {
             DLog(@"willRemoveScreenMarks: dropping aid=%@ for removed mark %@",
@@ -3754,7 +3866,8 @@ void VT100ScreenEraseCell(screen_char_t *sct,
     // aid first so the registry doesn't keep a phantom pointing at a
     // mark whose aid changed under it (to a new value, or to nil).
     NSString *previousAid = mark.aid;
-    if (previousAid != nil && ![previousAid isEqualToString:aid]) {
+    // aid may be nil. -isEqualToString: is declared nonnull and returns NO for nil.
+    if (previousAid != nil && (!aid || ![previousAid isEqualToString:aid])) {
         DLog(@"setPromptStartLine: mark reuse; dropping previous aid=%@ "
              @"(replaced by aid=%@)", previousAid, aid);
         [self.marksByAid removeObjectForKey:previousAid];
@@ -3904,6 +4017,10 @@ void VT100ScreenEraseCell(screen_char_t *sct,
         return;
     }
     [self replaceExcludedSubrangesOfMark:mark atIndexes:stale withMutationRange:nil unboundRange:nil];
+}
+
+- (void)dropStaleExcludedSubrangesOfLastPromptMark {
+    [self dropStaleExcludedSubrangesOfMark:self.lastPromptMark];
 }
 
 // Removes the excluded subranges of the prompt mark on lastPromptLine if its command hasn't been
@@ -4073,7 +4190,7 @@ void VT100ScreenEraseCell(screen_char_t *sct,
     __weak __typeof(self) weakSelf = self;
     DLog(@"%p: Performing async working directory fetch for %@", self, fetches);
     dispatch_queue_t queue = _queue;
-    [delegate screenGetWorkingDirectoryWithCompletion:^(NSString *path) {
+    [delegate screenGetWorkingDirectoryForReportedChange:NO completion:^(NSString *path) {
         DLog(@"%p: Async update got %@ for %@", weakSelf, path, fetches);
         if (path) {
             dispatch_async(queue, ^{
@@ -4112,7 +4229,22 @@ void VT100ScreenEraseCell(screen_char_t *sct,
                   onAbsLine:(long long)absLine
                      pushed:(BOOL)pushed
                       token:(id<iTermOrderedToken>)token {
-    DLog(@"%p: setWorkingDirectory:%@ onLine:%lld token:%@", self, workingDirectory, absLine, token);
+    [self setWorkingDirectory:workingDirectory
+                    onAbsLine:absLine
+                       pushed:pushed
+                     locality:VT100ScreenWorkingDirectoryLocalityUnverified
+                        token:token];
+}
+
+// locality says whether the directory is known to be on this machine. The remote host on `line`
+// can't tell you that: a report that names no host inherits the previous one.
+- (void)setWorkingDirectory:(NSString *)workingDirectory
+                  onAbsLine:(long long)absLine
+                     pushed:(BOOL)pushed
+                   locality:(VT100ScreenWorkingDirectoryLocality)locality
+                      token:(id<iTermOrderedToken>)token {
+    DLog(@"%p: setWorkingDirectory:%@ onLine:%lld locality:%@ token:%@",
+         self, workingDirectory, absLine, @(locality), token);
     const int line = [self workingDirectoryLineForAbsLine:absLine];
     if (line < 0) {
         return;
@@ -4183,19 +4315,26 @@ void VT100ScreenEraseCell(screen_char_t *sct,
                                                remoteHost:remoteHost
                                             withDirectory:workingDirectory
                                                  pushType:pushType
+                                                 locality:locality
                                                  accepted:accepted];
     } name:@"set pwd 2"];
 }
 
 - (void)currentDirectoryReallyDidChangeTo:(NSString *)dir
                                 onAbsLine:(long long)cursorAbsLine
+                                 locality:(VT100ScreenWorkingDirectoryLocality)locality
                                completion:(void (^)(void))completion {
-    DLog(@"currentDirectoryReallyDidChangeTo:%@ onAbsLine:%@", dir, @(cursorAbsLine));
+    DLog(@"currentDirectoryReallyDidChangeTo:%@ onAbsLine:%@ locality:%@",
+         dir, @(cursorAbsLine), @(locality));
     self.shouldExpectWorkingDirectoryUpdates = YES;
-    BOOL willChange = ![dir isEqualToString:[self workingDirectoryOnLine:cursorAbsLine - self.cumulativeScrollbackOverflow]];
+    // No directory may be known on the line yet. -isEqualToString: is declared nonnull and
+    // returns NO for nil.
+    NSString *const previousDirectory = [self workingDirectoryOnLine:cursorAbsLine - self.cumulativeScrollbackOverflow];
+    BOOL willChange = !previousDirectory || ![dir isEqualToString:previousDirectory];
     [self setWorkingDirectory:dir
                     onAbsLine:cursorAbsLine
                        pushed:YES
+                     locality:locality
                         token:nil];
     if (willChange) {
         int line = [self numberOfScrollbackLines] + self.cursorY;
@@ -4222,7 +4361,17 @@ void VT100ScreenEraseCell(screen_char_t *sct,
 
 - (void)currentDirectoryDidChangeTo:(NSString *)dir
                          completion:(void (^)(void))completion {
-    DLog(@"%p: currentDirectoryDidChangeTo:%@", self, dir);
+    [self currentDirectoryDidChangeTo:dir verifiedLocalhost:NO completion:completion];
+}
+
+// verifiedLocalhost describes a non-empty `dir`, which is reported as
+// VT100ScreenWorkingDirectoryLocalityVerifiedReport or VT100ScreenWorkingDirectoryLocalityUnverified
+// (see setWorkingDirectory:onAbsLine:pushed:locality:token:). An empty `dir` is filled in by a poll
+// and reported as VT100ScreenWorkingDirectoryLocalityLocalPoll.
+- (void)currentDirectoryDidChangeTo:(NSString *)dir
+                  verifiedLocalhost:(BOOL)verifiedLocalhost
+                         completion:(void (^)(void))completion {
+    DLog(@"%p: currentDirectoryDidChangeTo:%@ verifiedLocalhost:%@", self, dir, @(verifiedLocalhost));
     [self addSideEffect:^(id<VT100ScreenDelegate>  _Nonnull delegate) {
         [delegate screenSetPreferredProxyIcon:nil]; // Clear current proxy icon if exists.
     } name:@"pwd did change 1"];
@@ -4230,7 +4379,10 @@ void VT100ScreenEraseCell(screen_char_t *sct,
     const int cursorLine = self.numberOfLines - self.height + self.currentGrid.cursorY;
     const long long cursorAbsLine = self.cumulativeScrollbackOverflow + cursorLine;
     if (dir.length) {
-        [self currentDirectoryReallyDidChangeTo:dir onAbsLine:cursorAbsLine completion:completion];
+        [self currentDirectoryReallyDidChangeTo:dir
+                                      onAbsLine:cursorAbsLine
+                                       locality:verifiedLocalhost ? VT100ScreenWorkingDirectoryLocalityVerifiedReport : VT100ScreenWorkingDirectoryLocalityUnverified
+                                     completion:completion];
         return;
     }
 
@@ -4239,7 +4391,7 @@ void VT100ScreenEraseCell(screen_char_t *sct,
     id<iTermOrderedToken> token = [self.currentDirectoryDidChangeOrderEnforcer newToken];
     DLog(@"Fetching directory asynchronously with token %@", token);
     [self addSideEffect:^(id<VT100ScreenDelegate>  _Nonnull delegate) {
-        [delegate screenGetWorkingDirectoryWithCompletion:^(NSString *workingDirectory) {
+        [delegate screenGetWorkingDirectoryForReportedChange:YES completion:^(NSString *workingDirectory) {
             DLog(@"For token %@, the working directory is %@", token, workingDirectory);
             if (![token commit]) {
                 return;
@@ -4247,8 +4399,13 @@ void VT100ScreenEraseCell(screen_char_t *sct,
             [weakSelf performBlockAsynchronously:^(VT100Terminal * _Nonnull terminal,
                                                    VT100ScreenMutableState * _Nonnull mutableState,
                                                    id<VT100ScreenDelegate>  _Nonnull delegate) {
+                // The directory came from polling. The tracker treated the report as a push
+                // when the poll was requested and recorded the poll when it finished, so it
+                // must neither poll again nor treat this as a report it should trust over
+                // later polls.
                 [mutableState currentDirectoryReallyDidChangeTo:workingDirectory
                                                       onAbsLine:cursorAbsLine
+                                                       locality:VT100ScreenWorkingDirectoryLocalityLocalPoll
                                                      completion:completion];
             }];
         }];
@@ -4498,10 +4655,12 @@ localityVerified:(BOOL)localityVerified
     // FTCS D; reading the live value in the side effect would see that later state and falsely
     // conclude that an app left key reporting stuck on. See 13015.
     const VT100TerminalKeyReportingFlags keyReportingFlags = self.terminalKeyReportingFlags;
+    iTermCommandOutput *output = [self commandOutputForMark:mark];
     [self addSideEffect:^(id<VT100ScreenDelegate>  _Nonnull delegate) {
         [delegate screenCommandDidExitWithCode:returnCode
                              keyReportingFlags:keyReportingFlags
-                                          mark:doppelganger];
+                                          mark:doppelganger
+                                        output:output];
     } name:@"set rc 2"];
 }
 
@@ -4510,7 +4669,7 @@ localityVerified:(BOOL)localityVerified
     NSArray<VT100ScreenMark *> *candidates = [[self.intervalTree objectsInInterval:interval] filteredArrayUsingBlock:^BOOL(id<IntervalTreeImmutableObject> ito) {
         return [ito isKindOfClass:[VT100ScreenMark class]];
     }];
-    return [candidates objectPassingTest:^BOOL(VT100ScreenMark *mark, NSUInteger index, BOOL *stop) {
+    return [candidates it_objectPassingTest:^BOOL(VT100ScreenMark *mark, NSUInteger index, BOOL *stop) {
         Interval *i = mark.entry.interval;
         return mark.isPrompt && [self coordRangeForInterval:i].start.y == line;
     }];
@@ -4884,7 +5043,9 @@ static NSString *iTermOSC7MachineIDFromComponents(NSURLComponents *components) {
 
     __weak __typeof(self) weakSelf = self;
     void (^completion)(void) = ^{
-        [weakSelf setPathFromURL:path fromShellIntegration:fromShellIntegration];
+        [weakSelf setPathFromURL:path
+            fromShellIntegration:fromShellIntegration
+               verifiedLocalhost:machineLocality == VT100RemoteHostLocalityLocalhost];
     };
     if (host.length > 0 || user != nil || machineLocality != VT100RemoteHostLocalityUnknown) {
         [self setHost:host
@@ -4960,7 +5121,9 @@ static NSString *iTermOSC7MachineIDFromComponents(NSURLComponents *components) {
     } name:@"warn OSC 7 disabled"];
 }
 
-- (void)setPathFromURL:(NSString *)path fromShellIntegration:(BOOL)fromShellIntegration {
+- (void)setPathFromURL:(NSString *)path
+  fromShellIntegration:(BOOL)fromShellIntegration
+     verifiedLocalhost:(BOOL)verifiedLocalhost {
     if (path.length == 0) {
         // A pathless OSC 7 (file://user@host, or a peer that dropped the path)
         // carries no directory. Don't fall into currentDirectoryDidChangeTo:'s
@@ -4970,7 +5133,7 @@ static NSString *iTermOSC7MachineIDFromComponents(NSURLComponents *components) {
         return;
     }
     __weak __typeof(self) weakSelf = self;
-    [self currentDirectoryDidChangeTo:path completion:^{
+    [self currentDirectoryDidChangeTo:path verifiedLocalhost:verifiedLocalhost completion:^{
         __strong __typeof(self) strongSelf = weakSelf;
         if (!strongSelf) {
             return;
@@ -4992,14 +5155,11 @@ static NSString *iTermOSC7MachineIDFromComponents(NSURLComponents *components) {
 - (void)commandWasAborted {
     id<VT100ScreenMarkReading> screenMark = [self lastPromptMark];
     BOOL hadMark = NO;
-    int line = 0;
-    VT100GridCoordRange outputRange = { 0 };
+    iTermCommandOutput *output = nil;
     NSString *command = nil;
     if (screenMark) {
         hadMark = YES;
-        const VT100GridRange lineRange = [self lineNumberRangeOfInterval:screenMark.entry.interval];
-        line = lineRange.location;
-        outputRange = [self rangeOfOutputForCommandMark:screenMark];
+        output = [self commandOutputForMark:screenMark];
         command = [[[self contentInRange:screenMark.commandRange] mapWithBlock:^id _Nullable(ScreenCharArray * _Nonnull sca) {
             return sca.stringValue;
         }] componentsJoinedByString:@"\n"];
@@ -5012,19 +5172,20 @@ static NSString *iTermOSC7MachineIDFromComponents(NSURLComponents *components) {
                                                  onLine:line];
         } name:@"command was aborted 1"];
         DLog(@"Command was aborted. Remove %@", screenMark);
+        // The hook drops the mark from the mark cache, the last command mark caches, and the aid
+        // registry, as for every other permanent removal.
+        [self willRemoveScreenMarksFromIntervalTree:@[ (VT100ScreenMark *)screenMark ]];
         [self.mutableIntervalTree removeObject:(VT100ScreenMark *)screenMark];
         [self.mutableSavedIntervalTree removeObject:(VT100ScreenMark *)screenMark];
-        [self.mutableMarkCache removeMark:screenMark onLine:relativeLine];
     }
     [self invalidateCommandStartCoordWithoutSideEffects];
     [self didUpdatePromptLocation];
     [self commandDidEndWithRange:VT100GridCoordRangeMake(-1, -1, -1, -1)];
     if (hadMark) {
         [self addSideEffect:^(id<VT100ScreenDelegate>  _Nonnull delegate) {
-            [delegate screenCommandDidAbortOnLine:line
-                                      outputRange:outputRange
-                                          command:command
-                                             mark:screenMark];
+            [delegate screenCommandDidAbortWithOutput:output
+                                              command:command
+                                                 mark:screenMark];
         } name:@"command was aborted 2"];
     }
     [self pruneAidRegistry];
@@ -5072,10 +5233,12 @@ static NSString *iTermOSC7MachineIDFromComponents(NSURLComponents *components) {
                                                                     commandStartLocation.x,
                                                                     commandStartLocation.y + self.numberOfScrollbackLines + self.cumulativeScrollbackOverflow);
     DLog(@"Prompt range is %@", VT100GridAbsCoordRangeDescription(promptRange));
+    // The range's end is inclusive, so this many rows end at end.y.
     const int maxPromptLines = 4;
-    if (promptRange.end.y - promptRange.start.y > maxPromptLines) {
+    if (promptRange.end.y - promptRange.start.y + 1 > maxPromptLines) {
         DLog(@"Reduce to last %d lines", maxPromptLines);
-        promptRange.start.y = promptRange.end.y = maxPromptLines;
+        promptRange.start.y = promptRange.end.y - maxPromptLines + 1;
+        promptRange.start.x = 0;
     }
     if (shortCircuitDups &&
         VT100GridAbsCoordRangeEquals(self.currentPromptRange, promptRange)) {
@@ -5084,7 +5247,7 @@ static NSString *iTermOSC7MachineIDFromComponents(NSURLComponents *components) {
         return;
     }
     NSArray<ScreenCharArray *> *promptText = [[self contentInRange:promptRange] filteredArrayUsingBlock:^BOOL(ScreenCharArray *sca) {
-        return [[sca.stringValue stringByTrimmingTrailingWhitespace] length] > 0;
+        return [[sca.stringValue it_stringByTrimmingTrailingWhitespace] length] > 0;
     }];
     self.currentPromptRange = promptRange;
     [self commandDidStartAtScreenCoord:commandStartLocation];
@@ -5093,8 +5256,18 @@ static NSString *iTermOSC7MachineIDFromComponents(NSURLComponents *components) {
                                                                               promptText:promptText] doppelganger];
     [_promptStateMachine didCapturePrompt:promptText];
     [self addMarksForPathsInRange:promptRange];
+    // Capture what the delegate reports about the prompt now: the main thread's copy of the command
+    // range, cursor and directory marks may be from before this prompt.
+    NSString *command = [self currentCommandText];
+    const VT100GridAbsCoord cursor = VT100GridAbsCoordMake(self.currentGrid.cursor.x, [self absLineOfCursor]);
+    NSString *workingDirectory = [self workingDirectoryOnLine:promptRange.end.y - self.cumulativeScrollbackOverflow];
+    const NSStringEncoding encoding = self.terminal.encoding;
     [self addSideEffect:^(id<VT100ScreenDelegate> delegate) {
-        [delegate screenPromptDidEndWithMark:mark];
+        [delegate screenPromptDidEndWithMark:mark
+                                     command:command
+                                      cursor:cursor
+                            workingDirectory:workingDirectory
+                                    encoding:encoding];
     } name:@"prompt ended and command started"];
 }
 
@@ -5277,6 +5450,143 @@ static NSString *iTermOSC7MachineIDFromComponents(NSURLComponents *components) {
     [super setFakePromptDetectedAbsLine:fakePromptDetectedAbsLine];
 }
 
+// How many lines of the output of the command at `mark` have scrolled out of the buffer. Once the
+// output's start has scrolled off, the mark no longer records it, so count from the line after the
+// mark, which is where output begins when its start was not recorded.
+- (long long)numberOfOutputLinesLostToScrollbackForCommandMark:(id<VT100ScreenMarkReading>)mark {
+    const VT100GridAbsCoord outputStart = mark.outputStart;
+    Interval *interval = mark.entry.interval;
+    if (outputStart.y < 0 && !interval) {
+        return 0;
+    }
+    const long long absStart = outputStart.y >= 0 ? outputStart.y : interval.limit / (self.width + 1) + 1;
+    return MAX(0, self.cumulativeScrollbackOverflow - absStart);
+}
+
+// Everything the command-exit notification needs about the output of `mark`, captured now. Its
+// observers read the output after the side effect that posts it, by which time the main thread's
+// copy of the screen may be missing the last of the output or have scrolled the start of it off.
+// Only the last iTermCommandOutput.maxLines lines of the output are copied, since this runs for
+// every command that ends. Returns nil unless something consumes the session's output, asked of
+// iTermCommandOutput now so a consumer that came or went since the last sync counts.
+- (iTermCommandOutput *)commandOutputForMark:(id<VT100ScreenMarkReading>)mark {
+    if (!mark || ![iTermCommandOutput hasConsumersForSessionReferences:[self commandOutputConsumerReferences]]) {
+        return nil;
+    }
+    const VT100GridRange lineRange = [self lineRangeOfOutputForCoordRange:[self rangeOfOutputForCommandMark:mark]];
+    const int location = lineRange.location;
+    int end = MIN(location + lineRange.length, self.numberOfLines);
+    // There is no next prompt yet, so the range runs through the line the cursor is on, which is
+    // empty when the output ended with a newline. Only lines holding output count toward the cap
+    // and the omitted count, or output of exactly the cap's length would lose its first line. The
+    // scan stops after the cap's worth of lines so that output ending in a long run of blank lines
+    // costs no more than the capture itself; the blank lines left are then kept as output.
+    const int lowestEnd = MAX(location, end - iTermCommandOutput.maxLines);
+    while (end > lowestEnd && [self screenCharArrayForLine:end - 1].lengthExcludingTrailingWhitespaceAndNulls == 0) {
+        end--;
+    }
+    const int firstLine = MAX(location, end - iTermCommandOutput.maxLines);
+    NSMutableArray<ScreenCharArray *> *lines = [NSMutableArray array];
+    for (int y = firstLine; y < end; y++) {
+        [lines addObject:[[self screenCharArrayForLine:y] copy]];
+    }
+    const int line = [self lineNumberRangeOfInterval:mark.entry.interval].location;
+    // The line range starts at the top of the buffer when the output's start has scrolled out of
+    // it, so count the lines lost that way too.
+    const long long droppedLineCount = (firstLine - location) + [self numberOfOutputLinesLostToScrollbackForCommandMark:mark];
+    return [[iTermCommandOutput alloc] initWithLines:lines
+                                           startLine:firstLine
+                                    droppedLineCount:(int)MIN(droppedLineCount, INT_MAX)
+                                               width:self.width
+                                            overflow:self.cumulativeScrollbackOverflow
+                                          remoteHost:[[self remoteHostOnLine:line] doppelganger]
+                                    workingDirectory:[self workingDirectoryOnLine:line]];
+}
+
+// The references a consumer of this session's command output may register under (see
+// iTermSessionReferenceKeys): the guid and the stable ID, when the configuration has them.
+- (NSArray<NSString *> *)commandOutputConsumerReferences {
+    // Before the first sync loads the configuration there is no guid and nothing to match. An empty
+    // string would match a consumer registered under an empty guid and capture for every such session.
+    NSMutableArray<NSString *> *references = [NSMutableArray array];
+    if (self.config.sessionGuid) {
+        [references addObject:self.config.sessionGuid];
+    }
+    if (self.config.stableID) {
+        [references addObject:self.config.stableID];
+    }
+    return references;
+}
+
+// The main thread's copy of this cache is otherwise refreshed only by a sync, so side effects drained
+// before the next sync would see the previous command's mark (for example, the Captured Output tool
+// reloading after a Capture Output trigger or ClearCapturedOutput). Update it in order with the
+// interval tree changes that precede it in the side effect queue: a mark's doppelganger is added to
+// the main thread's tree by a side effect queued when the mark was added, so by the time this one
+// runs the main thread's tree has it and rangeOfOutputForCommandMark: and the like work on it.
+//
+// A sync before the side effect runs may already have copied a newer value, so the update is
+// skipped unless the main thread's generation is older. Clearing queues an update too (a nil
+// doppelganger): when a command is aborted its mark is removed and the cache cleared, and without
+// the clearing update the one queued when the mark was set would run after the removal and
+// install a mark that is no longer in the tree. The lazy search in the getter fills the cache
+// without coming through here, so it queues nothing; the next sync copies what it found.
+- (void)setLastCommandMark:(id<VT100ScreenMarkReading>)lastCommandMark {
+    const BOOL changed = (lastCommandMark != self.cachedLastCommandMark);
+    [super setLastCommandMark:lastCommandMark];
+    if (!changed) {
+        return;
+    }
+    const NSUInteger generation = self.lastCommandMarkGeneration + 1;
+    self.lastCommandMarkGeneration = generation;
+    id<VT100ScreenMarkReading> doppelganger = [lastCommandMark doppelganger];
+    __weak __typeof(self) weakSelf = self;
+    [self addSideEffect:^(id<VT100ScreenDelegate> delegate) {
+        VT100ScreenState *mainThreadCopy = weakSelf.mainThreadCopy;
+        if (mainThreadCopy.lastCommandMarkGeneration >= generation) {
+            return;
+        }
+        mainThreadCopy.lastCommandMarkGeneration = generation;
+        mainThreadCopy.lastCommandMark = doppelganger;
+    } name:@"update main thread last command mark"];
+}
+
+// `marks` are about to leave the interval tree. Only a removal of the cached mark changes which
+// command mark is last, so the caches are cleared only then: clearing on every removal would make
+// the next -lastCommandMark (called on every OSC 133 prompt) walk the whole tree again, which under
+// a redraw firehose that churns marks every frame made every prompt pay for a full walk (issue
+// 12992). Compare against the raw caches, not -lastCommandMark, so the test itself doesn't walk.
+//
+// Each thread's cache is filled lazily and on its own by the getter, so the main thread's may hold
+// a mark this thread's never did: for instance after this thread's cache was cleared and before
+// anything here read it, while a main-thread feature looked the mark up. So compare on each
+// thread: against this thread's cache here, and against the main thread's in a side effect. Either
+// way the main thread forgets the mark before the next sync, so side effects drained before then
+// don't see a mark that is no longer in the tree. The side effect is queued only for marks the
+// getter would cache, those with a command, so removals of other marks cost nothing extra.
+- (void)lastCommandMarkCacheWillRemoveMarks:(NSArray<VT100ScreenMark *> *)marks {
+    id<VT100ScreenMarkReading> cachedHere = self.cachedLastCommandMark;
+    if (cachedHere && [marks containsObject:(VT100ScreenMark *)cachedHere]) {
+        // Clears here and, through the generation-guarded update this queues, on the main thread.
+        self.lastCommandMark = nil;
+        return;
+    }
+    NSArray<id<VT100ScreenMarkReading>> *doppelgangers = [marks mapWithBlock:^id _Nullable(VT100ScreenMark * _Nonnull mark) {
+        return mark.firstLineOfCommand ? mark.doppelganger : nil;
+    }];
+    if (doppelgangers.count == 0) {
+        return;
+    }
+    __weak __typeof(self) weakSelf = self;
+    [self addSideEffect:^(id<VT100ScreenDelegate> delegate) {
+        VT100ScreenState *mainThreadCopy = weakSelf.mainThreadCopy;
+        id<VT100ScreenMarkReading> cached = mainThreadCopy.cachedLastCommandMark;
+        if (cached && [doppelgangers containsObject:cached]) {
+            mainThreadCopy.lastCommandMark = nil;
+        }
+    } name:@"forget removed last command mark"];
+}
+
 - (void)incrementClearCountForCommandMark:(id<VT100ScreenMarkReading>)mark {
     if (![self.intervalTree containsObject:mark]) {
         return;
@@ -5284,6 +5594,31 @@ static NSString *iTermOSC7MachineIDFromComponents(NSURLComponents *components) {
     [self.mutableIntervalTree mutateObject:mark block:^(id<IntervalTreeObject> _Nonnull obj) {
         VT100ScreenMark *mark = (VT100ScreenMark *)obj;
         [mark incrementClearCount];
+    }];
+}
+
+- (void)setState:(BOOL)state
+ofCapturedOutput:(id<CapturedOutputReading>)capturedOutput
+          inMark:(id<VT100ScreenMarkReading>)mark {
+    iTermEventuallyConsistentIntervalTree *tree = nil;
+    if ([self.mutableIntervalTree containsObject:mark]) {
+        tree = self.mutableIntervalTree;
+    } else if ([self.mutableSavedIntervalTree containsObject:mark]) {
+        tree = self.mutableSavedIntervalTree;
+    } else {
+        DLog(@"Mark %@ is not in a tree; not setting state of %@", mark, capturedOutput);
+        return;
+    }
+    // The block runs on the progenitor, which holds progenitor captured outputs, and later on the
+    // doppelganger, which holds their doppelgangers.
+    [tree mutateObject:mark block:^(id<IntervalTreeObject> _Nonnull obj) {
+        VT100ScreenMark *mutableMark = (VT100ScreenMark *)obj;
+        for (CapturedOutput *candidate in mutableMark.capturedOutput) {
+            const BOOL matches = candidate.isDoppelganger ? candidate == capturedOutput : candidate.doppelganger == capturedOutput;
+            if (matches) {
+                candidate.state = state;
+            }
+        }
     }];
 }
 
@@ -5443,6 +5778,25 @@ static NSString *iTermOSC7MachineIDFromComponents(NSURLComponents *components) {
 
     DLog(@"After unfold:");
     DLog(@"%@", [self compactLineDumpWithHistoryAndContinuationMarksAndLineNumbersAndIntervalTreeObjects]);
+}
+
+// The Fold trigger folds here. It declines while an app owns the alternate screen: its lines are
+// not scrollback and the fold would tear up what the app drew. Folds made from the text view (a
+// block, a selection, or a command) go through PTYTextView's fold(range:) instead and do not check.
+- (void)foldAbsLineRange:(NSRange)range {
+    if (self.terminalSoftAlternateScreenMode) {
+        DLog(@"Declining to fold in alternate screen mode");
+        return;
+    }
+    const long long overflow = self.cumulativeScrollbackOverflow;
+    if (NSMaxRange(range) < overflow) {
+        return;
+    }
+    const int start = range.location > overflow ? range.location - overflow : 0;
+    [self replaceRange:VT100GridAbsCoordRangeMake(0, range.location, self.width, NSMaxRange(range))
+             withLines:@[ [self screenCharArrayForLine:start] ]
+          promptLength:0
+            blockMarks:[self blockMarkDictionaryOnLine:start + overflow]];
 }
 
 - (BOOL)removeFoldsInRange:(NSRange)foldRange {
@@ -5720,14 +6074,26 @@ static NSString *iTermOSC7MachineIDFromComponents(NSURLComponents *components) {
     __block NSArray<iTermSavedIntervalTreeObject *> *removedMarks = nil;
     __block NSArray<ScreenCharArray *> *removedSCAs = nil;
     __block void (^localPost)(void) = nil;
+    const int height = self.height;
     [self performBlockWithoutTriggers:^{
-        result = [self reallyReplaceRange:absRange
-                                withLines:replacementLines
-               removedIntervalTreeObjects:&removedMarks
-                             removedLines:&removedSCAs
-                             markProvider:markProvider
-                                   reason:reason
-                          deferredPostOut:&localPost];
+        // The screen goes into the line buffer and back. What can be new to history afterwards is
+        // the replacement lines and the screen lines they push up, which end up at its end.
+        [self performBlockAddingImageCodesOnlyInLastLinesOfHistory:^int{
+            result = [self reallyReplaceRange:absRange
+                                    withLines:replacementLines
+                   removedIntervalTreeObjects:&removedMarks
+                                 removedLines:&removedSCAs
+                                 markProvider:markProvider
+                                       reason:reason
+                              deferredPostOut:&localPost];
+            return height;
+        }];
+        if (result.start.y >= 0) {
+            // Replacement lines that land in history, however far up.
+            const long long overflow = self.cumulativeScrollbackOverflow;
+            [self addImageCodesInHistoryLines:NSMakeRange(MAX(0, result.start.y - overflow),
+                                                          MAX(0, result.end.y - result.start.y + 1))];
+        }
     }];
     if (removedIntervalTreeObjects) {
         *removedIntervalTreeObjects = removedMarks;
@@ -6096,6 +6462,8 @@ static NSString *iTermOSC7MachineIDFromComponents(NSURLComponents *components) {
             [[NSNotificationCenter defaultCenter] postNotificationName:iTermRCNotificationNames.linesShifted
                                                                 object:strongSelf.uniqueIdentifier
                                                               userInfo:userInfo];
+            // That moved resilient coordinates in the tree's marks, which the tree can't see.
+            [strongSelf.mutableIntervalTree noteContentsChanged];
         };
         if (deferredPostOut) {
             *deferredPostOut = [postBlock copy];
@@ -6530,12 +6898,14 @@ lengthExcludingInBandSignaling:data.length
         const screen_char_t foregroundColorCode = self.terminal.foregroundColorCode;
         const screen_char_t backgroundColorCode = self.terminal.backgroundColorCode;
         const BOOL atPrompt = _promptStateMachine.isAtPrompt;
+        const NSStringEncoding encoding = self.terminal.encoding;
         [self addSideEffect:^(id<VT100ScreenDelegate>  _Nonnull delegate) {
             [delegate screenDidAppendStringToCurrentLine:string
                                              isPlainText:YES
                                               foreground:foregroundColorCode
                                               background:backgroundColorCode
-                                                atPrompt:atPrompt];
+                                                atPrompt:atPrompt
+                                                encoding:encoding];
         } name:@"really append ascii data to trigger line"];
     }
     return YES;
@@ -6657,6 +7027,13 @@ lengthExcludingInBandSignaling:data.length
     if (_terminal.sendUnsolicitedDarkModeDSR) {
         [_terminal sendDarkModeDSR];
     }
+}
+
+- (NSData *)unsolicitedDarkModeReport {
+    if (!_terminal.sendUnsolicitedDarkModeDSR) {
+        return nil;
+    }
+    return [_terminal darkModeDSR];
 }
 
 - (void)restoreColorsFromSlot:(VT100SavedColorsSlot *)slot {
@@ -7033,6 +7410,8 @@ lengthExcludingInBandSignaling:data.length
         }
         lineBuffer.delegate = self;
         self.linebuffer = lineBuffer;
+        // Codes recorded for the history this replaces don't describe the restored one.
+        [_imageCodesInHistory removeAllIndexes];
         if (!reattached) {
             // Only a program that is still running expects its scroll region back.
             [self.primaryGrid discardSavedScrollRegion];
@@ -7052,6 +7431,15 @@ lengthExcludingInBandSignaling:data.length
 
     if (screenState) {
         self.progress = [screenState[kScreenStateProgressKey] integerValue];
+        // The program that put the bar up may be gone, and even if it is still
+        // running it may never report again, so the bar expires like one it
+        // just reported.
+        self.progressGeneration += 1;
+        const NSInteger progressGeneration = self.progressGeneration;
+        const VT100ScreenProgress restoredProgress = self.progress;
+        [self addDeferredSideEffect:^(id<VT100ScreenDelegate> delegate) {
+            [delegate screenProgressWasRestored:restoredProgress generation:progressGeneration];
+        } name:@"progress restored"];
         // OSC 133 aid: restore the open-aid stack. marksByAid rebuilds from
         // this in fixUpDeserializedIntervalTree:'s aid pass.
         [self.openAidStack removeAllObjects];
@@ -7156,8 +7544,16 @@ lengthExcludingInBandSignaling:data.length
     }
 }
 
+- (dispatch_queue_t)queueForTesting {
+    return _queue;
+}
+
 - (long long)absLineOfCursor {
-    return self.cumulativeScrollbackOverflow + self.numberOfScrollbackLines + self.currentGrid.cursor.y;
+    return [self absLineOfGridRow:self.currentGrid.cursor.y];
+}
+
+- (long long)absLineOfGridRow:(int)row {
+    return self.cumulativeScrollbackOverflow + self.numberOfScrollbackLines + row;
 }
 
 - (void)appendArchiveRestoredBanner {
@@ -7284,7 +7680,9 @@ lengthExcludingInBandSignaling:data.length
                                                    toReferToMark:screenMarkDoppelganger];
                     } name:@"fix up deserialized interval tree 1"];
                 }
-                if ([screenMark.guid isEqualToString:guidOfLastCommandMark]) {
+                // guidOfLastCommandMark is nil when no command mark was saved; the helper gives
+                // what -isEqualToString: gave for nil.
+                if (iTermObjectIsEqualToString(screenMark.guid, guidOfLastCommandMark)) {
                     self.lastCommandMark = screenMark;
                 }
                 if (screenMark.name) {
@@ -7589,7 +7987,7 @@ lengthExcludingInBandSignaling:data.length
     if (path) {
         // A restore (conductor unhook), not a live shell-integration OSC 7: no
         // 133;A follows, so establish the prompt as before.
-        [self setPathFromURL:path fromShellIntegration:NO];
+        [self setPathFromURL:path fromShellIntegration:NO verifiedLocalhost:NO];
     }
 }
 
@@ -7606,13 +8004,17 @@ lengthExcludingInBandSignaling:data.length
 
 #pragma mark - Inline Images
 
+static BOOL VT100ScreenCrossesBigFileDownloadThreshold(NSInteger sizeBefore, NSInteger afterSize) {
+    return sizeBefore < VT100ScreenBigFileDownloadThreshold && afterSize >= VT100ScreenBigFileDownloadThreshold;
+}
+
 - (BOOL)confirmBigDownloadWithBeforeSize:(NSInteger)sizeBefore
                                afterSize:(NSInteger)afterSize
                                     name:(NSString *)name
                                 delegate:(id<VT100ScreenDelegate>)delegate
                                    queue:(dispatch_queue_t)queue
                                 unpauser:(iTermTokenExecutorUnpauser *)unpauser {
-    if (sizeBefore < VT100ScreenBigFileDownloadThreshold && afterSize >= VT100ScreenBigFileDownloadThreshold) {
+    if (VT100ScreenCrossesBigFileDownloadThreshold(sizeBefore, afterSize)) {
         if (![delegate screenConfirmDownloadNamed:name
                                     canExceedSize:VT100ScreenBigFileDownloadThreshold]) {
             RLog(@"Aborting big download");
@@ -8065,12 +8467,19 @@ lengthExcludingInBandSignaling:data.length
 
 #pragma mark - iTermTriggerScopeProvider
 
-- (void)performBlockWithScope:(void (^)(iTermVariableScope *scope, id<iTermObject> object))block {
+- (void)performBlockWithScope:(void (^)(iTermVariableScope * _Nullable scope, id<iTermObject> _Nullable object))block {
     // Urgent because token execution is paused until this runs. At a non-visible session's
     // side-effect period that could take a second, and while paused the session stops reading
     // input, which for a tmux pane stalls every session. Issue 13160.
-    [self addUrgentPausedSideEffect:^(id<VT100ScreenDelegate> delegate, iTermTokenExecutorUnpauser *unpauser) {
+    // A no-delegate side effect, because the block must run even if the session has gone away:
+    // it settles a promise, which asserts if it is freed unsettled.
+    __weak __typeof(self) weakSelf = self;
+    [self addUrgentPausedNoDelegateSideEffect:^(iTermTokenExecutorUnpauser *unpauser) {
         [iTermGCD assertMainQueueSafe];
+        id<VT100ScreenDelegate> delegate = weakSelf.sideEffectPerformer.sideEffectPerformingScreenDelegate;
+        if (!delegate) {
+            DLog(@"No delegate to provide a variable scope for a trigger");
+        }
         block([delegate triggerSideEffectVariableScope], delegate);
         [unpauser unpause];
     } name:@"trigger requested scope"];
@@ -8159,6 +8568,17 @@ lengthExcludingInBandSignaling:data.length
             [mutableMark addCapturedOutput:(CapturedOutput *)capturedOutput.doppelganger];
         }
     }];
+    if (!capturedOutput.promisedCommand.maybeValue) {
+        // The mark encodes the command, which may arrive later without going through the tree.
+        // Note the change as it arrives, on whatever thread that is, so no save sees the command
+        // under the tree's old generation. The mark may have moved to the other tree by then.
+        __weak iTermEventuallyConsistentIntervalTree *weakIntervalTree = self.mutableIntervalTree;
+        __weak iTermEventuallyConsistentIntervalTree *weakSavedIntervalTree = self.mutableSavedIntervalTree;
+        [capturedOutput.promisedCommand then:^(NSString *command) {
+            [weakIntervalTree noteContentsChanged];
+            [weakSavedIntervalTree noteContentsChanged];
+        }];
+    }
     [self addSideEffect:^(id<VT100ScreenDelegate>  _Nonnull delegate) {
         [delegate triggerSideEffectDidCaptureOutput];
     } name:@"trigger did capture output"];
@@ -8225,8 +8645,9 @@ launchCoprocessWithCommand:(NSString *)command
     if (!stopScrolling) {
         return;
     }
-    const long long line = self.cumulativeScrollbackOverflow + self.numberOfScrollbackLines + self.currentGrid.cursorY;
-    // Pause to avoid a visual stutter if more tokens cause scrolling.
+    const long long line = [self absLineOfCursor];
+    // The delegate scrolls to the line once its copy of the screen has it, so there's no need to
+    // join. Pause to avoid a visual stutter if more tokens cause scrolling.
     [self addPausedSideEffect:^(id<VT100ScreenDelegate> delegate, iTermTokenExecutorUnpauser *unpauser) {
         [delegate triggerSideEffectStopScrollingAtLine:line];
         [unpauser unpause];
@@ -8514,13 +8935,99 @@ launchCoprocessWithCommand:(NSString *)command
         return;
     }
     const long long startAbsLine = [self absCoordRangeForInterval:mark.entry.interval].start.y;
+    // The range is fixed here, in absolute lines, where the lines are current (they may have arrived
+    // since the last sync). The fold itself waits, for two reasons. This may be running inline during
+    // trigger evaluation for the line, and later triggers on the same line act on absolute line
+    // numbers that a fold would shift. And folding from the main thread leaves copy mode first (see
+    // -[VT100Screen mutateAsynchronously:]): copy mode's cursor and the selection are placed against
+    // line numbers the fold changes. So the side effect that leaves copy mode sends the fold back to
+    // this thread, the same order as from the main thread.
+    //
+    // Token execution pauses until then so that no later token can touch the lines before they
+    // fold. Text in the same token as the match has already been appended, but a token of text and
+    // newlines only adds lines after the matched one; anything that could reach the lines above
+    // the cursor, such as a cursor movement or an erase, is its own token and waits. The fold runs
+    // as a high-priority task, which the executor runs even while paused and before any token, so
+    // the unpause can follow it in the same side effect.
+    const NSRange range = NSMakeRange(startAbsLine, MAX(1, absLine - startAbsLine));
+    __weak __typeof(self) weakSelf = self;
     [self addPausedSideEffect:^(id<VT100ScreenDelegate> delegate, iTermTokenExecutorUnpauser *unpauser) {
-        [delegate screenFoldRange:NSMakeRange(startAbsLine, MAX(1, absLine - startAbsLine))];
+        [delegate screenEnsureDefaultMode];
+        [weakSelf performBlockAsynchronously:^(VT100Terminal *terminal,
+                                               VT100ScreenMutableState *mutableState,
+                                               id<VT100ScreenDelegate> delegate) {
+            [mutableState foldAbsLineRange:range];
+        }];
         [unpauser unpause];
     } name:@"trigger fold"];
 }
 
+#pragma mark - Inline images in history
+
+- (NSIndexSet *)imageCodesInHistory {
+    return _imageCodesInHistory ?: [NSIndexSet indexSet];
+}
+
+- (void)addImageCodesToHistory:(NSIndexSet *)codes {
+    if (codes.count == 0) {
+        return;
+    }
+    DLog(@"Image codes entered history: %@", codes);
+    if (!_imageCodesInHistory) {
+        _imageCodesInHistory = [NSMutableIndexSet indexSet];
+    }
+    [_imageCodesInHistory addIndexes:codes];
+}
+
+- (void)performBlockAddingImageCodesOnlyInLastLinesOfHistory:(int (^NS_NOESCAPE)(void))block {
+    _imageCodeReportSuppressionCount += 1;
+    const int linesToScan = block();
+    _imageCodeReportSuppressionCount -= 1;
+    if (linesToScan <= 0) {
+        return;
+    }
+    const int historyLines = self.numberOfScrollbackLines;
+    const int count = MIN(linesToScan, historyLines);
+    [self addImageCodesInHistoryLines:NSMakeRange(historyLines - count, count)];
+}
+
+- (void)addImageCodesInHistoryLines:(NSRange)range {
+    const NSRange history = NSMakeRange(0, self.numberOfScrollbackLines);
+    const NSRange clamped = NSIntersectionRange(range, history);
+    if (clamped.length == 0) {
+        return;
+    }
+    DLog(@"Scan history lines %@ for image codes", NSStringFromRange(clamped));
+    NSMutableIndexSet *codes = [NSMutableIndexSet indexSet];
+    [self enumerateLinesInRange:clamped
+                          block:^(int line,
+                                  ScreenCharArray *sca,
+                                  iTermImmutableMetadata metadata,
+                                  BOOL *stop) {
+        const int width = sca.length;
+        const screen_char_t *chars = sca.line;
+        for (int i = 0; i < width; i++) {
+            if (chars[i].image && !chars[i].virtualPlaceholder) {
+                [codes addIndex:chars[i].code];
+            }
+        }
+    }];
+    [self addImageCodesToHistory:codes];
+}
+
 #pragma mark - VT100GridDelegate
+
+- (void)gridDidAppendImageCodes:(NSIndexSet *)codes toLineBuffer:(LineBuffer *)lineBuffer {
+    // Callers append the live grid to copies of the line buffer to read it, such as for a
+    // snapshot or while encoding restorable state with threads joined. Those aren't history.
+    if (lineBuffer != self.linebuffer) {
+        return;
+    }
+    if (_imageCodeReportSuppressionCount > 0) {
+        return;
+    }
+    [self addImageCodesToHistory:codes];
+}
 
 - (void)gridCursorDidChangeLineFrom:(int)previous {
     if (!self.trackCursorLineMovement) {
@@ -8543,11 +9050,19 @@ launchCoprocessWithCommand:(NSString *)command
     } name:@"grid did resize"];
 }
 
+- (iTermExternalAttribute *)gridDefaultExternalAttribute {
+    return self.terminal.defaultExternalAttribute;
+}
+
 #pragma mark - VT100InlineImageHelperDelegate
 
 - (void)inlineImageConfirmBigDownloadWithBeforeSize:(NSInteger)lengthBefore
                                           afterSize:(NSInteger)lengthAfter
                                                name:(NSString *)name {
+    // Called for every chunk; pausing the executor for each one makes large images arrive slowly.
+    if (!VT100ScreenCrossesBigFileDownloadThreshold(lengthBefore, lengthAfter)) {
+        return;
+    }
     dispatch_queue_t queue = _queue;
     __weak __typeof(self) weakSelf = self;
     // Unamanged because this will have a runloop.
@@ -8582,6 +9097,12 @@ launchCoprocessWithCommand:(NSString *)command
 
 - (BOOL)inlineImageLinefeedWouldScroll {
     return self.currentGrid.cursor.y == VT100GridRangeMax(self.currentGrid.scrollRegionRows);
+}
+
+- (void)inlineImageWillWriteImageWithCode:(unichar)code {
+    // Codes are reused once an image is released. A new image has no cells in history yet, and an
+    // old entry for its code must not keep it alive.
+    [_imageCodesInHistory removeIndex:code];
 }
 
 - (void)inlineImageSetMarkOnScreenLine:(NSInteger)line
@@ -8701,6 +9222,13 @@ launchCoprocessWithCommand:(NSString *)command
 - (PTYTextViewSynchronousUpdateState *)temporaryDoubleBufferedGridSavedState {
     PTYTextViewSynchronousUpdateState *state = [[PTYTextViewSynchronousUpdateState alloc] init];
 
+    // Text written since the last sync has not had its bidi recomputed yet, so the grid's tables
+    // for those lines describe their old contents. The copy keeps whatever tables the grid has
+    // and is drawn until the update ends, so bring them up to date first. The next sync recomputes
+    // the same lines again, since they are still dirty.
+    if ([iTermPreferences bidiEnabled]) {
+        [self populateRTLStateIfNeeded];
+    }
     state.grid = self.currentGrid.copy;
     // The grid can't be copied later unless it has a delegate. Use _state since it is an immutable snapshot of this point in time.
     state.grid.delegate = self;
@@ -8895,9 +9423,10 @@ launchCoprocessWithCommand:(NSString *)command
 
 - (void)promptStateMachineRevealComposerWithPrompt:(NSArray<ScreenCharArray *> *)prompt {
     if (self.config.autoComposerEnabled) {
-        [self addPausedSideEffect:^(id<VT100ScreenDelegate> delegate, iTermTokenExecutorUnpauser *unpauser) {
+        // Joined because the delegate places the composer using the last prompt mark and the
+        // scrollback size, which must include the prompt that was just detected.
+        [self addJoinedSideEffect:^(id<VT100ScreenDelegate> delegate) {
             [delegate screenRevealComposerWithPrompt:prompt];
-            [unpauser unpause];
         } name:@"prompt state machine reveal composer 1"];
     } else {
         [self addSideEffect:^(id<VT100ScreenDelegate> delegate) {
@@ -8980,7 +9509,13 @@ launchCoprocessWithCommand:(NSString *)command
 
 - (void)kittyImageControllerMoveCursorWithDx:(NSInteger)dx dy:(NSInteger)dy {
     [self.currentGrid moveCursorRight:dx];
-    for (int i = 0; i < dy; i++) {
+    // A placement's height comes from the program (its r key, or its v key in pixels) and may be
+    // billions of rows, each of which costs a line feed that scrolls. The protocol leaves the
+    // cursor position undefined once it would leave the screen, so cap the rows as REP caps its
+    // count. Every visible line has scrolled off long before the cap.
+    const NSInteger kMaxRows = 65535;
+    const NSInteger rows = MIN(dy, kMaxRows);
+    for (NSInteger i = 0; i < rows; i++) {
         [self appendLineFeed];
     }
 }

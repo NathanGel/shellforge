@@ -31,13 +31,19 @@ final class SocketChannel: APIChannel {
         let key: String?
         switch CookieAuth.policy {
         case .appleScript:
-            socket = try SocketConnection.connect()
-            (cookie, key) = CookieAuth.getCredentials()
+            let path = SocketConnection.resolvePath()
+            socket = try SocketConnection.connect(toPath: path)
+            do {
+                (cookie, key) = try CookieAuth.getCredentials(localSocketPath: path)
+            } catch {
+                socket.disconnect()
+                throw error
+            }
         case .agentHook:
             // Credentials first: getting them can wait for the user to answer a consent prompt,
             // and iTerm2 drops a connection that sends nothing for 30 seconds.
             let path = SocketConnection.resolvePath()
-            (cookie, key) = CookieAuth.getCredentials()
+            (cookie, key) = try CookieAuth.getCredentials(localSocketPath: path)
             socket = try SocketConnection.connect(toPath: path)
         }
         let ws = WebSocketClient(socket: socket)

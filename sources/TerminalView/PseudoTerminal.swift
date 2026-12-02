@@ -353,6 +353,13 @@ extension PseudoTerminal: ColorsMenuItemViewDelegate {
     // MARK: - Pinned Tabs
 
     @objc func togglePinTab(_ sender: Any?) {
+        if isSearchingTabBar() || tabBarIsSorted() {
+            // It would pin hidden group members, and a tab that matched by
+            // its rich content could vanish. A sorted bar doesn't show
+            // groups, so their tabs would jump to the top for no visible
+            // reason. The menu item is disabled.
+            return
+        }
         var tab: PTYTab?
         if let menuItem = sender as? NSMenuItem,
            let tabViewItem = menuItem.representedObject as? NSTabViewItem {
@@ -369,7 +376,8 @@ extension PseudoTerminal: ColorsMenuItemViewDelegate {
         }
         let newPinned = !tab.isPinned
         DLog("togglePinTab: tab=\(tab) newPinned=\(newPinned) group=\(tab.tabGroupID ?? "(none)")")
-        if let gid = tab.tabGroupID, !gid.isEmpty {
+        // The block is the whole top-level group, sub-groups included.
+        if let gid = tab.tabGroupTopLevelID, !gid.isEmpty {
             let members = tabs(inGroup: gid) ?? []
             DLog("togglePinTab: toggling group members \(members)")
             // Pin/unpin the whole group as a block so it stays entirely pinned or

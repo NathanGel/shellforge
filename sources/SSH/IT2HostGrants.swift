@@ -171,6 +171,31 @@ final class IT2HostGrantStore {
         return all.first { $0.host == host }
     }
 
+    /// The grants that may be `identity`'s, best first: the one filed under its key, then
+    /// any filed under a key it may have had before ssh config Include and Match were honored
+    /// (see SSHIdentity.mayHaveHadStringIdentifier). Several hosts can have had the same old
+    /// key, so the host must still verify each; the caller rekeys the one it does.
+    func grants(for identity: SSHIdentity) -> [IT2HostGrant] {
+        let grants = all
+        let key = identity.stringIdentifier
+        return grants.filter { $0.host == key }
+            + grants.filter { $0.host != key && identity.mayHaveHadStringIdentifier($0.host) }
+    }
+
+    /// The best of grants(for:).
+    func grant(for identity: SSHIdentity) -> IT2HostGrant? {
+        return grants(for: identity).first
+    }
+
+    /// Files `grant` under `host` in place of the key it was recorded under.
+    func rekey(_ grant: IT2HostGrant, to host: String) {
+        guard grant.host != host else {
+            return
+        }
+        let moved = IT2HostGrant(host: host, id: grant.id, secretSHA256: grant.secretSHA256, granted: grant.granted)
+        save(all.filter { $0.host != grant.host && $0.host != host } + [moved])
+    }
+
     /// Adds `grant`, replacing any existing record for the same host.
     func add(_ grant: IT2HostGrant) {
         save(all.filter { $0.host != grant.host } + [grant])

@@ -18,7 +18,6 @@
 #import "iTermApplication.h"
 #import "iTermApplicationDelegate.h"
 #import "iTermDragHandleView.h"
-#import "iTermHamburgerButton.h"
 #import "iTermPreferences.h"
 #import "iTermSystemVersion.h"
 #import "iTermToolActions.h"
@@ -559,7 +558,7 @@ static NSString *const kDynamicToolURL = @"URL";
     if (index < 0 || index > _splitter.subviews.count) {
         [_splitter addSubview:wrapper];
     } else {
-        [_splitter insertSubview:wrapper atIndex:index];
+        [_splitter it_insertSubview:wrapper atIndex:index];
     }
     [wrapper.container addSubview:theTool];
 
@@ -600,7 +599,7 @@ static NSString *const kDynamicToolURL = @"URL";
 
         if ([self classIsDynamic:c]) {
             NSDictionary *registry = [[iTermUserDefaults userDefaults] objectForKey:kDynamicToolsKey];
-            NSString *identifier = [registry.allKeys objectPassingTest:^BOOL(NSString *key, NSUInteger index, BOOL *stop) {
+            NSString *identifier = [registry.allKeys it_objectPassingTest:^BOOL(NSString *key, NSUInteger index, BOOL *stop) {
                 NSDictionary *dict = registry[key];
                 return [dict[kDynamicToolName] isEqualToString:toolName];
             }];

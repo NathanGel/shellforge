@@ -13,14 +13,14 @@ protocol iTermBrowserTriggerHandlerDelegate: AnyObject, BrowserTriggerDelegate {
 
 @MainActor
 class iTermBrowserTriggerHandler: NSObject {
-    private let profileObserver: iTermProfilePreferenceObserver
+    private let profileObserver: any iTermBrowserProfileObserving
     private let sessionSecret: String
     static let messageHandlerName = "iTerm2Trigger"
     private var triggers: [String: (NSDictionary, BrowserTrigger)]!
     weak var delegate: iTermBrowserTriggerHandlerDelegate?
     weak var webView: iTermBrowserWebView?
 
-    init?(profileObserver: iTermProfilePreferenceObserver) {
+    init?(profileObserver: any iTermBrowserProfileObserving) {
         guard let sessionSecret = String.makeSecureHexString() else {
             return nil
         }
@@ -272,7 +272,7 @@ extension Client: BrowserTriggerClient {
 }
 
 extension Client: iTermTriggerScopeProvider {
-    func performBlock(scope block: @escaping (iTermVariableScope, any iTermObject) -> Void) {
+    func performBlock(scope block: @escaping (iTermVariableScope?, (any iTermObject)?) -> Void) {
         block(scope, object)
     }
 

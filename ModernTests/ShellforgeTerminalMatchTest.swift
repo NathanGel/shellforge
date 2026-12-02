@@ -121,7 +121,7 @@ final class ShellforgeTerminalMatchTest: XCTestCase {
         let settled = expectation(description: "the effectiveTheme variable is set on the main queue")
         DispatchQueue.main.async { settled.fulfill() }
         wait(for: [settled], timeout: 5)
-        let theme = iTermVariableScope.globals().value(forVariableName: iTermVariableKeyApplicationEffectiveTheme) as? String
+        let theme = iTermVariableScope.globalsScope().effectiveTheme
         XCTAssertTrue(theme?.contains("minimal") == true, "effectiveTheme is \(theme ?? "nil")")
     }
 

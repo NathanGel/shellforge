@@ -167,7 +167,9 @@ final class KittyDnDAcceptTests: XCTestCase {
         XCTAssertEqual(m?.textPayload, "text/uri-list")
     }
 
-    func testDragMovedOmitsMimes() {
+    // The spec allows omitting the MIME list after the first move, but kitty
+    // repeats it and Yazi 26.9.1 rejects any move that lacks it.
+    func testDragMovedRepeatsMimes() {
         let recorder = Recorder()
         let c = makeController(endpoint: FakeEndpoint(isRemoteHost: false), recorder: recorder)
         c.handleInboundSequence("t=a;text/uri-list")
@@ -177,7 +179,37 @@ final class KittyDnDAcceptTests: XCTestCase {
         let m = recorder.last
         XCTAssertEqual(m?.type, "m")
         XCTAssertEqual(m?.intValue("x"), 2)
-        XCTAssertNil(m?.rawPayload)
+        XCTAssertEqual(m?.textPayload, "text/uri-list")
+    }
+
+    // A drag that entered before the program registered must report its own
+    // MIME list once the program registers, not one left over from an earlier
+    // drag that ended in a drop (which never goes through dragExited).
+    func testDragMovedUsesCurrentDragsMimesAfterLateRegistration() {
+        let recorder = Recorder()
+        let c = makeController(endpoint: FakeEndpoint(isRemoteHost: false), recorder: recorder)
+        c.handleInboundSequence("t=a;text/uri-list text/plain")
+        c.dragEntered(cellX: 1, cellY: 1, pixelX: 0, pixelY: 0,
+                      operations: 1, mimeTypes: ["text/uri-list"])
+        c.performDrop(cellX: 1, cellY: 1, pixelX: 0, pixelY: 0, operations: 1,
+                      drop: FakeDropData(mimeTypes: ["text/uri-list"]))
+        c.handleInboundSequence("t=A")
+        c.dragEntered(cellX: 2, cellY: 2, pixelX: 0, pixelY: 0,
+                      operations: 1, mimeTypes: ["text/plain"])
+        c.handleInboundSequence("t=a;text/uri-list text/plain")
+        c.dragMoved(cellX: 3, cellY: 3, pixelX: 1, pixelY: 1, operations: 1)
+        XCTAssertEqual(recorder.last?.type, "m")
+        XCTAssertEqual(recorder.last?.textPayload, "text/plain")
+    }
+
+    // With no known MIME list, a move carries no payload rather than an empty one.
+    func testDragMovedOmitsEmptyMimeList() {
+        let recorder = Recorder()
+        let c = makeController(endpoint: FakeEndpoint(isRemoteHost: false), recorder: recorder)
+        c.handleInboundSequence("t=a;text/uri-list")
+        c.dragMoved(cellX: 3, cellY: 3, pixelX: 1, pixelY: 1, operations: 1)
+        XCTAssertEqual(recorder.last?.type, "m")
+        XCTAssertNil(recorder.last?.rawPayload)
     }
 
     func testInertWhenNotAccepting() {
@@ -716,7 +748,7 @@ final class KittyDnDAcceptTests: XCTestCase {
     }
 
     // A present-but-unparseable directory handle (Y) is EINVAL, not a fall-through
-    // to a plain MIME read; the raw key is echoed so the client can match it.
+    // to a plain MIME read. The key is not echoed because it is not a number.
     func testUnparseableDirectoryHandleIsEINVAL() {
         let recorder = Recorder()
         let c = makeController(endpoint: FakeEndpoint(isRemoteHost: false), recorder: recorder)
@@ -726,7 +758,7 @@ final class KittyDnDAcceptTests: XCTestCase {
         c.handleInboundSequence("t=r:Y=zzz:x=1")
         XCTAssertEqual(recorder.last?.type, "R")
         XCTAssertEqual(recorder.last?.textPayload, "EINVAL")
-        XCTAssertEqual(recorder.last?.metadata["Y"], "zzz", "the raw Y key is echoed")
+        XCTAssertNil(recorder.last?.metadata["Y"], "a non-numeric Y must not be echoed")
     }
 
     // A present-but-unparseable sub-index (y) is EINVAL, not treated as absent.
@@ -1024,5 +1056,108 @@ final class KittyDnDAcceptTests: XCTestCase {
                              encoding: .utf8)
         XCTAssertEqual(uriList?.hasSuffix("/"), true,
                        "a directory entry in the uri-list must end with a slash")
+    }
+
+    // A program still running when iTerm2 relaunches registered once at startup,
+    // so its registrations must survive the save/restore round trip.
+    func testRegistrationStateRoundTrip() {
+        let recorder = Recorder()
+        let c = makeController(endpoint: FakeEndpoint(isRemoteHost: false), recorder: recorder)
+        XCTAssertNil(c.registrationState)
+        c.handleInboundSequence("t=o:x=1")
+        c.handleInboundSequence("t=a:i=7;text/uri-list image/png")
+        guard let state = c.registrationState else {
+            XCTFail("expected registration state")
+            return
+        }
+
+        let restoredRecorder = Recorder()
+        let restored = makeController(endpoint: FakeEndpoint(isRemoteHost: false),
+                                      recorder: restoredRecorder)
+        restored.restoreRegistrationState(state)
+        XCTAssertTrue(restored.isAcceptingDrops)
+        XCTAssertTrue(restored.isOfferingDrags)
+        XCTAssertEqual(restored.acceptedMimeTypes, ["text/uri-list", "image/png"])
+
+        // The restored session routes a drag to the program, carrying the
+        // multiplexer id it registered with.
+        restored.dragEntered(cellX: 1, cellY: 1, pixelX: 0, pixelY: 0,
+                             operations: 1, mimeTypes: ["text/uri-list"])
+        XCTAssertEqual(restoredRecorder.last?.type, "m")
+        XCTAssertEqual(restoredRecorder.last?.metadata["i"], "7")
+    }
+
+    // MARK: - Echoed keys are numbers only
+
+    // Replies are written to the PTY's input, so a request key echoed as the
+    // program's own text would sit at the shell prompt. The reply framing itself
+    // gives the shell a “;”, so a value like this runs the command on Enter.
+    private let injection = "x&&open -a Calculator"
+
+    private func assertNoInjection(_ recorder: Recorder, file: StaticString = #filePath, line: UInt = #line) {
+        for message in recorder.messages {
+            let serialized = message.serialized()
+            XCTAssertFalse(serialized.contains("&&") || serialized.contains("Calculator"),
+                           "reply echoes request text: \(serialized)", file: file, line: line)
+        }
+    }
+
+    func testQueryDoesNotEchoNonNumericI() {
+        let recorder = Recorder()
+        let c = makeController(endpoint: FakeEndpoint(isRemoteHost: false), recorder: recorder)
+        c.handleInboundSequence("t=q:i=\(injection)")
+        XCTAssertEqual(recorder.last?.type, "q")
+        XCTAssertNil(recorder.last?.metadata["i"])
+        assertNoInjection(recorder)
+    }
+
+    func testRegistrationIgnoresNonNumericI() {
+        let recorder = Recorder()
+        let c = makeController(endpoint: FakeEndpoint(isRemoteHost: false), recorder: recorder)
+        c.handleInboundSequence("t=a:i=\(injection);text/plain")
+        c.dragEntered(cellX: 0, cellY: 0, pixelX: 0, pixelY: 0,
+                      operations: 1, mimeTypes: ["text/plain"])
+        XCTAssertEqual(recorder.last?.type, "m")
+        XCTAssertNil(recorder.last?.metadata["i"])
+        assertNoInjection(recorder)
+    }
+
+    func testRestoreDropsNonNumericMultiplexerID() {
+        let recorder = Recorder()
+        let c = makeController(endpoint: FakeEndpoint(isRemoteHost: false), recorder: recorder)
+        c.restoreRegistrationState(["accepting drops": true,
+                                    "accepted MIME types": ["text/plain"],
+                                    "multiplexer ID": injection])
+        c.dragEntered(cellX: 0, cellY: 0, pixelX: 0, pixelY: 0,
+                      operations: 1, mimeTypes: ["text/plain"])
+        XCTAssertEqual(recorder.last?.type, "m")
+        XCTAssertNil(recorder.last?.metadata["i"])
+        assertNoInjection(recorder)
+    }
+
+    func testErrorRepliesDoNotEchoNonNumericKeys() {
+        let recorder = Recorder()
+        let c = makeController(endpoint: FakeEndpoint(isRemoteHost: false), recorder: recorder)
+        c.handleInboundSequence("t=a;text/plain")
+        c.performDrop(cellX: 0, cellY: 0, pixelX: 0, pixelY: 0, operations: 1,
+                      drop: FakeDropData(mimeTypes: ["text/plain"], dataByIndex: [1: Data("x".utf8)]))
+        // Unparseable Y, unparseable y, and an out-of-bounds x with an unparseable y.
+        c.handleInboundSequence("t=r:Y=\(injection):x=1")
+        c.handleInboundSequence("t=r:x=1:y=\(injection)")
+        c.handleInboundSequence("t=r:x=9:y=\(injection)")
+        XCTAssertEqual(recorder.messages.filter { $0.type == "R" }.count, 3)
+        assertNoInjection(recorder)
+    }
+
+    func testNumericKeysAreEchoedAsNumbers() {
+        let recorder = Recorder()
+        let c = makeController(endpoint: FakeEndpoint(isRemoteHost: false), recorder: recorder)
+        c.handleInboundSequence("t=q:i=4294967295")
+        XCTAssertEqual(recorder.last?.metadata["i"], "4294967295")
+        c.handleInboundSequence("t=a;text/plain")
+        c.performDrop(cellX: 0, cellY: 0, pixelX: 0, pixelY: 0, operations: 1,
+                      drop: FakeDropData(mimeTypes: ["text/plain"]))
+        c.handleInboundSequence("t=r:x=9:y=-1")
+        XCTAssertEqual(recorder.last?.metadata["y"], "-1")
     }
 }

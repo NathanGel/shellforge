@@ -184,7 +184,9 @@ static iTermController *gSharedInstance;
                                       self.willRestoreWindowsAtNextLaunch);
     iTermApplicationDelegate *itad = [iTermApplication.sharedApplication delegate];
     return (sessionsWillRestore &&
-            (itad.sparkleRestarting || ![iTermAdvancedSettingsModel killJobsInServersOnQuit]));
+            (itad.sparkleRestarting ||
+             (itad.quitInstallsUpdate && [iTermAdvancedSettingsModel keepJobsRunningWhenQuitInstallsUpdate]) ||
+             ![iTermAdvancedSettingsModel killJobsInServersOnQuit]));
 }
 
 - (void)dealloc {
@@ -323,10 +325,6 @@ static iTermController *gSharedInstance;
                           respectTabbingMode:NO
                                   completion:nil];
     }
-}
-
-// meant for action for menu items that have a submenu
-- (void)noAction:(id)sender {
 }
 
 - (void)newSessionWithSameProfile:(id)sender newWindow:(BOOL)newWindow {
@@ -482,9 +480,12 @@ replaceInitialDirectoryForSessionWithGUID:(NSString *)guid
 }
 
 - (void)saveWindowArrangement:(BOOL)allWindows {
-    [WindowArrangements selectNameAndWhetherToIncludeContentsWithCompletion:^(NSString *name, iTermSavePanelItem *saveItem) {
+    [WindowArrangements selectNameAndWhetherToIncludeContentsWithCompletion:^(NSString *name, iTermSavePanelItem *saveItem, BOOL remembersSpaces) {
         if (name != nil || saveItem != nil) {
-            [self saveWindowArrangementForAllWindows:allWindows name:name saveItem:saveItem];
+            [self saveWindowArrangementForAllWindows:allWindows
+                                                name:name
+                                            saveItem:saveItem
+                                     includingSpaces:remembersSpaces];
         }
     }];
 }
@@ -510,7 +511,10 @@ replaceInitialDirectoryForSessionWithGUID:(NSString *)guid
 }
 
 // Precondition: at least one of name,saveItem is nonnil.
-- (void)saveWindowArrangementForAllWindows:(BOOL)allWindows name:(NSString *)name saveItem:(iTermSavePanelItem *)saveItem {
+- (void)saveWindowArrangementForAllWindows:(BOOL)allWindows
+                                      name:(NSString *)name
+                                  saveItem:(iTermSavePanelItem *)saveItem
+                           includingSpaces:(BOOL)includingSpaces {
     if (allWindows) {
         NSArray<PseudoTerminal *> *sortedTerminalWindows = [_terminalWindows sortedArrayUsingComparator:^NSComparisonResult(PseudoTerminal *lhs, PseudoTerminal *rhs) {
             if (lhs.number == rhs.number) {
@@ -524,7 +528,7 @@ replaceInitialDirectoryForSessionWithGUID:(NSString *)guid
             NSDictionary *arrangement = [terminal arrangementExcludingTmuxTabs:YES
                                                              includingContents:saveItem != nil];
             if (arrangement) {
-                [terminalArrangements addObject:arrangement];
+                [terminalArrangements addObject:includingSpaces ? arrangement : [iTermWindowSpace arrangementByRemovingSpace:arrangement]];
             }
         }
         if (saveItem) {
@@ -537,17 +541,23 @@ replaceInitialDirectoryForSessionWithGUID:(NSString *)guid
         if (!currentTerminal) {
             return;
         }
-        [self saveWindowArrangementForWindow:currentTerminal name:name saveItem:saveItem];
+        [self saveWindowArrangementForWindow:currentTerminal
+                                        name:name
+                                    saveItem:saveItem
+                             includingSpaces:includingSpaces];
     }
 }
 
 // Precondition: at least one of name,saveItem is nonnil.
-- (void)saveWindowArrangementForWindow:(PseudoTerminal *)currentTerminal name:(NSString *)name saveItem:(iTermSavePanelItem *)saveItem {
+- (void)saveWindowArrangementForWindow:(PseudoTerminal *)currentTerminal
+                                  name:(NSString *)name
+                              saveItem:(iTermSavePanelItem *)saveItem
+                       includingSpaces:(BOOL)includingSpaces {
     NSMutableArray *terminalArrangements = [NSMutableArray arrayWithCapacity:[_terminalWindows count]];
     NSDictionary *arrangement = [currentTerminal arrangementExcludingTmuxTabs:YES
                                                            includingContents:saveItem != nil];
     if (arrangement) {
-        [terminalArrangements addObject:arrangement];
+        [terminalArrangements addObject:includingSpaces ? arrangement : [iTermWindowSpace arrangementByRemovingSpace:arrangement]];
     }
     if (terminalArrangements.count) {
         if (saveItem) {
@@ -796,134 +806,6 @@ replaceInitialDirectoryForSessionWithGUID:(NSString *)guid
     }
     if (theTerminalWindow) {
         [self removeTerminalWindow:theTerminalWindow];
-    }
-}
-
-- (void)_addBookmark:(Profile*)bookmark
-              toMenu:(NSMenu*)aMenu
-              target:(id)aTarget
-       withShortcuts:(BOOL)withShortcuts
-            selector:(SEL)selector
-   alternateSelector:(SEL)alternateSelector {
-    NSMenuItem *aMenuItem = [[NSMenuItem alloc] initWithTitle:[bookmark objectForKey:KEY_NAME]
-                                                       action:selector
-                                                keyEquivalent:@""];
-    if (withShortcuts) {
-        if ([bookmark objectForKey:KEY_SHORTCUT] != nil) {
-            NSString* shortcut = [bookmark objectForKey:KEY_SHORTCUT];
-            shortcut = [shortcut lowercaseString];
-            [aMenuItem setKeyEquivalent:shortcut];
-        }
-    }
-
-    unsigned int modifierMask = NSEventModifierFlagCommand | NSEventModifierFlagControl;
-    [aMenuItem setKeyEquivalentModifierMask:modifierMask];
-    [aMenuItem setRepresentedObject:[bookmark objectForKey:KEY_GUID]];
-    [aMenuItem setTarget:aTarget];
-    [aMenu addItem:aMenuItem];
-
-    if (alternateSelector) {
-        aMenuItem = [[NSMenuItem alloc] initWithTitle:[bookmark objectForKey:KEY_NAME]
-                                               action:alternateSelector
-                                        keyEquivalent:@""];
-        if (withShortcuts) {
-            if ([bookmark objectForKey:KEY_SHORTCUT] != nil) {
-                NSString* shortcut = [bookmark objectForKey:KEY_SHORTCUT];
-                shortcut = [shortcut lowercaseString];
-                [aMenuItem setKeyEquivalent:shortcut];
-            }
-        }
-
-        modifierMask = NSEventModifierFlagCommand | NSEventModifierFlagControl;
-        [aMenuItem setRepresentedObject:[bookmark objectForKey:KEY_GUID]];
-        [aMenuItem setTarget:self];
-
-        [aMenuItem setKeyEquivalentModifierMask:modifierMask | NSEventModifierFlagOption];
-        [aMenuItem setAlternate:YES];
-        [aMenu addItem:aMenuItem];
-    }
-}
-
-- (void)_addBookmarksForTag:(NSString*)tag
-                     toMenu:(NSMenu*)aMenu
-                     target:(id)aTarget
-              withShortcuts:(BOOL)withShortcuts
-                   selector:(SEL)selector
-          alternateSelector:(SEL)alternateSelector
-            openAllSelector:(SEL)openAllSelector {
-    NSMenuItem *aMenuItem = [[NSMenuItem alloc] initWithTitle:tag action:@selector(noAction:) keyEquivalent:@""];
-    NSMenu *subMenu = [[NSMenu alloc] init];
-    int count = 0;
-    int MAX_MENU_ITEMS = 100;
-    if ([tag isEqualToString:@"bonjour"]) {
-        MAX_MENU_ITEMS = 50;
-    }
-    for (int i = 0; i < [[ProfileModel sharedInstance] numberOfBookmarks]; ++i) {
-        Profile *bookmark = [[ProfileModel sharedInstance] profileAtIndex:i];
-        NSArray *tags = [bookmark objectForKey:KEY_TAGS];
-        for (int j = 0; j < [tags count]; ++j) {
-            if ([tag localizedCaseInsensitiveCompare:[tags objectAtIndex:j]] == NSOrderedSame) {
-                ++count;
-                if (count <= MAX_MENU_ITEMS) {
-                    [self _addBookmark:bookmark
-                                toMenu:subMenu
-                                target:aTarget
-                         withShortcuts:withShortcuts
-                              selector:selector
-                     alternateSelector:alternateSelector];
-                }
-                break;
-            }
-        }
-    }
-    if ([[ProfileModel sharedInstance] numberOfBookmarks] > MAX_MENU_ITEMS) {
-        int overflow = [[ProfileModel sharedInstance] numberOfBookmarks] - MAX_MENU_ITEMS;
-        NSMenuItem* overflowItem = [[NSMenuItem alloc] initWithTitle:[NSString localizedStringWithFormat:NSLocalizedStringWithDefaultValue(@"iTermController.ProfilesNotShown", nil, [NSBundle mainBundle], @"[%ld profiles not shown]", @"Overflow menu item; %ld is the number of profiles not shown"), (long)overflow]
-                                                           action:nil
-                                                    keyEquivalent:@""];
-        [subMenu addItem:overflowItem];
-    }
-    [aMenuItem setSubmenu:subMenu];
-    [aMenuItem setTarget:self];
-    [aMenu addItem:aMenuItem];
-
-    if (openAllSelector && count > 1) {
-        [subMenu addItem:[NSMenuItem separatorItem]];
-        aMenuItem = [[NSMenuItem alloc] initWithTitle:NSLocalizedStringWithDefaultValue(@"ProfilesMenu.OpenAll", nil, [NSBundle mainBundle], @"Open All", @"Menu item that opens every profile in the menu or folder as tabs")
-                                               action:openAllSelector
-                                        keyEquivalent:@""];
-        if (@available(macOS 26, *)) {
-            if (iTermMainMenuMangler.menuActionImagesEnabled) {
-                aMenuItem.image = [NSImage imageWithSystemSymbolName:@"person.3.sequence"
-                                            accessibilityDescription:nil];
-            }
-        }
-        unsigned int modifierMask = NSEventModifierFlagCommand | NSEventModifierFlagControl;
-        [aMenuItem setKeyEquivalentModifierMask:modifierMask];
-        [aMenuItem setRepresentedObject:subMenu];
-        if ([self respondsToSelector:openAllSelector]) {
-            [aMenuItem setTarget:self];
-        } else {
-            assert([aTarget respondsToSelector:openAllSelector]);
-            [aMenuItem setTarget:aTarget];
-        }
-        [subMenu addItem:aMenuItem];
-
-        // Add alternate -------------------------------------------------------
-        aMenuItem = [[NSMenuItem alloc] initWithTitle:NSLocalizedStringWithDefaultValue(@"ProfilesMenu.OpenAllInNewWindow", nil, [NSBundle mainBundle], @"Open All in New Window", @"Menu item that opens every profile in the menu or folder in a new window")
-                                               action:openAllSelector
-                                        keyEquivalent:@""];
-        modifierMask = NSEventModifierFlagCommand | NSEventModifierFlagControl;
-        [aMenuItem setAlternate:YES];
-        [aMenuItem setKeyEquivalentModifierMask:modifierMask | NSEventModifierFlagOption];
-        [aMenuItem setRepresentedObject:subMenu];
-        if ([self respondsToSelector:openAllSelector]) {
-            [aMenuItem setTarget:self];
-        } else {
-            assert([aTarget respondsToSelector:openAllSelector]);
-            [aMenuItem setTarget:aTarget];
-        }
-        [subMenu addItem:aMenuItem];
     }
 }
 
@@ -1259,6 +1141,12 @@ replaceInitialDirectoryForSessionWithGUID:(NSString *)guid
 }
 
 - (NSUInteger)indexOfTerminal:(PseudoTerminal*)terminal {
+    if (!terminal) {
+        // A session with no window passes nil. -indexOfObject: is declared
+        // nonnull and returns NSNotFound for nil; after -cleanUpIfNeeded the
+        // array is nil and the message gave 0.
+        return _terminalWindows ? NSNotFound : 0;
+    }
     return [_terminalWindows indexOfObject:terminal];
 }
 
@@ -1370,24 +1258,6 @@ replaceInitialDirectoryForSessionWithGUID:(NSString *)guid
         DebugLog([NSString stringWithFormat:@"Terminal %@ at %@", [term window], [NSValue valueWithRect:[[term window] frame]]]);
         DebugLog([[[term window] contentView] iterm_recursiveDescription]);
     }
-}
-
-- (void)refreshSoftwareUpdateUserDefaults {
-    BOOL checkForTestReleases = [iTermPreferences boolForKey:kPreferenceKeyCheckForTestReleases];
-    NSString *appCast = checkForTestReleases ?
-        [[NSBundle mainBundle] objectForInfoDictionaryKey:@"SUFeedURLForTesting"] :
-        [[NSBundle mainBundle] objectForInfoDictionaryKey:@"SUFeedURLForFinal"];
-    NSURL *url = [NSURL URLWithString:appCast];
-    NSNumber *shard = @([iTermController shard]);
-    url = [url URLByAppendingQueryParameter:[NSString stringWithFormat:@"shard=%@", shard]];
-    [[iTermUserDefaults userDefaults] setObject:url.absoluteString forKey:@"SUFeedURL"];
-    // Allow Sparkle to update from a zip file containing an "iTerm" directory,
-    // even though our bundle name is now "iTerm2". I had to add this feature
-    // to my fork of Sparkle so I could change the app's name without breaking
-    // auto-update. https://github.com/gnachman/Sparkle, commit
-    // bd6a8df6e63b843f1f8aff79f40bd70907761a99.
-    [[iTermUserDefaults userDefaults] setObject:@"iTerm"
-                                              forKey:@"SUFeedAlternateAppNameKey"];
 }
 
 - (BOOL)selectionRespectsSoftBoundaries {
@@ -2192,7 +2062,7 @@ static const NSUInteger iTermUndoCloseStateMaximumCount = 20;
     if (!target) {
         return NO;
     }
-    PTYSession *session = [[self allSessions] objectPassingTest:^BOOL(PTYSession *session, NSUInteger index, BOOL *stop) {
+    PTYSession *session = [[self allSessions] it_objectPassingTest:^BOOL(PTYSession *session, NSUInteger index, BOOL *stop) {
         if (!session.isBrowserSession) {
             return  NO;
         }

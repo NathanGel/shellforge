@@ -97,6 +97,8 @@ struct SecureUserDefaults {
     lazy var enableCompanionPairing = { SecureUserDefault<Bool>("EnableCompanionPairing", defaultValue: false) }()
     lazy var browserBundleID = { SecureUserDefault<String>("BrowserBundleID", defaultValue: "") }()
     lazy var aiCompletionsEnabled = { SecureUserDefault<Bool>("AICompletions", defaultValue: false) }()
+    // Lets Quick Look on hover preview links to any domain, not just the allowlisted ones.
+    lazy var quickLookHoverAllowsAllDomains = { SecureUserDefault<Bool>("QuickLookHoverAllowsAllDomains", defaultValue: false) }()
 
     /// Grant AI and/or companion consent in a SINGLE administrator prompt.
     /// Setting these one at a time (the normal `set(true)` path) puts up one
@@ -208,7 +210,8 @@ struct SecureUserDefaults {
          enableAI,
          enableCompanionPairing,
          browserBundleID,
-         aiCompletionsEnabled] + Array(hostToOpenURLSUDs.values)
+         aiCompletionsEnabled,
+         quickLookHoverAllowsAllDomains] + Array(hostToOpenURLSUDs.values)
     }
 }
 
@@ -278,7 +281,7 @@ class iTermSecureUserDefaults: NSObject {
 // Save secure user defaults here if the home directory is on a network mount.
 // Secure user defaults must be writable only by root and network mounts obviously can't do that.
 fileprivate var FallbackFolder: String {
-    if let suite = iTermUserDefaults.customSuiteName() as String? {
+    if let suite = iTermUserDefaults.customSuiteDirectoryName() as String? {
         return "/usr/local/\(suite)-secure-settings"
     }
     return "/usr/local/iTerm2-secure-settings"
