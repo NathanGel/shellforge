@@ -11,6 +11,12 @@ it and refuses to release a version that has none.
 
 ### Changed
 
+- **A working agent no longer costs battery.** The spinning mark beside a working agent redrew the
+  sidebar and laid out its window on every frame of the display, up to 120 times a second, for as
+  long as any agent worked. It now turns in macOS’s own animation layer, so Shellforge does no work
+  while it spins, and it stops whenever it can’t be seen: behind another panel, with the sidebar
+  hidden, or in a covered, minimised or hidden window. The Working filter chip’s mark no longer
+  spins at all, so a Mac with no agent working can let its display idle.
 - **iTerm2 brought up to date** with its latest development version (502 changes), including its
   security fixes for terminal reports and title reports a program could fill with commands,
   oversized Kitty, sixel and inline images, and malformed messages on the scripting API socket;

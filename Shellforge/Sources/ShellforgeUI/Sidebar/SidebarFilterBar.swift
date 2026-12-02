@@ -39,7 +39,7 @@ struct SidebarFilterBar: View {
                 ForEach(Self.chipStates, id: \.self) { state in
                     FilterChip(selected: model.rowFilter.status == state, help: Self.chipHelp(state),
                                action: { model.rowFilter.status = model.rowFilter.status == state ? nil : state }) {
-                        StatusMark(status: state, size: scale(Size.statusMarkSmall))
+                        StatusMark(status: state, size: scale(Size.statusMarkSmall), turns: false)
                         Text("\(model.count(of: state))")
                     }
                     .accessibilityLabel("\(state.label), \(model.count(of: state))")

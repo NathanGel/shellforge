@@ -537,6 +537,7 @@ struct SidebarView: View {
         return ZStack(alignment: .top) {
             sessionsPanel
                 .opacity(showsSessions ? 1 : 0)
+                .environment(\.statusMarksTurn, showsSessions)
                 .allowsHitTesting(showsSessions)
                 .accessibilityHidden(!showsSessions)
                 .disabled(!showsSessions)

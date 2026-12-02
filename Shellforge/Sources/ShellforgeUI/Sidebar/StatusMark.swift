@@ -12,6 +12,9 @@ struct StatusMark: View {
     let size: CGFloat
     /// The daemon is guessing the state from the terminal (`TaskStatus.isGuessed`): the tooltip says so.
     var guessed = false
+    /// False for a mark that stands for a state rather than a task, such as a filter chip's: a
+    /// working one is a still arc, as under Reduce Motion, so a legend never turns.
+    var turns = true
     static let guessedHelp = "Status guessed from the terminal"
     /// The mark's tooltip: only a guessed state has one.
     static func help(guessed: Bool) -> String? { guessed ? guessedHelp : nil }
@@ -21,7 +24,9 @@ struct StatusMark: View {
     /// The one continuous animation in the app, so the one that has to answer Reduce Motion. The
     /// design canvas has honoured it since the first artboard; the app never did.
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    fileprivate static let spinDuration = 1.1
+    /// False while the mark is kept but not shown, such as on the Sessions panel behind another.
+    @Environment(\.statusMarksTurn) private var marksTurn
+    static let spinDuration = 1.1
 
     /// Derive rotation from a shared clock instead of view lifetime. A row can disappear when its
     /// project collapses, or briefly leave `.working` when an agent reports done before resuming.
@@ -39,7 +44,7 @@ struct StatusMark: View {
                 Circle().trim(from: 0.15, to: 1).stroke(surface.isOnAccent ? Palette.spinnerTrackOnAccent : Palette.spinnerTrack, style: StrokeStyle(lineWidth: size * 0.15, lineCap: .round))
                 // Reduce Motion keeps the shape and drops the rotation: a still three-quarter arc
                 // still reads as "not idle, not waiting", which is the whole job of this mark.
-                if reduceMotion {
+                if reduceMotion || !turns || !marksTurn {
                     Circle().trim(from: 0, to: 0.5).stroke(surface.isOnAccent ? Palette.onAccent : Palette.spinner, style: StrokeStyle(lineWidth: size * 0.15, lineCap: .round))
                 } else {
                     SpinnerArc(size: size, color: surface.isOnAccent ? Palette.onAccent : Palette.spinner)
@@ -55,6 +60,17 @@ struct StatusMark: View {
 }
 
 /// A tooltip only when there is something to say: an empty `.help` still registers one.
+private struct StatusMarksTurnKey: EnvironmentKey { static let defaultValue = true }
+
+extension EnvironmentValues {
+    /// False where working marks are kept but cannot be seen: they draw a still arc, so nothing
+    /// turns, and the window server has nothing to draw, behind a panel that hides them.
+    var statusMarksTurn: Bool {
+        get { self[StatusMarksTurnKey.self] }
+        set { self[StatusMarksTurnKey.self] = newValue }
+    }
+}
+
 private struct OptionalHelp: ViewModifier {
     let text: String?
     func body(content: Content) -> some View {
@@ -62,77 +78,195 @@ private struct OptionalHelp: ViewModifier {
     }
 }
 
-/// The turning arc of a working mark. It does not poll a clock: it asks SwiftUI for one linear,
-/// endlessly repeating turn, and SwiftUI interpolates that between frames without evaluating a
-/// `body` — so any number of working rows cost no per-frame view work, nothing ticks once the last
-/// one stops working (the arc is gone and its animation with it), and no timer is shared or owned.
+/// The turning arc of a working mark, turned by Core Animation rather than by SwiftUI.
 ///
-/// The turn starts at `StatusMark.spinnerRotation(at:)` and lasts one `spinDuration`, so it stays
-/// in step with that clock for as long as it runs: a row that comes back, or a second row that
-/// starts later, still shows the phase every other arc shows. The seed is state, taken once: the
-/// arc is built again whenever its mark's body runs (a hover or a selection changes the surface),
-/// and a seed taken each time would move the arc off the clock with every one.
+/// A SwiftUI animation that repeats forever re-renders its hosting view and lays the window out on
+/// every display frame, up to 120 times a second, for as long as any agent works; on a laptop that
+/// was the sidebar's steady cost to the battery. Here the arc is a `CAShapeLayer` with one additive,
+/// endlessly repeating rotation, which the render server interpolates on its own: the app does no
+/// work per frame.
 ///
-/// A list recycles a row's cell: the view leaves its window and comes back with its state kept and
-/// its animation possibly dropped, which would leave a still arc. So an arc that appears a second
-/// time is replaced by a new one, which seeds from the clock and starts its own turn. Replacing it
-/// rather than rewinding it: a value set back and set forward again in one update never animates
-/// from where it was set back to.
-private struct SpinnerArc: View {
+/// The render server still draws every frame while the arc turns, and keeps the display at its
+/// full refresh rate, so the arc turns only while it can be seen: in a window that is on screen
+/// and not covered, in no hidden view.
+///
+/// The turn is seeded from `StatusMark.spinnerRotation(at:)` and lasts one `spinDuration`, so it
+/// stays in step with that clock: a row that comes back, or a second row that starts later, shows
+/// the phase every other arc shows. The seed is taken when the arc goes on screen, not when SwiftUI
+/// updates it (a hover or a selection does), so a surface change never moves it off the clock.
+/// A list recycles a row's cell, taking the view out of its window and putting it back; it seeds
+/// again on the way back, so a dropped animation never leaves a still arc.
+private struct SpinnerArc: NSViewRepresentable {
     let size: CGFloat
     let color: Color
-    // `@State` is a macro in the macOS 26 SDK and its SwiftUIMacros plugin ships only with Xcode,
-    // which the pinned toolchain does not need; this is the storage the macro would generate.
-    var _generation = State(initialValue: 0)
-    var _appeared = State(initialValue: false)
-    private var generation: Int {
-        get { _generation.wrappedValue }
-        nonmutating set { _generation.wrappedValue = newValue }
-    }
-    private var appeared: Bool {
-        get { _appeared.wrappedValue }
-        nonmutating set { _appeared.wrappedValue = newValue }
+
+    func makeNSView(context: Context) -> StatusMarkSpinnerView {
+        StatusMarkSpinnerView(size: size, color: NSColor(color))
     }
 
-    var body: some View {
-        TurningArc(size: size, color: color)
-            .id(generation)
-            .onAppear {
-                if appeared { generation += 1 }
-                appeared = true
-            }
+    func updateNSView(_ view: StatusMarkSpinnerView, context: Context) {
+        #if DEBUG
+        StatusMark.arcEvaluations += 1
+        #endif
+        view.update(size: size, color: NSColor(color))
     }
 }
 
-private struct TurningArc: View {
-    let size: CGFloat
-    let color: Color
-    var _start = State(initialValue: StatusMark.spinnerRotation(at: StatusMark.now()))
-    var _turning = State(initialValue: false)
-    private var start: Double { _start.wrappedValue }
-    private var turning: Bool {
-        get { _turning.wrappedValue }
-        nonmutating set { _turning.wrappedValue = newValue }
+/// The arc's view: one shape layer, spun by one Core Animation animation while it is in a window.
+final class StatusMarkSpinnerView: NSView {
+    static let spinKey = "spin"
+    private let arc = CAShapeLayer()
+    private var size: CGFloat
+    private var color: NSColor
+
+    init(size: CGFloat, color: NSColor) {
+        self.size = size
+        self.color = color
+        super.init(frame: NSRect(x: 0, y: 0, width: size, height: size))
+        wantsLayer = true
+        arc.fillColor = nil
+        arc.lineCap = .round
+        layer?.addSublayer(arc)
+        shapeArc()
     }
 
-    var body: some View {
-        #if DEBUG
-        let _ = StatusMark.arcEvaluations += 1
-        #endif
-        Circle().trim(from: 0, to: 0.15).stroke(color, style: StrokeStyle(lineWidth: size * 0.15, lineCap: .round))
-            .rotationEffect(.degrees(start + (turning ? 360 : 0)))
-            .onAppear {
-                withAnimation(.linear(duration: StatusMark.spinDuration).repeatForever(autoreverses: false)) {
-                    turning = true
-                }
-            }
+    /// Never decoded: SwiftUI makes it. A decoded one draws a still arc at the default size.
+    required init?(coder: NSCoder) {
+        size = 10
+        color = .secondaryLabelColor
+        super.init(coder: coder)
+        wantsLayer = true
+        arc.fillColor = nil
+        arc.lineCap = .round
+        layer?.addSublayer(arc)
+        shapeArc()
     }
+
+    override var intrinsicContentSize: NSSize { NSSize(width: size, height: size) }
+
+    func update(size: CGFloat, color: NSColor) {
+        guard size != self.size || color != self.color else { return }
+        self.size = size
+        self.color = color
+        invalidateIntrinsicContentSize()
+        shapeArc()
+    }
+
+    override func layout() {
+        super.layout()
+        shapeArc()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        shapeArc()
+    }
+
+    /// The window whose occlusion this view follows.
+    private weak var watched: NSWindow?
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if let watched { NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: watched) }
+        watched = newWindow
+        if let newWindow {
+            NotificationCenter.default.addObserver(self, selector: #selector(occlusionChanged),
+                                                   name: NSWindow.didChangeOcclusionStateNotification, object: newWindow)
+        }
+    }
+
+    /// Seeds again on the way back into a window: a recycled cell's view keeps no animation.
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if isSeen { spin() } else { stop() }
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        stop()
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        resume()
+    }
+
+    @objc private func occlusionChanged() {
+        resume()
+    }
+
+    /// In a window that is on screen and not covered, and in no hidden view.
+    var isSeen: Bool {
+        guard let window, !isHiddenOrHasHiddenAncestor else { return false }
+        return Self.windowIsSeen(window)
+    }
+
+    /// Whether any of `window` can be seen. A hidden app's and a minimised window's cannot.
+    static var windowIsSeen: (NSWindow) -> Bool = { $0.occlusionState.contains(.visible) }
+
+    /// Turns from the clock's phase when it can be seen and is not turning; stops when it cannot.
+    private func resume() {
+        if !isSeen { stop() } else if turn == nil { spin() }
+    }
+
+    private func stop() {
+        arc.removeAnimation(forKey: Self.spinKey)
+    }
+
+    /// The arc as SwiftUI drew it: 15 % of a circle as wide as the mark, from three o'clock
+    /// clockwise, its stroke 15 % of the mark, centred on the circle.
+    private func shapeArc() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        // Bounds and position, not frame: the layer is rotated, and a rotated layer's frame is
+        // not where it is drawn.
+        arc.bounds = CGRect(origin: .zero, size: bounds.size)
+        arc.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        let path = CGMutablePath()
+        path.addArc(center: CGPoint(x: bounds.width / 2, y: bounds.height / 2), radius: size / 2,
+                    startAngle: 0, endAngle: -0.15 * 2 * .pi, clockwise: true)
+        arc.path = path
+        arc.lineWidth = size * 0.15
+        effectiveAppearance.performAsCurrentDrawingAppearance { arc.strokeColor = color.cgColor }
+        CATransaction.commit()
+    }
+
+    /// Puts the arc at the clock's phase now, and starts it turning clockwise from there, once
+    /// every `spinDuration`. Negative angles turn clockwise: the layer's y axis points up.
+    func spin(mediaTime: CFTimeInterval = CACurrentMediaTime()) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        arc.removeAnimation(forKey: Self.spinKey)
+        arc.setValue(-StatusMark.spinnerRotation(at: StatusMark.now()) * .pi / 180, forKeyPath: "transform.rotation.z")
+        let turn = CABasicAnimation(keyPath: "transform.rotation.z")
+        turn.byValue = -2 * Double.pi
+        turn.isAdditive = true
+        turn.duration = StatusMark.spinDuration
+        turn.repeatCount = .infinity
+        turn.beginTime = arc.convertTime(mediaTime, from: nil)
+        turn.isRemovedOnCompletion = false
+        arc.add(turn, forKey: Self.spinKey)
+        CATransaction.commit()
+    }
+
+    /// Where the arc is shown at `mediaTime`, in degrees clockwise from where it was drawn: its
+    /// seed plus the turn's progress. For tests, which cannot read the render server's frames.
+    func shownRotation(atMediaTime mediaTime: CFTimeInterval) -> Double? {
+        guard let turn = arc.animation(forKey: Self.spinKey) as? CABasicAnimation else { return nil }
+        let seed = -((arc.value(forKeyPath: "transform.rotation.z") as? Double) ?? 0) * 180 / .pi
+        let elapsed = arc.convertTime(mediaTime, from: nil) - turn.beginTime
+        let progress = (elapsed / turn.duration).truncatingRemainder(dividingBy: 1)
+        return (seed + progress * 360).truncatingRemainder(dividingBy: 360)
+    }
+
+    /// The running turn, for tests.
+    var turn: CABasicAnimation? { arc.animation(forKey: Self.spinKey) as? CABasicAnimation }
 }
 
 #if DEBUG
 extension StatusMark {
-    /// How many times a spinning arc's `body` has run, which a test reads to show that the turn is
-    /// SwiftUI's to interpolate rather than a body re-run per frame. Debug builds only.
+    /// How many times SwiftUI has updated a spinning arc's view, which a test reads to show that the
+    /// turn is Core Animation's, not an update per frame. Debug builds only.
     @MainActor static var arcEvaluations = 0
 
     /// The time an arc seeds its phase from, when a test drives the host's animation clock by hand
