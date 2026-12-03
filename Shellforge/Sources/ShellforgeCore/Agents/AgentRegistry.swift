@@ -100,6 +100,13 @@ public struct AgentRegistry: Sendable {
                 let agent = try JSONDecoder().decode(AgentDefinition.self, from: Data(contentsOf: file))
                 // `shell` is the plain terminal, no agent: a file claiming it is left out.
                 guard agent.id != "shell" else { continue }
+                // Remove, Restore Default and save find an agent's file by its id, so a file named
+                // otherwise — `extra.json` holding `"id": "claude"` — would replace an agent and
+                // could not be removed from Settings.
+                guard Self.isValidId(agent.id), file.deletingPathExtension().lastPathComponent == agent.id else {
+                    loaded.problems.append(Problem(file: file.lastPathComponent, reason: "its id \(agent.id) is not its file name"))
+                    continue
+                }
                 place(agent, as: .own)
             } catch {
                 loaded.problems.append(Problem(file: file.lastPathComponent, reason: String(describing: error)))

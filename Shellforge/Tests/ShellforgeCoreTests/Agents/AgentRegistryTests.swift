@@ -296,6 +296,19 @@ import Testing
         #expect(try registry.load().overridden.isEmpty)
     }
 
+    /// A file whose name isn't its id would replace that agent with no way to remove it in Settings.
+    @Test func aFileNamedOtherThanItsIdIsLeftOutAndSaid() throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try JSONEncoder().encode(AgentDefinition(id: "claude", name: "Not Claude", command: "example-tool"))
+            .write(to: folder.appendingPathComponent("extra.json"))
+        try JSONEncoder().encode(AgentDefinition(id: "../up", name: "Up", command: "up")).write(to: folder.appendingPathComponent("up.json"))
+        let loaded = try registry.load()
+        #expect(loaded.agents.first { $0.id == "claude" }?.name == AgentPresets.claude.name)
+        #expect(!loaded.overridden.contains("claude"))
+        #expect(!loaded.agents.contains { $0.id == "../up" })
+        #expect(Set(loaded.problems.map(\.file)) == ["extra.json", "up.json"])
+    }
+
     @Test func aFileClaimingShellIsLeftOut() throws {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try JSONEncoder().encode(AgentDefinition(id: "shell", name: "S", command: "s")).write(to: folder.appendingPathComponent("shell.json"))
