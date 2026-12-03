@@ -81,11 +81,12 @@ public final class DaemonLink: ObservableObject {
     }
 
     /// Reads `reports()` and sends it when it differs from the last list the daemon took. One send
-    /// is in flight at a time; a change made meanwhile goes when it returns.
+    /// is in flight at a time; a change made meanwhile goes when it returns. A title spinner's next
+    /// frame alone is no change (`SessionReport.sameForHelper`).
     public func reportsMayHaveChanged() {
         guard let client, client !== refused, !sending else { return }
         let current = reports()
-        guard current != lastSent else { return }
+        guard !SessionReport.sameForHelper(lastSent, current) else { return }
         sending = true
         Task {
             do {
