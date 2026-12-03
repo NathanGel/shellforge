@@ -374,7 +374,7 @@ async def test_tick_tallies_a_claude_conversation_and_its_subagents(stack, tmp_p
     assert svc.registry.get(sid).tokens == TokenTally(150, 98, 10)
 
 
-async def test_the_last_claude_tabs_conversation_is_not_kept_once_it_closes(stack, tmp_path):
+async def test_the_last_claude_tabs_conversation_is_not_kept_once_it_closes(stack, claude_projects):
     """With no transcript left the read returned early, before pruning: the last conversation's
     replies stayed in memory for as long as no Claude tab opened again."""
     svc, it, files, r, w = stack
@@ -382,8 +382,7 @@ async def test_the_last_claude_tabs_conversation_is_not_kept_once_it_closes(stac
     sid = it.windows[wid]["sessions"][0]
     await it.user_runs(sid, "claude", job_pid=121, title="Claude")
     await svc.tick()
-    transcript = tmp_path / "projects" / "c2.jsonl"
-    transcript.parent.mkdir(parents=True)
+    transcript = claude_projects / "c2.jsonl"
     transcript.write_text(json.dumps({"type": "assistant", "message": {"id": "m1", "model": "claude-opus-5", "usage": {
         "input_tokens": 2, "output_tokens": 7}}}) + "\n")
     await svc.hook_router.handle_hook("/statusline", {"session_id": "c2", "cwd": "/wt", "transcript_path": str(transcript),
