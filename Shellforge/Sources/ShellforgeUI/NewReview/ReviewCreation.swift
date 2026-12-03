@@ -87,7 +87,9 @@ extension CreationModel where Kind == ReviewCreation {
     func pick(_ mr: MergeRequest) {
         objectWillChange.send()
         if let fork = mr.forkHead {
-            kind.pickRefusal = "This pull request’s branch is in a fork (\(fork)). Shellforge reviews branches on origin."
+            kind.pickRefusal = mr.host == .gitHub
+                ? "This pull request’s branch is in a fork (\(fork)). Shellforge reviews branches on origin."
+                : "This merge request’s branch is in a fork (\(fork)). Shellforge reviews branches on origin."
             return
         }
         kind.pickRefusal = nil

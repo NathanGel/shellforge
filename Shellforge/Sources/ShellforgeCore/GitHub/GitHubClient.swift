@@ -40,6 +40,10 @@ public struct GitHubClient: Sendable {
     /// GitHub's search API does not return a pull request's branch, so the newest open ones are
     /// read and filtered here, by title, branch or author. Typing a number fetches that one.
     public func pullRequests(repo: String, search: String) async throws -> [MergeRequest] {
+        // The repository comes from `.git/config`, which whoever made the clone wrote. Checked
+        // before it goes into a path that carries the token, so `..`, `?` or `#` cannot point the
+        // request at another API endpoint.
+        guard Self.isRepositoryPath(repo) else { throw GitHubError.repoNotFound(repo) }
         let base = "/repos/\(repo)/pulls"
         let text = search.trimmingCharacters(in: .whitespacesAndNewlines)
         if let number = Self.number(text) {
@@ -54,6 +58,19 @@ public struct GitHubClient: Sendable {
             [pull.title, pull.sourceBranch, pull.author ?? ""].contains { $0.range(of: text, options: .caseInsensitive) != nil }
         }
         return Array(matching.prefix(Self.shownLimit))
+    }
+
+    /// `owner/name`, each made of the letters, digits, `-`, `_` and `.` GitHub allows, and neither
+    /// `.` nor `..`.
+    static func isRepositoryPath(_ repo: String) -> Bool {
+        let parts = repo.split(separator: "/", omittingEmptySubsequences: false)
+        return parts.count == 2 && parts.allSatisfy { part in
+            part != "." && part != ".." && !part.isEmpty && part.unicodeScalars.allSatisfy(allowedInName)
+        }
+    }
+
+    private static func allowedInName(_ c: Unicode.Scalar) -> Bool {
+        ("a"..."z").contains(c) || ("A"..."Z").contains(c) || ("0"..."9").contains(c) || c == "-" || c == "_" || c == "."
     }
 
     /// `87`, `#87`, or GitLab's `!87` from habit.

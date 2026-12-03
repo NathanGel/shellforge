@@ -58,6 +58,9 @@ public struct GitLabClient: Sendable {
     }
 
     public func mergeRequests(project: String, search: String) async throws -> [MergeRequest] {
+        // `encodedProject` keeps `.` as it is, so a project of `..` would be a dot segment in a URL
+        // that carries the token.
+        guard Self.isProjectPath(project) else { throw GitLabError.projectNotFound(project) }
         let base = "/api/v4/projects/" + Self.encodedProject(project) + "/merge_requests"
         let text = search.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -79,6 +82,11 @@ public struct GitLabClient: Sendable {
         }
         return try await get([Lenient<MergeRequestPayload>].self, path: base, query: query, notFound: .projectNotFound(project))
             .compactMap { $0.value?.mergeRequest }
+    }
+
+    /// A namespaced path with no empty, `.` or `..` part.
+    static func isProjectPath(_ project: String) -> Bool {
+        project.split(separator: "/", omittingEmptySubsequences: false).allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
     }
 
     static func iid(_ text: String) -> Int? {
@@ -110,9 +118,15 @@ private struct MergeRequestPayload: Decodable {
     struct Author: Decodable { var name: String? }
     var iid: Int, title: String, sourceBranch: String, targetBranch: String, webUrl: String
     var author: Author?, state: String?, draft: Bool?
+    /// Different when the source branch is in a fork; the source is null once that fork is deleted.
+    var sourceProjectId: Int?, targetProjectId: Int?
 
+    /// A fork's branch can share its name with one on origin, which a review would then check out
+    /// in its place, so a fork is told apart by project rather than by branch.
     var mergeRequest: MergeRequest {
-        MergeRequest(iid: iid, title: title, sourceBranch: sourceBranch, targetBranch: targetBranch,
-                     author: author?.name, state: state ?? "opened", draft: draft ?? false, url: webUrl)
+        let fork = targetProjectId != nil && sourceProjectId != targetProjectId
+        return MergeRequest(iid: iid, title: title, sourceBranch: sourceBranch, targetBranch: targetBranch,
+                            author: author?.name, state: state ?? "opened", draft: draft ?? false, url: webUrl,
+                            forkHead: fork ? "project \(sourceProjectId.map(String.init) ?? "deleted"):\(sourceBranch)" : nil)
     }
 }

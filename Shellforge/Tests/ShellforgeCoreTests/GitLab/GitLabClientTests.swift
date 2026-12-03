@@ -120,6 +120,28 @@ import Foundation
         await #expect(throws: CancellationError.self) { _ = try await search.value }
     }
 
+    /// A fork's merge request can use a branch name origin also has; the project ids tell them apart.
+    @Test func aMergeRequestFromAForkSaysSo() async throws {
+        var fork = mr, own = mr, deleted = mr
+        fork["source_project_id"] = 77; fork["target_project_id"] = 12; fork["source_branch"] = "main"
+        own["source_project_id"] = 12; own["target_project_id"] = 12
+        deleted["source_project_id"] = NSNull(); deleted["target_project_id"] = 12
+        let body = try JSONSerialization.data(withJSONObject: [fork, own, deleted])
+        let found = try await makeClient { _ in (200, body) }.client.mergeRequests(project: "web/acme-web", search: "")
+        #expect(found.map(\.forkHead) == ["project 77:main", nil, "project deleted:feat-gift-card"])
+        #expect(found.first?.lane == "Fork")
+    }
+
+    @Test func aProjectPathWithADotSegmentIsRefusedBeforeAnyRequest() async {
+        for project in ["..", ".", "web/..", "web//acme", ""] {
+            let (client, stub) = makeClient { _ in (200, Data("[]".utf8)) }
+            await #expect(throws: GitLabError.projectNotFound(project), "\(project)") {
+                _ = try await client.mergeRequests(project: project, search: "")
+            }
+            #expect(stub.lastRequest == nil, "\(project)")
+        }
+    }
+
     @Test func testConnectionReturnsTheUsername() async throws {
         let (client, stub) = makeClient { _ in (200, try! JSONSerialization.data(withJSONObject: ["username": "sam.rivera"])) }
         #expect(try await client.testConnection() == "sam.rivera")

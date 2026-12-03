@@ -126,6 +126,17 @@ import Foundation
         #expect(stub.requests.map { $0.value(forHTTPHeaderField: "Authorization") } == ["Bearer ghp_tok", nil])
     }
 
+    /// A remote URL can decode to `owner/../user?x`: the token must not reach another endpoint.
+    @Test func aRepositoryPathThatLeavesItsSegmentsIsRefusedBeforeAnyRequest() async {
+        for repo in ["x/../user", "../user", "x/..", "octocat/hello?x=1", "octocat/hello#x", "octocat/hello/pulls",
+                     "octocat", "octocat/", "octo cat/hello", "octocat/héllo"] {
+            let (client, stub) = makeClient { _ in (200, Data("[]".utf8)) }
+            await #expect(throws: GitHubError.repoNotFound(repo), "\(repo)") { _ = try await client.pullRequests(repo: repo, search: "") }
+            #expect(stub.lastRequest == nil, "\(repo)")
+        }
+        #expect(GitHubClient.isRepositoryPath("octo-cat/hello_world.js"))
+    }
+
     @Test func refsKnowTheirHost() {
         #expect(MergeRequestRef(iid: 87, title: "t", url: "https://github.com/octocat/hello/pull/87").reference == "#87")
         #expect(MergeRequestRef(iid: 4, title: "t", url: "https://git.example.net/web/acme-web/-/merge_requests/4").reference == "!4")

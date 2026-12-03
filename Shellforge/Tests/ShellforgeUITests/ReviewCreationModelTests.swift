@@ -84,6 +84,16 @@ import ShellforgeDesign
         #expect(m.pickRefusal == nil && m.draft.mr == nil)
     }
 
+    @Test func pickingAForksMergeRequestIsRefusedAsAMergeRequest() {
+        let m = model()
+        let fork = MergeRequest(iid: 6, title: "Fix typo", sourceBranch: "main", targetBranch: "main", author: "Sam Rivera",
+                                state: "opened", draft: false, url: "https://git.example.net/web/acme-web/-/merge_requests/6",
+                                forkHead: "project 77:main")
+        m.pick(fork)
+        #expect(m.pickRefusal == "This merge request’s branch is in a fork (project 77:main). Shellforge reviews branches on origin.")
+        #expect(m.draft.mr == nil)
+    }
+
     @Test func resultsLandAndClearTheError() async {
         let m = model(search: { _ in [self.mr] })
         await m.search(text: "")
