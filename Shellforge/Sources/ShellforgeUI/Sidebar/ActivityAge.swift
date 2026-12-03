@@ -23,7 +23,9 @@ enum ActivityAge {
     }
 }
 
-/// The age, redrawn each minute; nothing when there is no report.
+/// The age, redrawn each minute; nothing when there is no report. On the minute every row shares
+/// (`.everyMinute`), not one anchored to each row's report: a sidebar of many tasks wakes once a
+/// minute, not once per task. A row's minute can show up to a minute late.
 struct ActivityAgeLabel: View {
     let since: Date?
     /// A test's pinned clock (the README's renders), else the wall clock.
@@ -31,7 +33,7 @@ struct ActivityAgeLabel: View {
 
     var body: some View {
         if let since {
-            TimelineView(.periodic(from: since, by: 60)) { context in
+            TimelineView(.everyMinute) { context in
                 AgeText(text: ActivityAge.text(since: since, now: clock?.now ?? context.date))
             }
             .help(Self.help(since))

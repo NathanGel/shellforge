@@ -56,6 +56,12 @@ struct TunnelRowView: View {
 
     /// The line under an up tunnel: its uptime, then its traffic once sampled; "In a tab" while a
     /// tab holds it. Nothing for any other state.
+    /// Whether `detail` changes with the clock: only an up tunnel's uptime does. A stopped,
+    /// failed or tab-held row draws its line once, with no timer.
+    static func detailTicks(_ row: TunnelRowItem) -> Bool {
+        row.heldBy != .tab && row.state == .up && !row.missing
+    }
+
     static func detail(_ row: TunnelRowItem, now: Date) -> String? {
         if row.heldBy == .tab { return "In a tab" }
         guard row.state == .up, !row.missing else { return nil }
@@ -187,11 +193,15 @@ struct TunnelRowContent<Trailing: View>: View {
                 RowCaption(caption, warns: captionWarns).lineLimit(captionWarns ? 2 : 1).padding(.leading, captionInset)
             }
             if let row, !compact {
-                // Re-drawn each minute, for the uptime.
-                TimelineView(.everyMinute) { context in
-                    if let detail = TunnelRowView.detail(row, now: context.date) {
-                        RowCaption(detail).lineLimit(1).padding(.leading, captionInset)
+                if TunnelRowView.detailTicks(row) {
+                    // Re-drawn each minute, for the uptime.
+                    TimelineView(.everyMinute) { context in
+                        if let detail = TunnelRowView.detail(row, now: context.date) {
+                            RowCaption(detail).lineLimit(1).padding(.leading, captionInset)
+                        }
                     }
+                } else if let detail = TunnelRowView.detail(row, now: Date()) {
+                    RowCaption(detail).lineLimit(1).padding(.leading, captionInset)
                 }
             }
         }

@@ -248,6 +248,20 @@ import Testing
         #expect(TunnelRowView.portsHelp(upRow(since: 0)) == "Held by db: ssh db in a tab warns it cannot bind 5432, and still connects.")
     }
 
+    /// Only an up tunnel's line changes with the clock, so only its row keeps a minute timer.
+    @Test func onlyAnUpTunnelsLineTicks() {
+        #expect(TunnelRowView.detailTicks(upRow(since: 0)))
+        #expect(!TunnelRowView.detailTicks(upRow(since: 0, heldBy: .tab)))
+        for state in [TunnelState.stopped, .connecting, .failed] {
+            var row = upRow(since: 0)
+            row.state = state
+            #expect(!TunnelRowView.detailTicks(row), "\(state)")
+        }
+        var missing = upRow(since: 0)
+        missing.missing = true
+        #expect(!TunnelRowView.detailTicks(missing))
+    }
+
     @Test func theRowOffersTheTabWhenSshNeedsInput() {
         var row = upRow(since: 0)
         row.state = .failed
