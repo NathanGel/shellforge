@@ -15,10 +15,37 @@ public enum AgentIdentity {
     }
 
     /// Case doesn't matter: a macOS framework Python (Homebrew's, pipx's) runs as `…/Python`.
-    private static func isInterpreter(_ name: String) -> Bool {
+    /// `python3.12` and `python.3` count too: `python`, an optional `3`, a dot and digits. Read by
+    /// hand, not by a regular expression: the helper's reports ask this every second.
+    static func isInterpreter(_ name: String) -> Bool {
         let name = name.lowercased()
-        return interpreters.contains(name) || name.range(of: #"^python3?\.\d+$"#, options: .regularExpression) != nil
+        if interpreters.contains(name) { return true }
+        guard name.hasPrefix("python") else { return false }
+        var rest = name.dropFirst("python".count)
+        if rest.first == "3" { rest = rest.dropFirst() }
+        guard rest.first == "." else { return false }
+        let digits = rest.dropFirst()
+        return !digits.isEmpty && digits.allSatisfy { $0.isASCII && $0.isNumber }
     }
+
+    /// Each agent command's `programName`, parsed once: every untagged tab's report asks about
+    /// every preset's and custom agent's command each second. Keyed by the command itself, so an
+    /// agent edited in Settings is read afresh. Few distinct commands exist; the bound is a guard.
+    private static let agentPrograms = Locked<[String: String?]>([:])
+
+    /// `command`'s program name, kept in `agentPrograms`.
+    static func agentProgram(_ command: String) -> String? {
+        if let known = agentPrograms.withLock({ $0[command] }) { return known }
+        let program = programName(command)
+        agentPrograms.withLock { cache in
+            if cache.count >= 256 { cache.removeAll() }
+            cache[command] = .some(program)
+        }
+        return program
+    }
+
+    /// Whether `command`'s program name is kept, for tests.
+    static func hasParsed(_ command: String) -> Bool { agentPrograms.withLock { $0[command] != nil } }
 
     /// Nil and empty count as a shell, and a leading `-` (a login shell) is ignored.
     public static func isShell(_ commandLine: String?) -> Bool {
@@ -74,7 +101,7 @@ public enum AgentIdentity {
     public static func customAgent(taskAgent: String?, commandLine: String?, agents: [AgentDefinition]) -> String? {
         if let taskAgent {
             guard !AgentPresets.isBuiltIn(taskAgent), let agent = agents.first(where: { $0.id == taskAgent }),
-                  let program = programName(agent.command) else { return nil }
+                  let program = agentProgram(agent.command) else { return nil }
             switch foreground(commandLine, agentProgram: program) {
             case .agent, .runner: return taskAgent
             case .shell, .other: return nil
@@ -82,7 +109,7 @@ public enum AgentIdentity {
         }
         if isShell(commandLine) { return nil }
         guard let commandLine, let program = programName(commandLine), !isInterpreter(program) else { return nil }
-        let commandName = { (a: AgentDefinition) in programName(a.command) }
+        let commandName = { (a: AgentDefinition) in agentProgram(a.command) }
         if AgentPresets.all.contains(where: { commandName($0) == program }) { return nil }
         let matches = agents.filter { !AgentPresets.isBuiltIn($0.id) && commandName($0) == program }
         return matches.count == 1 ? matches[0].id : nil

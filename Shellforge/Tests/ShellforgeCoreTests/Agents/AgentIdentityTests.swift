@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import ShellforgeCore
 
@@ -92,5 +93,25 @@ import Testing
         #expect(AgentIdentity.foreground("node /opt/homebrew/bin/gemini", agentProgram: "gemini") == .agent)
         #expect(AgentIdentity.foreground("vim notes.md", agentProgram: "aider") == .other)
         #expect(AgentIdentity.foreground("python3 /x/other.py", agentProgram: "aider") == .other)
+    }
+
+    /// The versioned Pythons, read without a regular expression, and nothing that only looks like one.
+    @Test func aVersionedPythonIsAnInterpreter() {
+        for name in ["python3.12", "Python3.9", "python.3", "python", "Python", "node", "ruby"] {
+            #expect(AgentIdentity.isInterpreter(name), "\(name)")
+        }
+        for name in ["python3.", "python33.1", "python3.12a", "pythonic", "python3x12", "py3.12", "python3.١٢", ""] {
+            #expect(!AgentIdentity.isInterpreter(name), "\(name)")
+        }
+    }
+
+    /// Every agent's command is parsed once, not on each report: an untagged tab's report compares
+    /// its program with every preset's and custom agent's each second.
+    @Test func anAgentsCommandIsParsedOnce() {
+        let command = "/opt/agents/tool-\(UUID().uuidString) --flag"
+        #expect(!AgentIdentity.hasParsed(command))
+        #expect(AgentIdentity.customAgent(taskAgent: nil, commandLine: "vim notes.md", agents: [agent("t", command)]) == nil)
+        #expect(AgentIdentity.hasParsed(command))
+        #expect(AgentIdentity.agentProgram(command) == AgentIdentity.programName(command))
     }
 }
