@@ -120,6 +120,8 @@ import Testing
         let text = try String(contentsOfFile: config, encoding: .utf8)
         try (text + "[filter \"a=b\"]\n\tclean = touch '\(marker)'; cat\n").write(toFile: config, atomically: true, encoding: .utf8)
         try "*.txt filter=a=b\n".write(toFile: repo.path + "/.gitattributes", atomically: true, encoding: .utf8)
+        // A tracked file rewritten at its size: status cleans it to compare, whatever the clock says.
+        try "two\n".write(toFile: repo.path + "/a.txt", atomically: true, encoding: .utf8)
         // The fixture is live: the driver's name switched off with `-c` leaves it running.
         _ = try repo.git("-c", "filter.a=b.clean=", "status", "--porcelain")
         #expect(FileManager.default.fileExists(atPath: marker), "-c can't switch this driver off")
