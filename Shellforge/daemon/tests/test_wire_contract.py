@@ -152,8 +152,9 @@ async def emitted(make_service, monkeypatch) -> dict[str, str]:
 
         mark = app.mark()
         await svc.hook_router.handle_hook("/statusline", {"rate_limits": {
-            "five_hour": {"used_percentage": 23.4, "resets_at": 1_790_000_000},
-            "seven_day": {"used_percentage": 61, "resets_at": 1_790_400_000},
+            # Resets within each window's length of the clock (1000): a further one is no reset.
+            "five_hour": {"used_percentage": 23.4, "resets_at": 15_400},
+            "seven_day": {"used_percentage": 61, "resets_at": 433_000},
             "spend_limit": {"used_percentage": 5}}})
         events[protocol.USAGE_CHANGED] = await app.event(protocol.USAGE_CHANGED, mark)
 

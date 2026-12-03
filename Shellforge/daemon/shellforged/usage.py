@@ -6,6 +6,11 @@ from typing import Any
 from .models import USAGE_VENDORS, Usage, UsageWindow
 
 FIVE_HOUR_MINS, WEEK_MINS = 300, 10080
+# The furthest past a report each window's reset can be: the window's own length, and a day's slack
+# for a skewed clock. A reset further out than its window is long is no window's reset: the merge
+# below would otherwise keep that window over every real report until the far-off date.
+_DAY = 86400
+RESET_HORIZONS = {"five_hour": FIVE_HOUR_MINS * 60 + _DAY, "seven_day": WEEK_MINS * 60 + _DAY, "spend": 32 * _DAY}
 # How far `updatedAt` may advance before an otherwise unchanged `Usage` is news again. The
 # footer greys a number whose age passes a threshold, so its idea of the age has to keep up
 # with the daemon's -- but not at the rate a status line ticks.
@@ -40,14 +45,23 @@ def merged(stored: Usage | None, reported: Usage) -> Usage:
     """`reported` merged window by window into `stored`. Every open Claude session reports the
     account's limits as of its own last API call, and an idle one keeps repeating them, so the
     latest report is not the latest news."""
-    if stored is None:
-        return reported
     now = reported.updated_at
-    return replace(reported,
-                   five_hour=_newer_window(stored.five_hour, reported.five_hour, now),
-                   seven_day=_newer_window(stored.seven_day, reported.seven_day, now),
-                   spend=_newer_window(stored.spend, reported.spend, now),
-                   plan=reported.plan if reported.plan is not None else stored.plan)
+
+    def newer(name: str) -> UsageWindow | None:
+        horizon = RESET_HORIZONS[name]
+        window = _bounded(getattr(reported, name), now, horizon)
+        return window if stored is None else _newer_window(_bounded(getattr(stored, name), now, horizon), window, now)
+
+    plan = reported.plan if reported.plan is not None or stored is None else stored.plan
+    return replace(reported, five_hour=newer("five_hour"), seven_day=newer("seven_day"), spend=newer("spend"), plan=plan)
+
+
+def _bounded(window: UsageWindow | None, now: int, horizon: int) -> UsageWindow | None:
+    """`window`, without a reset time more than `horizon` seconds past `now`: such a reset tells
+    no age, so the window is taken as one without any, which the next report replaces."""
+    if window is not None and window.resets_at is not None and window.resets_at > now + horizon:
+        return replace(window, resets_at=None)
+    return window
 
 
 def _newer_window(stored: UsageWindow | None, reported: UsageWindow | None, now: int) -> UsageWindow | None:
@@ -95,12 +109,16 @@ def whole_count(value: Any) -> int | None:
 
 
 def _window(d: Any, percent_key: str) -> UsageWindow | None:
-    """One rate-limit window: a used percentage (a float) and `resets_at` (epoch seconds). Anything
-    that is not a number is not a window."""
+    """One rate-limit window: a used percentage (a float), held to 0-100, and `resets_at` (epoch
+    seconds) from zero to MAX_WHOLE_COUNT. Anything that is not a number is not a window, and a
+    reset out of that range is none: a finite 1e30 would reach the wire as a 31-digit int, which
+    the app's `Int` cannot decode, and every snapshot after it would carry the same."""
     if not isinstance(d, dict) or (used := finite_number(d.get(percent_key))) is None:
         return None
     resets = finite_number(d.get("resets_at"))
-    return UsageWindow(round(used), int(resets) if resets is not None else None)
+    if resets is not None and not 0 <= resets <= MAX_WHOLE_COUNT:
+        resets = None
+    return UsageWindow(max(0, min(100, round(used))), int(resets) if resets is not None else None)
 
 
 def parse_claude_rate_limits(rl: Any, updated_at: int) -> Usage:

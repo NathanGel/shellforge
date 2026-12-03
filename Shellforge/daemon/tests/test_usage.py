@@ -1,6 +1,8 @@
+import json
+
 import pytest
 from shellforged.models import Usage, UsageWindow
-from shellforged.usage import UsageStore, parse_codex_rate_limits, whole_count
+from shellforged.usage import UsageStore, merged, parse_claude_rate_limits, parse_codex_rate_limits, whole_count
 
 
 def test_store_reports_change_and_snapshot():
@@ -135,3 +137,32 @@ def test_parse_codex_rejects_non_finite_numbers(bad):
 ])
 def test_a_whole_count_is_a_finite_non_negative_number(value, expected):
     assert whole_count(value) == expected
+
+
+# A status line is another process's JSON: a number Swift's `Int` cannot hold, or a reset years
+# away, must never be stored, or every snapshot after it disconnects the app or pins the window.
+
+def test_a_claude_window_holds_its_percentage_to_0_100_and_drops_an_impossible_reset():
+    u = parse_claude_rate_limits({"five_hour": {"used_percentage": 1e30, "resets_at": 1e30},
+                                  "seven_day": {"used_percentage": -5, "resets_at": -1}}, updated_at=1000)
+    assert u.five_hour == UsageWindow(100, None)
+    assert u.seven_day == UsageWindow(0, None)
+    assert json.loads(json.dumps(u.to_json()))["fiveHour"] == {"usedPercent": 100, "resetsAt": None}
+
+
+def test_a_reset_further_off_than_its_window_never_pins_the_window():
+    now = 1_800_000_000
+    store = UsageStore()
+    store.set("claude", Usage(UsageWindow(100, now + 10 * 365 * 86400), None, None, None, now))
+    assert store.snapshot()["claude"]["fiveHour"] == {"usedPercent": 100, "resetsAt": None}
+    # A real report on the current window replaces it at once.
+    assert store.set("claude", Usage(UsageWindow(12, now + 3600), None, None, None, now + 5)) is True
+    assert store.snapshot()["claude"]["fiveHour"] == {"usedPercent": 12, "resetsAt": now + 3600}
+
+
+def test_a_stored_far_off_reset_is_dropped_when_the_next_report_comes():
+    # Stored before this check, or by a clock that has since moved back.
+    now = 1_800_000_000
+    stored = Usage(None, UsageWindow(99, now + 400 * 86400), None, None, now)
+    merged_usage = merged(stored, Usage(None, UsageWindow(20, now + 86400), None, None, now + 1))
+    assert merged_usage.seven_day == UsageWindow(20, now + 86400)
