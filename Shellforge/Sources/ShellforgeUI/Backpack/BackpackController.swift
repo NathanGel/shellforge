@@ -344,8 +344,11 @@ public final class BackpackController: ObservableObject {
     }
 
     /// Launch: put sleep back if a crash left it off, then read setup, so the header's menu knows.
+    /// The recovery runs on the mode's thread without blocking the main one: putting sleep back
+    /// runs `sudo pmset`.
     public func launch() async {
-        recoverAtLaunch()
+        let mode = self.mode, othersRunning = self.othersRunning
+        await worker.run { mode.recoverAtLaunch(othersRunning: othersRunning) }
         // Lid sleep could not be put back: say so, and keep trying as a running mode would.
         if mode.settings.engaged {
             toast(Self.restoreFailed)

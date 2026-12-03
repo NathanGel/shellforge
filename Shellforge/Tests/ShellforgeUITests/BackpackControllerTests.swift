@@ -519,6 +519,30 @@ import Testing
         #expect(backpack.setup.isComplete)
     }
 
+    /// Putting sleep back at launch runs `sudo pmset`: the main thread goes on while it does.
+    @Test func launchRecoveryLeavesTheMainThreadFree() async {
+        let fake = FakeBackpack()
+        fake.settings.engaged = true
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let released = Locked<Bool?>(nil)
+        // Held until the main actor releases it; a main thread blocked on the call never can, and
+        // the wait gives up instead of hanging the run.
+        fake.lid.onSet = { _ in
+            entered.signal()
+            let answer = release.wait(timeout: .now() + 30)
+            released.withLock { $0 = answer == .success }
+        }
+        let backpack = controller(fake)
+        let launched = Task { await backpack.launch() }
+        await BackgroundWork.run { entered.wait() }
+        release.signal()
+        await launched.value
+        fake.lid.onSet = { _ in }
+        #expect(released.withLock { $0 } == true)
+        #expect(fake.lid.calls.first == false)
+        backpack.shutdown()
+    }
+
     @Test func launchRecoveryClearsALeftoverMarker() {
         let fake = FakeBackpack()
         fake.settings.engaged = true
