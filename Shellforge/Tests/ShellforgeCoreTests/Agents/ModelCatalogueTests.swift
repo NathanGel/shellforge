@@ -36,6 +36,28 @@ import Testing
         #expect(models.map(\.id) == ["gpt-5.7"])
     }
 
+    /// New Task asks on every open and every agent switch: a list is read again only once a file
+    /// it came from changed, or a new one appeared.
+    @Test func aPresetsListIsKeptUntilItsFilesChange() throws {
+        let home = try home()
+        let catalogue = ModelCatalogue(home: home, launcher: launcher(bin: home.appendingPathComponent("bin")))
+        try FileManager.default.createDirectory(at: home.appendingPathComponent(".codex"), withIntermediateDirectories: true)
+        let config = home.appendingPathComponent(".codex/config.toml")
+        try "model = \"gpt-5.7\"\n".write(to: config, atomically: true, encoding: .utf8)
+        #expect(try catalogue.models(for: AgentPresets.codex).map(\.id) == ["gpt-5.7"])
+        #expect(try catalogue.models(for: AgentPresets.codex).map(\.id) == ["gpt-5.7"])
+        #expect(catalogue.fileReads == 1)
+        // Atomically written: a new file, with a new inode and size.
+        try "model = \"gpt-5.8-mini\"\n".write(to: config, atomically: true, encoding: .utf8)
+        #expect(try catalogue.models(for: AgentPresets.codex).map(\.id) == ["gpt-5.8-mini"])
+        #expect(catalogue.fileReads == 2)
+        // Claude's catalogue directory appearing is a change too.
+        #expect(try catalogue.models(for: AgentPresets.claude).map(\.id) == ["opus", "sonnet", "fable", "haiku"])
+        try FileManager.default.createDirectory(at: home.appendingPathComponent(".claude/cache/model-catalog"), withIntermediateDirectories: true)
+        _ = try catalogue.models(for: AgentPresets.claude)
+        #expect(catalogue.fileReads == 4)
+    }
+
     @Test func piIsListedByItsCLI() throws {
         let home = try home(), bin = home.appendingPathComponent("bin")
         try script("pi", in: bin, """
