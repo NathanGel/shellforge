@@ -12,6 +12,8 @@ import Foundation
 enum CodexHookConfig {
     static let events = ["SessionStart", "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop", "PermissionRequest"]
     static let begin = "# >>> shellforge hooks >>>", end = "# <<< shellforge hooks <<<"
+    /// How a command hook starts its post.
+    static let curl = #"/usr/bin/curl -q -s --noproxy "*""#
 
     /// The canonical driver tables, with markers for humans reading the file.
     static func block(hookURL: String) -> String {
@@ -30,7 +32,10 @@ enum CodexHookConfig {
                 block += "input = { session_id = \"${session_id}\", cwd = \"${cwd}\", hook_event_name = \"${hook_event_name}\", model = \"${model}\", turn_id = \"${turn_id}\", stop_hook_active = \"${stop_hook_active}\", last_assistant_message = \"${last_assistant_message}\" }\n"
                 block += "timeout = 5\n\n"
             } else {
-                block += "type = \"command\"\ncommand = 'curl -s -m 2 -X POST -H \"Content-Type: application/json\" -H \"X-Shellforge-Hook: 1\" -H \"X-Shellforge-iTerm-Session: $ITERM_SESSION_ID\" -H \"Expect:\" --data-binary @- \(hookURL)/hook/codex'\ntimeout = 5\nasync = true\n\n"
+                // /usr/bin/curl, not whichever is first on PATH; -q first: no ~/.curlrc; --noproxy:
+                // the payload goes to 127.0.0.1, never through a proxy the agent's environment names.
+                // `"*"`, as a TOML literal string cannot hold a single quote.
+                block += "type = \"command\"\ncommand = '\(Self.curl) -m 2 -X POST -H \"Content-Type: application/json\" -H \"X-Shellforge-Hook: 1\" -H \"X-Shellforge-iTerm-Session: $ITERM_SESSION_ID\" -H \"Expect:\" --data-binary @- \(hookURL)/hook/codex'\ntimeout = 5\nasync = true\n\n"
             }
         }
         return block + end
@@ -157,7 +162,8 @@ private extension TOMLStatements.Table {
         guard fields["type"] == "command", let command = fields["command"] else { return false }
         // Both the explicit ownership header and our endpoint are required. A mention of
         // Shellforge in an unrelated command or comment is not permission to delete that hook.
-        return command.hasPrefix("curl ")
+        // `curl ` is how an install before /usr/bin/curl wrote it: still ours, for Repair to replace.
+        return (command.hasPrefix("curl ") || command.hasPrefix("/usr/bin/curl "))
             && command.range(of: #"X-Shellforge-Hook: 1"#, options: .regularExpression) != nil
             && command.range(of: #"http://(?:127\.0\.0\.1|localhost):[0-9]+/hook/codex(?:['"\s]|$)"#, options: .regularExpression) != nil
     }

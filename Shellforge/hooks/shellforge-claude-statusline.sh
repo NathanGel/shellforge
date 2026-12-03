@@ -29,8 +29,10 @@ SUPPORT="${SHELLFORGE_SUPPORT:-$INSTALLED}"
 PORT=""
 [ -f "$SUPPORT/hook-port" ] && { PORT="$(<"$SUPPORT/hook-port")" 2>/dev/null; }
 # Only a port, 1-65535 in digits, goes into the URL: a zsh pattern, so the check forks nothing.
+# /usr/bin/curl, not whichever is first on PATH; -q first: ignore ~/.curlrc; --noproxy '*': the
+# payload goes to 127.0.0.1, never through a proxy the agent's environment names.
 if [[ $PORT == <1-65535> ]]; then
-  { printf '%s' "$INPUT" | curl -s -m 0.3 -X POST -H 'Content-Type: application/json' -H 'X-Shellforge-Hook: 1' -H 'Expect:' --data-binary @- "http://127.0.0.1:$PORT/statusline"; } >/dev/null 2>&1 &
+  { printf '%s' "$INPUT" | /usr/bin/curl -q -s --noproxy '*' -m 0.3 -X POST -H 'Content-Type: application/json' -H 'X-Shellforge-Hook: 1' -H 'Expect:' --data-binary @- "http://127.0.0.1:$PORT/statusline"; } >/dev/null 2>&1 &
 fi
 ORIG_FILE="$INSTALLED/statusline-original.cmd"
 if [ -f "$ORIG_FILE" ]; then

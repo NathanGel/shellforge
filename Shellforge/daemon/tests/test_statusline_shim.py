@@ -185,3 +185,33 @@ def test_a_release_terminal_runs_the_original_a_dev_build_recorded(home, daemon,
     terminal (no SHELLFORGE_SUPPORT) still shows it."""
     (support_of(home) / "statusline-original.cmd").write_text("cat >/dev/null; printf 'mine'")
     assert run_shim(home).stdout == "mine"
+
+
+PROXY = "http://127.0.0.1:9"
+PROXY_ENV = {"http_proxy": PROXY, "HTTP_PROXY": PROXY, "all_proxy": PROXY, "ALL_PROXY": PROXY}
+
+
+def test_proxy_variables_and_curlrc_are_ignored(home, daemon):
+    # The payload carries the session's paths and usage: it goes to 127.0.0.1 only.
+    (home / ".curlrc").write_text(f'proxy = "{PROXY}"\n')
+    run_shim(home, extra_env=PROXY_ENV)
+    assert forwarded(daemon)[0][2] == PAYLOAD
+
+
+def test_a_curl_first_on_path_is_not_the_one_run(home, daemon, tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "curl").write_text(f"#!/bin/sh\ntouch '{tmp_path}/path-curl-ran'\n")
+    (bin_dir / "curl").chmod(0o755)
+    run_shim(home, extra_env={"PATH": f"{bin_dir}:/usr/bin:/bin"})
+    assert forwarded(daemon)[0][2] == PAYLOAD
+    assert not (tmp_path / "path-curl-ran").exists()
+
+
+def test_a_large_payload_reaches_the_daemon_and_the_original_whole(home, daemon):
+    # Read in chunks, not a byte at a time: every byte, and every trailing newline, still arrives.
+    payload = {**PAYLOAD, "padding": "x" * 200_000}
+    (support_of(home) / "statusline-original.cmd").write_text("cat > \"$HOME/original-input.json\"")
+    run_shim(home, payload=payload)
+    assert (home / "original-input.json").read_text() == json.dumps(payload)
+    assert forwarded(daemon)[0][2] == payload

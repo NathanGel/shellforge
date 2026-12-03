@@ -61,6 +61,29 @@ import Testing
         #expect(GrokHooksFile.postCommand(port: port).contains("$ITERM_SESSION_ID"))
     }
 
+    /// The payload carries prompts and paths: it goes to 127.0.0.1 only, through the system's curl,
+    /// whatever `~/.curlrc`, a proxy variable or the agent's PATH say.
+    @Test func commandRunsSystemCurlWithoutCurlrcOrProxy() {
+        let command = GrokHooksFile.postCommand(port: port)
+        #expect(command.hasPrefix("/usr/bin/curl -q "))
+        #expect(command.contains(" --noproxy '*' "))
+    }
+
+    /// An install made before the command named /usr/bin/curl is still Shellforge's, and Repair
+    /// brings it up to date.
+    @Test func anInstallWithPlainCurlIsOutdatedAndRepairs() throws {
+        let home = try tempHome(); defer { try? FileManager.default.removeItem(at: home) }
+        let url = GrokHooksFile.url(home: home)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let old = String(decoding: GrokHooksFile.contents(port: port), as: UTF8.self)
+            .replacingOccurrences(of: "/usr/bin/curl -q -s --noproxy '*' ", with: "curl -s ")
+        #expect(!old.contains("/usr/bin/curl"))
+        try Data(old.utf8).write(to: url)
+        #expect(GrokHooksFile.state(home: home, port: port) == .outdated)
+        try GrokHooks(home: home, port: port, shimPath: shim).install()
+        #expect(GrokHooksFile.state(home: home, port: port) == .current)
+    }
+
     @Test func anotherPortIsOutdatedAndRepairs() throws {
         let home = try tempHome(); defer { try? FileManager.default.removeItem(at: home) }
         try GrokHooks(home: home, port: 50000, shimPath: shim).install()

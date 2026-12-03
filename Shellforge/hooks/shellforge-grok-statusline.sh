@@ -25,8 +25,14 @@ SUPPORT="${SHELLFORGE_SUPPORT:-$INSTALLED}"
 PORT=""
 [ -f "$SUPPORT/hook-port" ] && { PORT="$(<"$SUPPORT/hook-port")" 2>/dev/null; }
 # Only a port, 1-65535 in digits, goes into the URL: a zsh pattern, so the check forks nothing.
+# The session id goes into a header: anything but a plain id (a CR/LF could add a header) is sent as
+# empty, as shellforge-status does.
+SID="${ITERM_SESSION_ID-}"
+[[ $SID =~ '^[A-Za-z0-9:._-]{0,128}$' ]] || SID=""
+# /usr/bin/curl, not whichever is first on PATH; -q first: ignore ~/.curlrc; --noproxy '*': the
+# payload goes to 127.0.0.1, never through a proxy the agent's environment names.
 if [[ $PORT == <1-65535> ]]; then
-  { printf '%s' "$INPUT" | curl -s -m 0.3 -X POST -H 'Content-Type: application/json' -H 'X-Shellforge-Hook: 1' -H "X-Shellforge-iTerm-Session: ${ITERM_SESSION_ID-}" -H 'Expect:' --data-binary @- "http://127.0.0.1:$PORT/statusline/grok"; } >/dev/null 2>&1 &
+  { printf '%s' "$INPUT" | /usr/bin/curl -q -s --noproxy '*' -m 0.3 -X POST -H 'Content-Type: application/json' -H 'X-Shellforge-Hook: 1' -H "X-Shellforge-iTerm-Session: $SID" -H 'Expect:' --data-binary @- "http://127.0.0.1:$PORT/statusline/grok"; } >/dev/null 2>&1 &
 fi
 ORIG_FILE="$INSTALLED/grok-statusline-original.cmd"
 if [ -f "$ORIG_FILE" ]; then

@@ -18,9 +18,11 @@ enum GrokHooksFile {
 
     /// Prints nothing and always exits 0: Grok reads a `Stop` hook's stdout as a stop decision and
     /// exit 2 as "keep working". `$ITERM_SESSION_ID` stays unbraced — Grok will not run a hook that
-    /// names an unset `${VAR}`, and outside iTerm2 it is unset.
+    /// names an unset `${VAR}`, and outside iTerm2 it is unset. `/usr/bin/curl`, not whichever is
+    /// first on PATH; `-q` first: no `~/.curlrc`; `--noproxy '*'`: the payload goes to 127.0.0.1,
+    /// never through a proxy the agent's environment names.
     static func postCommand(port: Int) -> String {
-        "curl -s -m 2 -X POST -H 'Content-Type: application/json' -H 'X-Shellforge-Hook: 1' "
+        "/usr/bin/curl -q -s --noproxy '*' -m 2 -X POST -H 'Content-Type: application/json' -H 'X-Shellforge-Hook: 1' "
             + "-H \"X-Shellforge-iTerm-Session: $ITERM_SESSION_ID\" -H 'Expect:' --data-binary @- "
             + "http://127.0.0.1:\(port)/hook/grok >/dev/null 2>&1; exit 0"
     }

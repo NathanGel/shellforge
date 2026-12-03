@@ -126,3 +126,26 @@ def test_shim_posts_to_the_folder_the_app_set_and_runs_the_installed_apps_origin
     result = run_shim(home, extra_env={"SHELLFORGE_SUPPORT": str(dev)})
     assert (result.returncode, result.stdout) == (0, "mine")
     assert wait_for(daemon)[0][0] == "/statusline/grok"
+
+
+def test_shim_ignores_proxy_variables_and_curlrc(home, daemon):
+    proxy = "http://127.0.0.1:9"
+    (home / ".curlrc").write_text(f'proxy = "{proxy}"\n')
+    run_shim(home, extra_env={"http_proxy": proxy, "HTTP_PROXY": proxy, "all_proxy": proxy, "ALL_PROXY": proxy})
+    assert wait_for(daemon)[0][2]["session_id"] == "g-1"
+
+
+def test_shim_runs_usr_bin_curl_not_the_first_on_path(home, daemon, tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "curl").write_text(f"#!/bin/sh\ntouch '{tmp_path}/path-curl-ran'\n")
+    (bin_dir / "curl").chmod(0o755)
+    run_shim(home, extra_env={"PATH": f"{bin_dir}:/usr/bin:/bin"})
+    assert wait_for(daemon)
+    assert not (tmp_path / "path-curl-ran").exists()
+
+
+def test_a_session_id_with_a_line_break_cannot_add_a_header(home, daemon):
+    run_shim(home, extra_env={"ITERM_SESSION_ID": "a\r\nX-Evil: 1"})
+    _, headers, _ = wait_for(daemon)[0]
+    assert "X-Evil" not in headers and headers.get("X-Shellforge-iTerm-Session", "") == ""

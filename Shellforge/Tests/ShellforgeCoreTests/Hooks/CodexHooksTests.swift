@@ -34,6 +34,35 @@ import Testing
         #expect(twice.contains("emdash.py"))
     }
 
+    /// The payload carries prompts and paths: every command hook posts through the system's curl,
+    /// to 127.0.0.1 only, whatever `~/.curlrc`, a proxy variable or the agent's PATH say.
+    @Test func everyCommandHookRunsSystemCurlWithoutCurlrcOrProxy() {
+        let block = CodexHookConfig.block(hookURL: "http://127.0.0.1:47831")
+        let commands = block.split(separator: "\n").filter { $0.hasPrefix("command = ") }
+        #expect(commands.count == CodexHookConfig.events.count - 1)
+        for command in commands {
+            #expect(command.hasPrefix(#"command = '/usr/bin/curl -q -s --noproxy "*" "#))
+        }
+    }
+
+    /// An install made before the commands named /usr/bin/curl is still Shellforge's: out of date,
+    /// and Repair replaces it, leaving one block.
+    @Test func anInstallWithPlainCurlIsOutdatedAndRepairs() throws {
+        let home = try temporaryHome(); defer { try? FileManager.default.removeItem(at: home) }
+        let url = home.appendingPathComponent(CodexHooks.configPath)
+        let old = "model = \"gpt-5.6\"\n\n" + CodexHookConfig.block(hookURL: "http://127.0.0.1:47831")
+            .replacingOccurrences(of: CodexHookConfig.curl, with: "curl -s") + "\n"
+        #expect(!old.contains("/usr/bin/curl"))
+        try old.write(to: url, atomically: true, encoding: .utf8)
+        let hooks = CodexHooks(home: home, port: 47831)
+        #expect(hooks.probe().state == .outdated)
+        try hooks.install()
+        #expect(hooks.probe().state == .current)
+        let text = try String(contentsOf: url, encoding: .utf8)
+        #expect(text.components(separatedBy: "/hook/codex").count == CodexHookConfig.events.count)
+        #expect(!text.contains("'curl -s"))
+    }
+
     @Test func codexRepairFindsMovedHooksAndPreservesApprovalRecords() throws {
         let moved = """
         [[hooks.SessionStart]]
