@@ -88,6 +88,8 @@ public final class DaemonClient: Sendable {
         case writeFailed
     }
     public var ending: Ending? { state.withLock { $0.ending } }
+    /// The connection's descriptor, -1 when there is none: a test reads its flags.
+    var descriptor: Int32 { state.withLock { $0.fd } }
 
     public init(socketPath: String, requestTimeout: TimeInterval = 15, livenessTimeout: TimeInterval = 3) {
         self.socketPath = socketPath
@@ -108,6 +110,9 @@ public final class DaemonClient: Sendable {
         let address = try UnixSocketAddress(path: socketPath)
         let s = socket(AF_UNIX, SOCK_STREAM, 0)
         guard s >= 0 else { throw DaemonError(code: .socket, message: String(cString: strerror(errno))) }
+        // Not inherited by what this app runs: a child holding the helper connection could read the
+        // app's replies and write requests as the app, whose pid the helper trusts.
+        ChildProcess.closeOnExec(s)
         // Without this, writing to a daemon that has gone away raises SIGPIPE, whose default
         // disposition kills the whole app. With it, `writeAll` simply sees EPIPE and reports it.
         var noSigPipe: Int32 = 1

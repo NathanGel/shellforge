@@ -86,6 +86,15 @@ final class DaemonClientTests {
         #expect(try await client.markSeen(sessions: ["A", "B"]) == 1)
     }
 
+    /// What the app runs does not inherit the helper connection, whose requests the helper takes as
+    /// the app's.
+    @Test func theConnectionIsClosedOnExec() async throws {
+        try client.connect()
+        #expect(server.waitForClient(timeout: 2))
+        let flags = fcntl(client.descriptor, F_GETFD)
+        #expect(flags >= 0 && flags & FD_CLOEXEC != 0)
+    }
+
     /// A tunnel is started with the app's login environment: the daemon has none of its own.
     @Test func startingATunnelSendsItsAliasAndTheEnvironment() async throws {
         server.handler = { req in
