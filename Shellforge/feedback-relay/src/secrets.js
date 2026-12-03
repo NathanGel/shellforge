@@ -2,12 +2,20 @@
 // linear-time. The JWT check is a hand-written pass, because the equivalent
 // regex is quadratic on input like "eyJ-eyJ-eyJ-...".
 export const SECRET_PATTERNS = [
-  /\b(ghp|gho|ghu|ghs)_[A-Za-z0-9]{30,}/,
+  /\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}/,
   /\bgithub_pat_[A-Za-z0-9_]{20,}/,
-  /\bAKIA[0-9A-Z]{16}\b/,
+  /\b(AKIA|ASIA)[0-9A-Z]{16}\b/,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
   /\bxox[abp]-[A-Za-z0-9-]{10,}/,
   /(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}/,
+  // xAI (Grok), GitLab, Google (Gemini) and Atlassian (Jira) keys: agents and tunnels Shellforge sets up use them.
+  /\bxai-[A-Za-z0-9]{20,}/,
+  /\bglpat-[A-Za-z0-9_.-]{20,}/,
+  /\bAIza[0-9A-Za-z_-]{35}/,
+  /\bATATT[A-Za-z0-9_=-]{20,}/,
+  // A password in a URL: scheme://user:password@host. Anchored on "://", so each scan stops at
+  // the next "/", "@" or whitespace.
+  /:\/\/[^\s/:@]+:[^\s/@]+@/,
 ];
 
 // Same matches as /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/.
