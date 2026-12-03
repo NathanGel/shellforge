@@ -318,16 +318,25 @@ final class iTermShellforgeHost: TerminalHost {
             .init(kCurrentSessionDidChange),
         ]
         for name in names {
-            observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
                 // Session-created fires before the session joins a tab: the window is read next turn,
                 // once for every notification of this one (titles change several times a second).
                 MainActor.assumeIsolated {
-                    self?.changes.signal()
+                    // A retitle in another window's tab leaves this window's sidebar as it is.
+                    if name != .PTYSessionPresentationNameDidChange || self?.holds(note.object) == true {
+                        self?.changes.signal()
+                    }
                     // A tab opened, closed or moved: the daemon hears it now, not on the next tick.
                     Self.reports.signal()
                 }
             })
         }
+    }
+
+    /// Whether `object`, a notification's session, is in one of this window's tabs.
+    private func holds(_ object: Any?) -> Bool {
+        guard let session = object as? PTYSession else { return true }
+        return windowController?.tab(for: session) != nil
     }
 
     private lazy var changes = ChangeCoalescer { [weak self] in

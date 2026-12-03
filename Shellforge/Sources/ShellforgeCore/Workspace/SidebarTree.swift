@@ -46,14 +46,21 @@ public struct SidebarTree: Equatable, Sendable {
         // Only a terminal whose project is drawn has a row; another's tabs are other tabs.
         let projectIds = Set(workspace.projects.map(\.id))
         let terminals = Set(workspace.terminals.filter { projectIds.contains($0.projectId) }.map(\.id))
+        // Grouped once, in window order, rather than filtered again for every task and terminal.
+        var tabsOfTask: [UUID: [TabSnapshot]] = [:]
+        var tabsOfTerminal: [UUID: [TabSnapshot]] = [:]
+        for tab in ordered {
+            if let task = tab.taskId { tabsOfTask[task, default: []].append(tab) }
+            // One owner per tab: a pane of a task moved in makes the tab the task's.
+            if let terminal = tab.terminalId, !(tab.taskId.map(known.contains) ?? false) {
+                tabsOfTerminal[terminal, default: []].append(tab)
+            }
+        }
         let projects = workspace.projects.map { project in
             ProjectNode(project: project, tasks: workspace.tasks(in: project.id).map { task in
-                TaskNode(task: task, tabs: ordered.filter { $0.taskId == task.id })
+                TaskNode(task: task, tabs: tabsOfTask[task.id] ?? [])
             }, terminals: workspace.terminals.filter { $0.projectId == project.id }.map { terminal in
-                // One owner per tab: a pane of a task moved in makes the tab the task's.
-                TerminalNode(terminal: terminal, tabs: ordered.filter { tab in
-                    tab.terminalId == terminal.id && !(tab.taskId.map(known.contains) ?? false)
-                })
+                TerminalNode(terminal: terminal, tabs: tabsOfTerminal[terminal.id] ?? [])
             }, children: workspace.children(in: project.id))
         }
         // A task or terminal tag wins over a panel tag: `unclaimed` is what neither owns.

@@ -607,8 +607,9 @@ public final class SidebarModel: ObservableObject {
         tree.panelTabs.filter { $0.panel == owner }
     }
 
-    private func rebuildTree(_ workspace: Workspace) {
-        let built = SidebarTree.build(workspace, tabs: host.tabs, isOwned: { self.owns($0, in: workspace) })
+    /// `tabs` is the window's tabs when the caller has just read them: each read walks every pane.
+    private func rebuildTree(_ workspace: Workspace, tabs: [TabSnapshot]? = nil) {
+        let built = SidebarTree.build(workspace, tabs: tabs ?? host.tabs, isOwned: { self.owns($0, in: workspace) })
         // Announced only when what is drawn differs; a title no row shows is kept quietly.
         if built != tree {
             if !built.drawsTheSame(as: tree, selectedTask: selectedTaskId) { objectWillChange.send() }
@@ -644,8 +645,11 @@ public final class SidebarModel: ObservableObject {
         // Assigned only when it differs: `@Published` announces every assignment, and every
         // announcement redraws the whole sidebar.
         let current = workspace ?? document.workspace
-        rebuildTree(current)
-        if host.selectedTabId != drawnTabId { drawnTabId = host.selectedTabId }
+        // Read once for the whole refresh: the real host walks every pane of the window per read.
+        let tabs = host.tabs
+        let selectedTabId = host.selectedTabId
+        rebuildTree(current, tabs: tabs)
+        if selectedTabId != drawnTabId { drawnTabId = selectedTabId }
         if current.dividers != drawnDividers { drawnDividers = current.dividers }
         let hasSSHTab = tree.panelTabs.contains { if case .ssh = $0.panel { true } else { false } }
         refreshSSHHosts(tree.projects.map(\.project), hasSSHTab: hasSSHTab)
@@ -654,9 +658,9 @@ public final class SidebarModel: ObservableObject {
         let present = Set(current.projects.map(\.id))
         for gone in Set(providers.keys).union(defaultBranches.keys).subtracting(present) { forgetCaches(of: gone) }
         // Follow iTerm2: whatever tab is selected decides the task shown.
-        let opened = host.selectedTabId != lastSelectedTab
-        lastSelectedTab = host.selectedTabId
-        if let selected = host.tabs.first(where: { $0.id == host.selectedTabId }) {
+        let opened = selectedTabId != lastSelectedTab
+        lastSelectedTab = selectedTabId
+        if let selected = tabs.first(where: { $0.id == selectedTabId }) {
             if let task = tree.task(owning: selected) {
                 if selectedTerminalId != nil { selectedTerminalId = nil }
                 shown(task.id, explicit: opened)

@@ -302,6 +302,16 @@ import Testing
         #expect(sidebar.selectedTaskId == second)
     }
 
+    /// A retitle refreshes the sidebar several times a second; each refresh walks the window's
+    /// tabs, pane by pane, once.
+    @Test func aRefreshReadsTheWindowsTabsOnce() async throws {
+        let (sidebar, host, _, second) = try await twoTasks()
+        host.tabReads = 0
+        host.onChange?()
+        #expect(host.tabReads == 1)
+        #expect(sidebar.tree.projects[0].tasks.first { $0.id == second }?.tabs.count == 1)
+    }
+
     @Test func aTaskWhoseLastTabClosedStaysAndReopensOnSelect() async throws {
         let (sidebar, host, first, _) = try await twoTasks()
         let tab = try #require(sidebar.tree.projects[0].tasks.first { $0.id == first }?.tabs.first)
