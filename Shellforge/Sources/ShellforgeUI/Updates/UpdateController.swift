@@ -118,7 +118,8 @@ public final class UpdateController {
 }
 
 extension UpdateController {
-    /// The real wiring: the running bundle's version, feed, build channel and signature, the
+    /// The real wiring: the running bundle's version, feed, build channel and (from the loaded
+    /// code, not the bundle on disk) signature, the
     /// updates folder in Caches, and `NSApp.terminate` — whose normal quit path saves state first.
     public static func live(prompter: Prompter, bundle: Bundle = .main) -> UpdateController {
         let bundleURL = bundle.bundleURL, identifier = bundle.bundleIdentifier ?? ""
@@ -132,7 +133,7 @@ extension UpdateController {
             makeSource: { try ReleaseFeed.source(for: feed) },
             checkReplaceable: { try UpdateInstaller.checkReplaceable(bundleURL) },
             stage: { image, version in
-                let requirement = try UpdateStager.designatedRequirement(of: bundleURL)
+                let requirement = try UpdateStager.runningRequirement()
                 return try UpdateStager(expectedIdentifier: identifier, requirement: requirement).stage(dmg: image, version: version, in: updates)
             },
             install: { staged in

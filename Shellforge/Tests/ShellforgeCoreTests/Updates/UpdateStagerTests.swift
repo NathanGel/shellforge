@@ -1,5 +1,6 @@
 // Ported from AiTerm (app/Tests/AiTermCoreTests/UpdateStagerTests.swift), GPLv3, Laurens D'Hondt.
 import Foundation
+import Security
 import Testing
 @testable import ShellforgeCore
 @testable import ShellforgeTestSupport
@@ -122,9 +123,70 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: staged.appendingPathComponent("Contents/leftover").path))
     }
 
-    @Test func readsAnAdHocRequirement() throws {
+    /// The image's app is a link to an app elsewhere on the disk, one that would pass every check:
+    /// what is staged must be the image's own bundle, never a pointer out of it.
+    @Test func rejectsAnAppThatIsALink() throws {
+        let dir = try workspace(); defer { try? FileManager.default.removeItem(at: dir) }
+        let elsewhere = try FakeAppBundle.make(in: dir.appendingPathComponent("elsewhere"))
+        try FileManager.default.createSymbolicLink(at: dir.appendingPathComponent("src/Shellforge.app"), withDestinationURL: elsewhere)
+        let dmg = dir.appendingPathComponent("Shellforge-0.3.0.dmg")
+        try FakeAppBundle.dmg(of: dir.appendingPathComponent("src"), to: dmg)
+        #expect(throws: UpdateError.unverified) { _ = try stager.stage(dmg: dmg, version: version, in: dir.appendingPathComponent("Updates")) }
+        try expectNothingLeft(in: dir)
+    }
+
+    /// A doctored image whose bundle links to a file of the user's: the update is refused, and the
+    /// file keeps its quarantine. Nothing is done to the bundle before its signature holds, and
+    /// nothing done to it reaches through a link.
+    @Test func aDoctoredImageNeverTouchesFilesOutsideIt() throws {
+        let dir = try workspace(); defer { try? FileManager.default.removeItem(at: dir) }
+        let outside = dir.appendingPathComponent("outside.txt")
+        try Data("a file of the user’s".utf8).write(to: outside)
+        try FakeAppBundle.quarantine(outside)
+        let app = try FakeAppBundle.make(in: dir.appendingPathComponent("src"))
+        try FileManager.default.createSymbolicLink(at: app.appendingPathComponent("Contents/escape"), withDestinationURL: outside)
+        let dmg = dir.appendingPathComponent("Shellforge-0.3.0.dmg")
+        try FakeAppBundle.dmg(of: dir.appendingPathComponent("src"), to: dmg)
+        #expect(throws: UpdateError.unverified) { _ = try stager.stage(dmg: dmg, version: version, in: dir.appendingPathComponent("Updates")) }
+        #expect(FakeAppBundle.isQuarantined(outside), "staging stripped the quarantine from a file outside the bundle")
+        try expectNothingLeft(in: dir)
+    }
+
+    /// A bundle whose links all stay inside it, as a framework's `Versions/Current` does, passes;
+    /// one leading out of it, or nowhere, does not.
+    @Test func linksMustStayInsideTheBundle() throws {
         let dir = try workspace(); defer { try? FileManager.default.removeItem(at: dir) }
         let app = try FakeAppBundle.make(in: dir.appendingPathComponent("src"))
-        #expect(try UpdateStager.designatedRequirement(of: app).hasPrefix(#"cdhash H""#))
+        let fm = FileManager.default
+        try fm.createSymbolicLink(atPath: app.appendingPathComponent("Contents/Current").path, withDestinationPath: "MacOS")
+        #expect(UpdateStager.linksStayInside(app))
+        try fm.createSymbolicLink(atPath: app.appendingPathComponent("Contents/Up").path, withDestinationPath: "../..")
+        #expect(!UpdateStager.linksStayInside(app))
+        try fm.removeItem(at: app.appendingPathComponent("Contents/Up"))
+        try fm.createSymbolicLink(atPath: app.appendingPathComponent("Contents/Nowhere").path, withDestinationPath: "missing")
+        #expect(!UpdateStager.linksStayInside(app))
+    }
+
+    /// What waits to be installed is this user's alone: `Updates/` and the staged version's folder
+    /// are 0700, even when `Updates/` was already there and open to others.
+    @Test func theStagingFoldersArePrivate() throws {
+        let dir = try workspace(); defer { try? FileManager.default.removeItem(at: dir) }
+        let updates = dir.appendingPathComponent("Updates")
+        try FileManager.default.createDirectory(at: updates, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        let staged = try stager.stage(dmg: try image(dir), version: version, in: updates)
+        func mode(_ url: URL) throws -> Int { (try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int) ?? -1 }
+        #expect(try mode(updates) == 0o700)
+        #expect(try mode(staged.deletingLastPathComponent()) == 0o700)
+    }
+
+    /// The requirement comes from the code that is running, and that code meets it.
+    @Test func readsTheRunningCodesRequirement() throws {
+        let requirement = try UpdateStager.runningRequirement()
+        #expect(!requirement.isEmpty)
+        var code: SecCode?
+        var compiled: SecRequirement?
+        #expect(SecCodeCopySelf([], &code) == errSecSuccess)
+        #expect(SecRequirementCreateWithString(requirement as CFString, [], &compiled) == errSecSuccess)
+        if let code, let compiled { #expect(SecCodeCheckValidity(code, [], compiled) == errSecSuccess) }
     }
 }
