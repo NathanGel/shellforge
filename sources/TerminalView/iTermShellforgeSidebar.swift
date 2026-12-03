@@ -634,6 +634,8 @@ extension iTermShellforgeSidebar {
                                  environment: { launcher.environment.variables })
     private static var tick: Timer?
     private static var rcCheck: Timer?
+    /// Set at iTermApplicationWillTerminate: neither timer is made again after it.
+    private static var quitting = false
     /// The login shell's rc files, as last seen: a change reads the environment again (PRD E9).
     /// The shell and `ZDOTDIR` come from the environment Shellforge uses, read off the main thread.
     nonisolated(unsafe) private static var rcFiles = RCFiles(home: FileManager.default.homeDirectoryForCurrentUser,
@@ -702,40 +704,45 @@ extension iTermShellforgeSidebar {
         // the Agent hooks sheet is opened.
         Task { await hooks.refresh() }
         // jobPid and commandLine change with no notification; the tick reads them, and only a
-        // changed list is sent. In the common modes, so it keeps firing while a menu is open or a
-        // window is dragged or resized.
-        let reportTick = Timer(timeInterval: 1, repeats: true) { _ in
-            MainActor.assumeIsolated {
-                link.reportsMayHaveChanged()
-                updateDockBadge()
-                refreshShownSidebars()
-            }
-        }
-        RunLoop.main.add(reportTick, forMode: .common)
-        tick = reportTick
+        // changed list is sent. Each second while a window can be seen, less often otherwise
+        // (`ReportCadence`).
+        scheduleReportTick()
         // A window uncovered, brought back from the Dock or the app brought forward: its badges and
-        // the Mac's readings are read now, not on the next tick.
+        // the Mac's readings are read now, not on the next tick, and the tick's pace follows.
         let shownMayHaveChanged: [Notification.Name] = [NSWindow.didChangeOcclusionStateNotification,
+                                                        NSWindow.didMiniaturizeNotification,
                                                         NSWindow.didDeminiaturizeNotification,
-                                                        NSApplication.didBecomeActiveNotification]
+                                                        NSApplication.didBecomeActiveNotification,
+                                                        NSApplication.didHideNotification,
+                                                        NSApplication.didUnhideNotification]
         for name in shownMayHaveChanged {
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { _ in
-                MainActor.assumeIsolated { refreshShownSidebars() }
+                MainActor.assumeIsolated {
+                    refreshShownSidebars()
+                    scheduleReportTick()
+                }
             }
         }
-        // Room for macOS to fire it with other wakeups: a job's change shows within 1.5 s.
-        tick?.tolerance = 0.5
         // A tool installed and put on PATH in an rc file is found without a relaunch. The first
         // check only looks; it reads the environment, so it runs off the main thread too.
         checkRCFiles()
         // A command that missed read the environment again: every sidebar's warning follows.
         launcher.onReload = { DispatchQueue.main.async { MainActor.assumeIsolated { environmentChanged() } } }
-        rcCheck = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in
-            MainActor.assumeIsolated { checkRCFiles() }
+        // Only while Shellforge is frontmost: a tool is run from it, so coming back to it checks
+        // at once, and a Shellforge in the background stats no rc files.
+        scheduleRCCheck()
+        for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { note in
+                MainActor.assumeIsolated {
+                    if note.name == NSApplication.didBecomeActiveNotification { checkRCFiles() }
+                    scheduleRCCheck()
+                }
+            }
         }
-        rcCheck?.tolerance = 5
         NotificationCenter.default.addObserver(forName: NSNotification.Name(iTermApplicationWillTerminate), object: nil, queue: .main) { _ in
             MainActor.assumeIsolated {
+                // A window or activation change during quit must not start them again.
+                quitting = true
                 tick?.invalidate()
                 rcCheck?.invalidate()
                 // Before anything else goes: the Mac must never be left unable to sleep.
@@ -744,6 +751,56 @@ extension iTermShellforgeSidebar {
                 link.shutdown()
             }
         }
+    }
+
+    /// The report tick at `ReportCadence`'s pace for whether a window can be seen now: made again
+    /// only when the pace changes. Sped up, the tabs are read at once, so a change made while
+    /// nobody looked is not left for the next tick. In the common modes, so it keeps firing while
+    /// a menu is open or a window is dragged or resized.
+    private static func scheduleReportTick() {
+        guard !quitting else { return }
+        let interval = ReportCadence.interval(appHidden: NSApp.isHidden, anyWindowShown: anyTerminalShown())
+        if let tick, tick.isValid, tick.timeInterval == interval { return }
+        let speedingUp = (tick?.timeInterval ?? .infinity) > interval
+        tick?.invalidate()
+        DLog("Shellforge: the report tick runs every \(interval) s")
+        let reportTick = Timer(timeInterval: interval, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                link.reportsMayHaveChanged()
+                updateDockBadge()
+                refreshShownSidebars()
+            }
+        }
+        reportTick.tolerance = ReportCadence.tolerance(for: interval)
+        RunLoop.main.add(reportTick, forMode: .common)
+        tick = reportTick
+        if speedingUp {
+            link.reportsMayHaveChanged()
+            updateDockBadge()
+        }
+    }
+
+    /// Whether any terminal window is on screen and not wholly covered or in the Dock.
+    private static func anyTerminalShown() -> Bool {
+        let terminals = (iTermController.sharedInstance()?.terminals() ?? []) as [PseudoTerminal]
+        return terminals.contains { terminal in
+            guard let window = terminal.window else { return false }
+            return window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)
+        }
+    }
+
+    /// The 30 s rc-file check while Shellforge is active; none while it is in the background.
+    private static func scheduleRCCheck() {
+        guard NSApp.isActive, !quitting else {
+            rcCheck?.invalidate()
+            rcCheck = nil
+            return
+        }
+        guard rcCheck?.isValid != true else { return }
+        rcCheck = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in
+            MainActor.assumeIsolated { checkRCFiles() }
+        }
+        rcCheck?.tolerance = 5
     }
 
     /// Each task's +n −m in every sidebar that can be seen — none for a window hidden, in the Dock or
