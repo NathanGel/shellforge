@@ -6,16 +6,13 @@ import Foundation
 /// rule or the index changes (`changesRules`), and now and then when a change falls outside the
 /// list, so a folder that appears after it was read (a first build) is learnt.
 public struct IgnoredPaths: Equatable, Sendable {
-    /// Paths relative to the repository's folder, folders without their trailing "/".
+    /// Paths relative to the repository's folder, folders without their trailing "/". Each folder
+    /// is one git says is ignored itself, and git never shows a file under an ignored folder, a
+    /// `!` rule for it included: everything under one is covered.
     public private(set) var entries: Set<String>
-    /// Whether an ignore rule negates (`!dist/keep`): git then lists `dist/` whole while a file it
-    /// would show can still appear in it, so only the listed paths themselves are covered, never
-    /// what is under a listed folder.
-    public private(set) var negates: Bool
 
-    public init(_ entries: Set<String> = [], negates: Bool = false) {
+    public init(_ entries: Set<String> = []) {
         self.entries = entries
-        self.negates = negates
     }
 
     /// Nothing ignored: a folder that is not a repository, or a listing that failed.
@@ -24,10 +21,10 @@ public struct IgnoredPaths: Equatable, Sendable {
     /// git's list for the repository at `path`: `--directory` names an ignored folder once rather
     /// than every file in it. It also names a folder that is not ignored but holds only ignored
     /// files (`logs/` for `logs/a.log` under `*.log`), so each folder is asked of `check-ignore`
-    /// and kept only when git says the folder itself is ignored. Then whether any rule git reads
-    /// negates: the `.gitignore` files git does not ignore, the repository's `info/exclude` and the
-    /// global excludes file. The reads are automatic ones, so the repository's fsmonitor and hooks
-    /// run nothing. Nothing when git fails.
+    /// and kept only when git says the folder itself is ignored: with `dist/*` and `!dist/keep`,
+    /// `dist/` is listed while `dist/keep` can still appear and be shown, and `dist` itself is not
+    /// ignored. The reads are automatic ones, so the repository's fsmonitor and hooks run nothing.
+    /// Nothing when git fails.
     public static func read(_ path: String, launcher: CommandLauncher) -> IgnoredPaths {
         let args = ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]
         guard let listed = git(args, in: path, launcher: launcher) else { return .none }
@@ -38,13 +35,13 @@ public struct IgnoredPaths: Equatable, Sendable {
             guard let ignored = ignoredFolders(folders, in: path, launcher: launcher) else { return .none }
             entries.formUnion(ignored)
         }
-        return IgnoredPaths(entries, negates: entries.isEmpty ? false : negates(path, launcher: launcher))
+        return IgnoredPaths(entries)
     }
 
     /// Of `folders` (each with its trailing "/"), those git ignores themselves, without the "/".
     /// nil when git fails. They go to `check-ignore` as arguments, behind `./` so none is read as
-    /// pathspec magic, in batches well under the argument limit; it echoes each ignored one as it
-    /// was given, and exits 1 when none is. A name git would quote in its answer (a control
+    /// pathspec magic and without the "/", in batches well under the argument limit; it echoes each
+    /// ignored one as it was given, and exits 1 when none is. A name git would quote in its answer (a control
     /// character, `"` or a backslash) is left out, so it counts as not ignored: the safe way, as its
     /// changes then still refresh the panels.
     private static func ignoredFolders(_ folders: [String], in path: String, launcher: CommandLauncher) -> Set<String>? {
@@ -59,13 +56,15 @@ public struct IgnoredPaths: Equatable, Sendable {
             let args = ["-c", "core.quotePath=false", "check-ignore", "--"] + batch
             guard let out = try? launcher.run("git", AutomaticGitRead.arguments(args, in: path), extra: ["LC_ALL": "C"], timeout: 30),
                   out.status == 0 || out.status == 1, !out.timedOut else { return false }
-            for line in out.stdout.split(separator: "\n") where line.hasPrefix("./") && line.hasSuffix("/") {
-                ignored.insert(String(line.dropFirst(2).dropLast()))
+            for line in out.stdout.split(separator: "\n") where line.hasPrefix("./") {
+                ignored.insert(String(line.dropFirst(2)))
             }
             return true
         }
         for folder in askable {
-            let argument = "./" + folder
+            // Without its "/": `dist/*` matches `dist/` (the `*` empty) but not the folder `dist`.
+            // git still sees a folder there, so `build/` matches.
+            let argument = "./" + folder.dropLast()
             if bytes + argument.utf8.count > Self.argumentBudget, !ask() { return nil }
             batch.append(argument)
             bytes += argument.utf8.count + 1
@@ -77,43 +76,15 @@ public struct IgnoredPaths: Equatable, Sendable {
     /// which the environment shares.
     static let argumentBudget = 128 * 1024
 
-    /// Whether a rule git reads for the repository starts with `!`. Unsure (git failed) is yes.
-    private static func negates(_ path: String, launcher: CommandLauncher) -> Bool {
-        let gitignores = ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", ":(glob)**/.gitignore"]
-        guard let listed = git(gitignores, in: path, launcher: launcher),
-              let exclude = git(["rev-parse", "--git-path", "info/exclude"], in: path, launcher: launcher) else { return true }
-        var sources = listed.split(separator: "\0").map { (path as NSString).appendingPathComponent(String($0)) }
-        let excludePath = exclude.trimmingCharacters(in: .newlines)
-        sources.append(excludePath.hasPrefix("/") ? excludePath : (path as NSString).appendingPathComponent(excludePath))
-        sources.append(globalExcludes(path, launcher: launcher))
-        return sources.contains { source in
-            guard let text = try? String(contentsOfFile: source, encoding: .utf8) else { return false }
-            return text.split(whereSeparator: \.isNewline).contains { $0.hasPrefix("!") }
-        }
-    }
-
-    /// `core.excludesFile`, else git's default: `$XDG_CONFIG_HOME/git/ignore` or `~/.config/git/ignore`.
-    private static func globalExcludes(_ path: String, launcher: CommandLauncher) -> String {
-        if let set = git(["config", "--path", "--get", "core.excludesFile"], in: path, launcher: launcher)?
-            .trimmingCharacters(in: .newlines), !set.isEmpty {
-            return set
-        }
-        let variables = launcher.environment.variables
-        if let xdg = variables["XDG_CONFIG_HOME"], !xdg.isEmpty { return xdg + "/git/ignore" }
-        return (variables["HOME"] ?? NSHomeDirectory()) + "/.config/git/ignore"
-    }
-
     private static func git(_ args: [String], in path: String, launcher: CommandLauncher) -> String? {
         guard let out = try? launcher.run("git", AutomaticGitRead.arguments(args, in: path), extra: ["LC_ALL": "C"], timeout: 30),
               out.status == 0, !out.timedOut else { return nil }
         return out.stdout
     }
 
-    /// Whether `relative` is an ignored path or lies under an ignored folder (only the path itself
-    /// while a rule negates).
+    /// Whether `relative` is an ignored path or lies under an ignored folder.
     public func covers(_ relative: String) -> Bool {
         guard !entries.isEmpty, !relative.isEmpty else { return false }
-        if negates { return entries.contains(relative) }
         var prefix = ""
         for part in relative.split(separator: "/") {
             prefix = prefix.isEmpty ? String(part) : prefix + "/" + part

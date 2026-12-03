@@ -39,28 +39,34 @@ import Testing
     }
 
     /// With `dist/*` and `!dist/keep`, git lists `dist/` whole while `dist/keep` is not there; once
-    /// it is, git shows it. So while a rule negates, only the listed paths themselves are covered.
+    /// it is, git shows it. `dist` itself is not ignored, so nothing under it is covered.
     @Test func aNegatedRuleKeepsItsFolderCounting() throws {
         let repo = try GitRepoFixture()
         try "dist/*\n!dist/keep\n".write(toFile: repo.path + "/.gitignore", atomically: true, encoding: .utf8)
         try FileManager.default.createDirectory(atPath: repo.path + "/dist", withIntermediateDirectories: true)
         try "x\n".write(toFile: repo.path + "/dist/other.js", atomically: true, encoding: .utf8)
         let rules = IgnoredPaths.read(repo.path, launcher: repo.launcher)
-        #expect(rules.negates)
         #expect(!rules.covers("dist/keep"))
+        #expect(rules.covers("dist/other.js"))
         try "x\n".write(toFile: repo.path + "/dist/keep", atomically: true, encoding: .utf8)
         #expect(try repo.git("status", "--porcelain", "--untracked-files=all").contains("dist/keep"), "git shows it")
     }
 
-    /// A negation in the repository's exclude file counts as well.
-    @Test func aNegationInInfoExcludeCounts() throws {
+    /// A `!` rule anywhere — the repository's own, or its exclude file's — leaves an ignored
+    /// folder ignored, everything under it included: git re-includes nothing under one.
+    @Test func aNegationElsewhereStillCoversIgnoredFolders() throws {
         let repo = try GitRepoFixture()
-        try "build/\n".write(toFile: repo.path + "/.gitignore", atomically: true, encoding: .utf8)
-        try FileManager.default.createDirectory(atPath: repo.path + "/build", withIntermediateDirectories: true)
-        try "x\n".write(toFile: repo.path + "/build/a.o", atomically: true, encoding: .utf8)
-        #expect(!IgnoredPaths.read(repo.path, launcher: repo.launcher).negates)
+        try "build/\n!/.claude/\n!build/keep.o\n".write(toFile: repo.path + "/.gitignore", atomically: true, encoding: .utf8)
+        try FileManager.default.createDirectory(atPath: repo.path + "/build/out", withIntermediateDirectories: true)
+        try "x\n".write(toFile: repo.path + "/build/out/a.o", atomically: true, encoding: .utf8)
         try "!keep.log\n".write(toFile: repo.path + "/.git/info/exclude", atomically: true, encoding: .utf8)
-        #expect(IgnoredPaths.read(repo.path, launcher: repo.launcher).negates)
+        let rules = IgnoredPaths.read(repo.path, launcher: repo.launcher)
+        #expect(rules.covers("build/out/a.o"))
+        #expect(rules.covers("build/out/new.o"), "a file written there later")
+        try "x\n".write(toFile: repo.path + "/build/keep.o", atomically: true, encoding: .utf8)
+        #expect(try !repo.git("status", "--porcelain", "--untracked-files=all").contains("build/keep.o"),
+                "git does not re-include a file under an ignored folder")
+        #expect(rules.covers("build/keep.o"))
     }
 
     /// git names an ignored folder once, with `--directory`, and ignored files one by one; what is
