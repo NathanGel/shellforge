@@ -29,15 +29,27 @@ def scratch_home(tmp_path_factory, monkeypatch):
 
 def test_parser_defaults(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
-    ns = parse_args(["run"])
+    ns = parse_args(["run", "--dev-any-caller"])
     assert ns.command == "run" and ns.hook_port == 47831
     assert ns.socket == str(tmp_path / "Library/Application Support/Shellforge/shellforged.sock")
     assert ns.idle_exit_seconds == IDLE_EXIT_SECONDS
-    assert parse_args(["run", "--idle-exit-seconds", "0"]).idle_exit_seconds == 0
+    assert parse_args(["run", "--dev-any-caller", "--idle-exit-seconds", "0"]).idle_exit_seconds == 0
     assert not ns.cookies_from_app
-    assert parse_args(["run", "--cookies-from-app"]).cookies_from_app
+    assert parse_args(["run", "--dev-any-caller", "--cookies-from-app"]).cookies_from_app
     ns = parse_args(["ctl", "iterm.status", '{"a":1}'])
     assert ns.method == "iterm.status" and json.loads(ns.params) == {"a": 1}
+
+
+def test_run_needs_the_apps_pid_unless_it_is_asked_for_any_caller(capsys):
+    """A helper with no app pid would answer every connection of this user as the app's: one the app
+    starts always names its pid, and one run by hand says so by name."""
+    with pytest.raises(SystemExit) as refused:
+        parse_args(["run"])
+    assert refused.value.code == 2
+    assert "--dev-any-caller" in capsys.readouterr().err
+    assert parse_args(["run", "--app-pid", "4242"]).app_pid == 4242
+    assert not parse_args(["run", "--app-pid", "4242"]).dev_any_caller
+    assert parse_args(["run", "--dev-any-caller"]).dev_any_caller
 
 
 def test_the_support_folder_comes_from_the_option_then_the_environment(tmp_path, monkeypatch):
@@ -45,21 +57,21 @@ def test_the_support_folder_comes_from_the_option_then_the_environment(tmp_path,
     the folder is the installed app's under HOME, as before."""
     monkeypatch.setenv("HOME", str(tmp_path))
     default = tmp_path / "Library/Application Support/Shellforge"
-    assert parse_args(["run"]).support_dir == default
+    assert parse_args(["run", "--dev-any-caller"]).support_dir == default
     option = tmp_path / "Application Support/example-dev"
-    ns = parse_args(["run", "--support-dir", str(option)])
+    ns = parse_args(["run", "--dev-any-caller", "--support-dir", str(option)])
     assert ns.support_dir == option and ns.socket == str(option / "shellforged.sock")
     assert ns.hook_port == 47831  # the app passes a dev build's port; the default is unchanged
-    assert parse_args(["run", "--support-dir", str(option), "--socket", "/tmp/x.sock"]).socket == "/tmp/x.sock"
+    assert parse_args(["run", "--dev-any-caller", "--support-dir", str(option), "--socket", "/tmp/x.sock"]).socket == "/tmp/x.sock"
     assert parse_args(["ctl", "sessions.list", "--support-dir", str(option)]).socket == str(option / "shellforged.sock")
     env_folder = tmp_path / "from-env"
     monkeypatch.setenv("SHELLFORGE_SUPPORT", str(env_folder))
-    assert parse_args(["run"]).socket == str(env_folder / "shellforged.sock")
-    assert parse_args(["run", "--support-dir", str(option)]).support_dir == option
+    assert parse_args(["run", "--dev-any-caller"]).socket == str(env_folder / "shellforged.sock")
+    assert parse_args(["run", "--dev-any-caller", "--support-dir", str(option)]).support_dir == option
     monkeypatch.setenv("SHELLFORGE_SUPPORT", "")
-    assert parse_args(["run"]).support_dir == default
+    assert parse_args(["run", "--dev-any-caller"]).support_dir == default
     monkeypatch.setenv("SHELLFORGE_SUPPORT", "~/x")  # absolute only, as the shims read it: never expanded
-    assert parse_args(["run"]).support_dir == Path("~/x")
+    assert parse_args(["run", "--dev-any-caller"]).support_dir == Path("~/x")
 
 
 async def test_the_helper_writes_its_files_in_the_support_folder_it_is_given(monkeypatch, tmp_path, sock_dir):
@@ -69,7 +81,8 @@ async def test_the_helper_writes_its_files_in_the_support_folder_it_is_given(mon
     home = tmp_path / "home"
     monkeypatch.setenv("HOME", str(home))
     support = tmp_path / "example-dev"
-    ns = parse_args(["run", "--support-dir", str(support), "--socket", os.path.join(sock_dir, "f.sock"), "--hook-port", "0"])
+    ns = parse_args(["run", "--dev-any-caller", "--support-dir", str(support), "--socket", os.path.join(sock_dir, "f.sock"),
+                     "--hook-port", "0"])
     daemon = asyncio.create_task(entry.run_daemon(ns))
     try:
         await wait_until(lambda: os.path.exists(support / "daemon.json"))
@@ -111,7 +124,7 @@ def test_run_exits_with_already_running_status_without_touching_iterm2(capsys, s
     srv_sock.listen(1)
     try:
         support = os.path.join(sock_dir, "support")
-        result = main(["run", "--support-dir", support, "--socket", sock_path, "--hook-port", "0"])
+        result = main(["run", "--dev-any-caller", "--support-dir", support, "--socket", sock_path, "--hook-port", "0"])
         assert not os.path.exists(os.path.join(support, "daemon.json"))
         # A status of its own, not the generic 1: it is what lets the supervisor tell
         # "another daemon owns the socket" (adopt it) from "the daemon crashed"
@@ -137,7 +150,7 @@ async def test_a_hook_port_in_use_leaves_the_helper_serving_and_is_taken_once_fr
     port = blocker.getsockname()[1]
     support = tmp_path / "support"
     sock = os.path.join(sock_dir, "p.sock")
-    ns = parse_args(["run", "--support-dir", str(support), "--socket", sock, "--hook-port", str(port), "--idle-exit-seconds", "0"])
+    ns = parse_args(["run", "--dev-any-caller", "--support-dir", str(support), "--socket", sock, "--hook-port", str(port), "--idle-exit-seconds", "0"])
     daemon = asyncio.create_task(entry.run_daemon(ns))
     try:
         await wait_until(lambda: os.path.exists(support / "daemon.json"))
@@ -251,7 +264,7 @@ async def test_run_daemon_quits_once_its_last_app_has_left(monkeypatch, tmp_path
     monkeypatch.setattr(iterm_bridge, "ItermBridge", FakeIterm)
     monkeypatch.setattr(entry, "IDLE_CHECK_SECONDS", 0.02)
     sock = os.path.join(sock_dir, "d.sock")
-    ns = parse_args(["run", "--socket", sock, "--hook-port", "0", "--idle-exit-seconds", "0.2"])
+    ns = parse_args(["run", "--dev-any-caller", "--socket", sock, "--hook-port", "0", "--idle-exit-seconds", "0.2"])
     daemon = asyncio.create_task(entry.run_daemon(ns))
     try:
         await wait_until(lambda: os.path.exists(tmp_path / "Library/Application Support/Shellforge/daemon.json"))
@@ -343,7 +356,7 @@ async def test_with_sessions_from_the_app_no_iterm2_cookie_is_asked_for(monkeypa
 
     monkeypatch.setenv("HOME", str(tmp_path))
     sock = os.path.join(sock_dir, "c.sock")
-    ns = parse_args(["run", "--socket", sock, "--hook-port", "0", "--cookies-from-app"])
+    ns = parse_args(["run", "--dev-any-caller", "--socket", sock, "--hook-port", "0", "--cookies-from-app"])
     daemon = asyncio.create_task(entry.run_daemon(ns))
     try:
         await wait_until(lambda: os.path.exists(tmp_path / "Library/Application Support/Shellforge/daemon.json"))
@@ -377,7 +390,7 @@ def test_the_tunnel_ledger_lives_beside_the_socket(sock_dir, tmp_path, monkeypat
     monkeypatch.setenv("HOME", str(home))
     # No app ever connects: the helper ends itself at once.
     monkeypatch.setattr(entry, "IDLE_CHECK_SECONDS", 0.01)
-    assert main(["run", "--socket", os.path.join(sock_dir, "s.sock"), "--hook-port", "0", "--idle-exit-seconds", "0.01"]) == 0
+    assert main(["run", "--dev-any-caller", "--socket", os.path.join(sock_dir, "s.sock"), "--hook-port", "0", "--idle-exit-seconds", "0.01"]) == 0
     assert os.path.exists(os.path.join(sock_dir, "tunnels.json"))
     assert not (home / "Library/Application Support/Shellforge/tunnels.json").exists()
 
@@ -390,7 +403,7 @@ async def test_the_helper_writes_its_python_for_shellforge_run(monkeypatch, tmp_
     support = tmp_path / "Library/Application Support/Shellforge"
     support.mkdir(parents=True)
     (support / "helper-python").write_text("/an/older/python\n")
-    ns = parse_args(["run", "--socket", os.path.join(sock_dir, "p.sock"), "--hook-port", "0"])
+    ns = parse_args(["run", "--dev-any-caller", "--socket", os.path.join(sock_dir, "p.sock"), "--hook-port", "0"])
     daemon = asyncio.create_task(entry.run_daemon(ns))
     try:
         await wait_until(lambda: os.path.exists(support / "daemon.json"))

@@ -49,11 +49,13 @@ class RpcError(Exception):
 class RpcServer:
     """`app_pid`: the app that started the helper (`--app-pid`). Only a connection from that process,
     by the pid the kernel gives for the socket, may call a method not registered `public`; any other
-    gets `unauthorized`. None, a helper run by hand or in a test, takes every connection as the app's."""
+    gets `unauthorized`. With no `app_pid`, no connection may, unless `any_caller` says every one is
+    the app's: a helper run by hand (`--dev-any-caller`) or in a test, never one the app starts."""
 
-    def __init__(self, path: str, app_pid: int | None = None):
+    def __init__(self, path: str, app_pid: int | None = None, *, any_caller: bool = False):
         self.path = path
         self.app_pid = app_pid
+        self.any_caller = any_caller
         # The methods any connection may call: shellforge-run's, which checks its caller itself.
         self.public_methods: set[str] = set()
         self._handlers: dict[str, CallerHandler] = {}
@@ -82,8 +84,11 @@ class RpcServer:
 
     def is_app(self, caller: Caller) -> bool:
         """Whether `caller` is the app that started the helper: its pid, as the kernel gave it when
-        it connected. Another process of the same user can reach the 0600 socket, but not be that one."""
-        return self.app_pid is None or (caller.pid is not None and caller.pid == self.app_pid)
+        it connected. Another process of the same user can reach the 0600 socket, but not be that one.
+        With no app pid, nobody is, unless the helper was told to take any caller (`any_caller`)."""
+        if self.app_pid is None:
+            return self.any_caller
+        return caller.pid is not None and caller.pid == self.app_pid
 
     @property
     def methods(self) -> list[str]:

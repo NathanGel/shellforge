@@ -4,7 +4,7 @@ Shellforge's daemon: it receives the agents' hooks and status lines, keeps each 
 context and token counts, and tracks usage. It was copied from AiTerm's daemon (see `NOTICE.md`).
 
     python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'   # once
-    .venv/bin/python -m shellforged run                          # sessions from the app
+    .venv/bin/python -m shellforged run --dev-any-caller         # by hand: every connection is the app's
     .venv/bin/python -m shellforged ctl sessions.list            # ask a daemon run by hand
     .venv/bin/pytest -q                                          # tests
 
@@ -18,7 +18,7 @@ the app sets it and the shims read it), then the folder above.
 A dev build passes its own data folder and its own `--hook-port`, so its helper runs beside the
 installed app's:
 
-    .venv/bin/python -m shellforged run --support-dir ~/Library/Application\ Support/example-dev --hook-port 48123
+    .venv/bin/python -m shellforged run --support-dir ~/Library/Application\ Support/example-dev --hook-port 48123 --dev-any-caller
 
 **Where sessions come from.** By default the app sends its tabs with `sessions.update` — each tab's
 session guid, window, tab index, command line, job pid, title, folder and task — and the daemon
@@ -35,9 +35,10 @@ its caller's terminal itself. Any other process of the same user gets `unauthori
 `unknown_method` for `workspace.snapshot`, which an app from before this check reads as a helper
 of another version. The daemon quits as soon as that process exits (a kqueue `NOTE_EXIT`), so no
 later process can be handed the trusted pid and a relaunch starts a fresh daemon rather than
-adopting this one. Run by hand without `--app-pid`, every connection is the app's, so `ctl` can
-call the app's methods (`sessions.list`, `tunnels.list`) only against such a helper: against the
-app's own, it gets `unauthorized`.
+adopting this one. `run` refuses to start without `--app-pid` (exit status 2) unless it is given
+`--dev-any-caller`, for a helper run by hand: that one takes every connection of this user as the
+app's, so `ctl` can call the app's methods (`sessions.list`, `tunnels.list`) against it. Against the
+app's own helper, `ctl` gets `unauthorized`. The app never passes `--dev-any-caller`.
 
 `workspace.snapshot` returns protocol version 3, iTerm2 availability, tagged sessions, and
 usage. The server writes this response before yielding; the Swift client places it in its

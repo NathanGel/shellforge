@@ -97,7 +97,7 @@ async def make_service(tmp_path, sock_dir):
 
     def make(*, supervisor=None, **overrides) -> Service:
         iterm = overrides.pop("iterm", None) or FakeIterm()
-        rpc = overrides.pop("rpc", None) or RpcServer(os.path.join(sock_dir, f"s{len(built)}.sock"))
+        rpc = overrides.pop("rpc", None) or RpcServer(os.path.join(sock_dir, f"s{len(built)}.sock"), any_caller=True)
         if supervisor is None or isinstance(supervisor, dict):
             options = {"launch_iterm": LaunchRecorder(), **(supervisor or {})}
             supervisor = ItermSupervisor(iterm, rpc.broadcast, lambda: rpc.client_count, **options)

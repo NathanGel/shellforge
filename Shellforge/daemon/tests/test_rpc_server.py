@@ -21,7 +21,7 @@ async def _call(reader, writer, obj):
 
 @pytest.fixture
 async def server(sock_dir):
-    srv = RpcServer(os.path.join(sock_dir, "t.sock"))
+    srv = RpcServer(os.path.join(sock_dir, "t.sock"), any_caller=True)
     srv.register("echo", lambda params: _async_identity(params))
 
     async def boom(params):
@@ -83,7 +83,7 @@ async def test_broadcast_reaches_every_client(server):
 
 async def test_socket_file_has_restricted_permissions(sock_dir):
     sock_path = os.path.join(sock_dir, "t.sock")
-    srv = RpcServer(sock_path)
+    srv = RpcServer(sock_path, any_caller=True)
     await srv.start()
     assert stat.S_IMODE(os.stat(sock_path).st_mode) == 0o600
     await srv.stop()
@@ -91,7 +91,7 @@ async def test_socket_file_has_restricted_permissions(sock_dir):
 
 async def test_socket_file_removed_after_stop(sock_dir):
     sock_path = os.path.join(sock_dir, "t.sock")
-    srv = RpcServer(sock_path)
+    srv = RpcServer(sock_path, any_caller=True)
     await srv.start()
     assert os.path.exists(sock_path)
     await srv.stop()
@@ -100,11 +100,11 @@ async def test_socket_file_removed_after_stop(sock_dir):
 
 async def test_second_daemon_is_refused_and_first_keeps_working(sock_dir):
     sock_path = os.path.join(sock_dir, "t.sock")
-    first = RpcServer(sock_path)
+    first = RpcServer(sock_path, any_caller=True)
     first.register("echo", lambda params: _async_identity(params))
     await first.start()
     try:
-        second = RpcServer(sock_path)
+        second = RpcServer(sock_path, any_caller=True)
         with pytest.raises(RuntimeError, match="already running"):
             await second.start()
         # The first instance's socket must still be live and unmodified.
@@ -149,7 +149,7 @@ async def test_oversized_line_disconnects_client_without_crashing_server(server,
 async def test_client_count_tracks_connected_clients(sock_dir):
     # The idle watchdog exits the daemon once no app has been connected for a
     # while, so it needs an honest count of live RPC clients.
-    srv = RpcServer(os.path.join(sock_dir, "s.sock"))
+    srv = RpcServer(os.path.join(sock_dir, "s.sock"), any_caller=True)
     await srv.start()
     try:
         assert srv.client_count == 0
@@ -168,7 +168,7 @@ async def test_client_count_tracks_connected_clients(sock_dir):
 
 
 async def test_failed_second_server_cannot_unlink_the_first_socket(server):
-    second = RpcServer(server.path)
+    second = RpcServer(server.path, any_caller=True)
     with pytest.raises(RuntimeError, match="already running"):
         await second.start()
     await second.stop()
@@ -263,7 +263,7 @@ async def test_a_request_outliving_its_client_is_finished_quietly(server, caplog
 
 
 async def test_stop_cancels_the_requests_still_running(sock_dir):
-    srv = RpcServer(os.path.join(sock_dir, "s.sock"))
+    srv = RpcServer(os.path.join(sock_dir, "s.sock"), any_caller=True)
     started, cancelled = asyncio.Event(), asyncio.Event()
 
     async def forever(params):
@@ -383,6 +383,30 @@ async def test_only_the_apps_process_calls_methods_not_registered_public(sock_di
         assert (await _call(r, w, {"id": 3, "method": "agents.takeLaunch"}))["result"] == {"pid": os.getpid()}
         srv.app_pid = os.getpid()
         assert (await _call(r, w, {"id": 4, "method": "sessions.update", "params": {}}))["result"] == {"ok": True}
+        w.close()
+    finally:
+        await srv.stop()
+
+
+async def test_with_no_app_pid_no_connection_is_the_apps_unless_any_caller_is_asked_for(sock_dir):
+    """No pid is nobody's pid: only a helper told to take any caller answers every connection."""
+    srv = RpcServer(os.path.join(sock_dir, "n.sock"))
+
+    async def ok(_p):
+        return {"ok": True}
+
+    async def take(_p, caller):
+        return {"pid": caller.pid}
+
+    srv.register("sessions.update", ok)
+    srv.register_with_caller("agents.takeLaunch", take, public=True)
+    await srv.start()
+    try:
+        r, w = await _client(srv.path)
+        assert (await _call(r, w, {"id": 1, "method": "sessions.update", "params": {}}))["error"]["code"] == "unauthorized"
+        assert (await _call(r, w, {"id": 2, "method": "agents.takeLaunch"}))["result"] == {"pid": os.getpid()}
+        srv.any_caller = True
+        assert (await _call(r, w, {"id": 3, "method": "sessions.update", "params": {}}))["result"] == {"ok": True}
         w.close()
     finally:
         await srv.stop()

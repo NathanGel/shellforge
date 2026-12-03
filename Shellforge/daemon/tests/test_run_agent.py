@@ -337,7 +337,7 @@ async def test_the_launcher_runs_the_agent_with_its_armed_environment(sock_dir, 
     path fits in the 104 bytes macOS allows."""
     monkeypatch.setattr(service, "TAKE_WAIT_SECONDS", 5.0)
     support = write_helper_python(sock_dir, sys.executable)
-    svc = make_service(iterm=AppSessions(), rpc=RpcServer(str(support / "shellforged.sock")))
+    svc = make_service(iterm=AppSessions(), rpc=RpcServer(str(support / "shellforged.sock"), any_caller=True))
     await svc.start()
     r, w = await asyncio.open_unix_connection(svc.rpc.path)
     master, slave = os.openpty()

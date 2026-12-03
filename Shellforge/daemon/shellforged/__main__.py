@@ -97,7 +97,10 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--hook-port", type=int, default=DEFAULT_HOOK_PORT)
     run.add_argument("--app-pid", type=int,
                      help="the app that starts the helper: only it may call the app's methods, and the helper "
-                          "quits when it exits (default: none, every connection is the app's, for a helper run by hand)")
+                          "quits when it exits (required, unless --dev-any-caller)")
+    run.add_argument("--dev-any-caller", action="store_true",
+                     help="for a helper run by hand, without --app-pid: every connection of this user may call the "
+                          "app's methods, so `ctl` can. Never for a helper the app starts")
     run.add_argument("--log-level", default="INFO")
     run.add_argument("--idle-exit-seconds", type=float, default=IDLE_EXIT_SECONDS,
                      help="quit after this long with no client attached (0 disables)")
@@ -115,7 +118,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """The command line, with `support_dir` resolved to a Path and `socket` defaulted inside it."""
-    ns = build_parser().parse_args(argv)
+    parser = build_parser()
+    ns = parser.parse_args(argv)
+    # A helper with no app pid would take every connection as the app's: only when asked by name.
+    if ns.command == "run" and ns.app_pid is None and not ns.dev_any_caller:
+        parser.error("run needs --app-pid, the app allowed to call the app's methods; "
+                     "to run a helper by hand that answers every connection, pass --dev-any-caller")
     ns.support_dir = support_dir(ns.support_dir)
     if ns.socket is None:
         ns.socket = str(ns.support_dir / "shellforged.sock")
@@ -184,7 +192,7 @@ async def run_daemon(ns: argparse.Namespace) -> None:
     else:
         from .app_sessions import AppSessions
         iterm = AppSessions()
-    rpc = RpcServer(ns.socket, app_pid=ns.app_pid)
+    rpc = RpcServer(ns.socket, app_pid=ns.app_pid, any_caller=ns.dev_any_caller and ns.app_pid is None)
     # A cookie is for iTerm2's Python API: with the app as the source there is none to ask for.
     supervisor = ItermSupervisor(iterm, rpc.broadcast, lambda: rpc.client_count,
                                  cookies_from_app=ns.cookies_from_app and ns.session_source == "iterm")
