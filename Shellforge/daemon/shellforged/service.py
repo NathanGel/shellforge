@@ -47,9 +47,13 @@ POLL_SECONDS = 2.0
 # How long `stop` waits for the poll loop after each cancel, and how many cancels it sends.
 STOP_WAIT_SECONDS = 0.4  # x3 stays under the app's 2 s grace before it kills the daemon
 STOP_CANCEL_ATTEMPTS = 3
-# With no agent in any session there is nothing a poll would find every 2 s: Codex's rate limits
-# for the footer are read this often instead. A hook or a sessions.update still ticks at once.
+# With no agent at work there is nothing a poll would find every 2 s: the agents' files and Codex's
+# rate limits for the footer are read this often instead. A hook wakes the 2 s poll at once, and a
+# sessions.update -- every retitle, every second a tab's output grows -- still ticks at once.
 IDLE_POLL_SECONDS = 10.0
+# How long after an agent's last hook the poll stays at 2 s: a turn's hooks come seconds apart, and
+# between turns an agent posts none, so a quiet agent goes back to the idle poll this long after.
+ACTIVE_HOOK_SECONDS = 30.0
 # How long a tick waits for a check it runs on a worker thread: the orphan directories, the subagent
 # transcripts, the Codex rollouts.
 OFF_LOOP_CHECK_SECONDS = 1.0
@@ -96,7 +100,7 @@ class Service:
         self.resolver = SessionResolver(self.registry, claude_files)
         self.publisher = Publisher(rpc.broadcast, self.registry, self.usage)
         self.hook_router = HookRouter(self.resolver, self.status, self.usage, clock, self.publisher, tick=self._tick_for_hooks)
-        self.hooks.on_post = self.hook_router.handle_hook
+        self.hooks.on_post = self._on_hook
         self.windows = WindowManager(iterm, self.registry, self.tick)
         self.supervisor.on_connected = self.windows.forget_titles
         from .tunnels import TunnelSupervisor
@@ -127,6 +131,11 @@ class Service:
         self._files_read_at = float("-inf")
         self._files_read_for: _FilesKey | None = None
         self._path_missing = path_missing
+        # When an agent's hook last came, on `monotonic`: the poll stays at 2 s ACTIVE_HOOK_SECONDS after.
+        self._hook_at = float("-inf")
+        # Whether the Codex caches may hold anything to prune: a tick with no Codex tab skips the
+        # rollout read once a read has pruned them to nothing.
+        self._codex_cached = True
         self.subagent_transcripts = SubagentTranscripts()
         self.claude_tallies = ClaudeTranscriptTallies()
         # The Codex thread each tab ran at the last tick, by session: a tab that moves to a thread with
@@ -180,8 +189,24 @@ class Service:
         await self.rpc.stop()
 
     def poll_interval(self) -> float:
-        """2 s while any session runs an agent, else 10 s."""
-        return POLL_SECONDS if any(s.agent != "shell" for s in self.registry.all()) else IDLE_POLL_SECONDS
+        """2 s while an agent is at work -- a session working, or a hook within ACTIVE_HOOK_SECONDS --
+        else 10 s. An agent's tab open at its prompt waits for its next hook at the idle pace."""
+        if self._monotonic() - self._hook_at < ACTIVE_HOOK_SECONDS:
+            return POLL_SECONDS
+        return POLL_SECONDS if any(s.state == "working" for s in self.registry.all()) else IDLE_POLL_SECONDS
+
+    def _poll_sooner_if_due(self) -> None:
+        """Ends the poll loop's idle sleep when the 2 s an agent at work gets has come due meanwhile:
+        the next poll comes within it, as it would have."""
+        if (interval := self.poll_interval()) < self._sleeping_for:
+            self._sleeping_for = interval
+            self._poll_sooner.set()
+
+    async def _on_hook(self, path: str, body: dict[str, Any]) -> dict[str, Any] | None:
+        """Every hook and status line the hook server takes: an agent is at work, so the poll goes to 2 s."""
+        self._hook_at = self._monotonic()
+        self._poll_sooner_if_due()
+        return await self.hook_router.handle_hook(path, body)
 
     async def _poll_forever(self) -> None:
         while not self._stopping:
@@ -190,8 +215,8 @@ class Service:
             except Exception:  # noqa: BLE001
                 log.exception("tick failed")
             self._sleeping_for = self.poll_interval()
-            # Another tick that finds an agent while this one sleeps the idle 10 s ends that sleep
-            # and starts the 2 s an agent gets: the next poll comes within it, as it would have.
+            # A hook, or another tick that finds an agent at work, while this one sleeps the idle 10 s
+            # ends that sleep (`_poll_sooner_if_due`).
             try:
                 await asyncio.wait_for(self._poll_sooner.wait(), timeout=self._sleeping_for)
             except TimeoutError:
@@ -422,10 +447,8 @@ class Service:
             self._last_good_tick = number
             if read_files:
                 self._last_good_read_tick = number
-        # An agent found while the poll loop sleeps the idle 10 s: it polls again within 2 s.
-        if self.poll_interval() < self._sleeping_for:
-            self._sleeping_for = self.poll_interval()
-            self._poll_sooner.set()
+        # An agent found at work while the poll loop sleeps the idle 10 s: it polls again within 2 s.
+        self._poll_sooner_if_due()
 
     async def _tick(self, light: bool) -> bool:
         """One tick's work; whether it read the agents' files. A light one decides that once it
@@ -550,6 +573,10 @@ class Service:
         stall its read, so it is read on a worker thread: everything that touches the caches runs there."""
         if (files := self.codex_files) is None:
             return []
+        if not threads and not self._codex_cached:
+            # No Codex tab, and a read has already pruned the caches to nothing: nothing to read.
+            self._codex_threads = {}
+            return []
 
         def read() -> dict[str, tuple[int | None, TokenTally | None]]:
             readings: dict[str, tuple[int | None, TokenTally | None]] = {}
@@ -572,6 +599,8 @@ class Service:
 
         none: dict[str, tuple[int | None, TokenTally | None]] = {}
         readings = await self._off_loop(CODEX_READ, read, none)
+        if readings is not none:  # the read ran, and pruned the caches to these threads
+            self._codex_cached = bool(threads)
         changed: list[str] = []
         for session_id, thread_id in threads.items():
             context, tally = readings.get(thread_id, (None, None))

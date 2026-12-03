@@ -1960,8 +1960,8 @@ async def test_a_codex_rollout_read_that_hangs_costs_the_tick_its_deadline_not_t
 
 
 async def test_an_idle_daemon_polls_every_ten_seconds(stack):
-    """No agent in any session: nothing to read every 2 s. Hooks and sessions.update still tick at once."""
-    from shellforged.service import IDLE_POLL_SECONDS, POLL_SECONDS
+    """No agent at work: nothing to read every 2 s. Hooks and sessions.update still tick at once."""
+    from shellforged.service import IDLE_POLL_SECONDS
     svc, it, files, r, w = stack
     assert svc.poll_interval() == IDLE_POLL_SECONDS
     wid = (await call(r, w, "window.createTask", {"taskId": "t1", "cwd": "/wt", "title": "x", "frame": FRAME}))["result"]["windowId"]
@@ -1970,22 +1970,55 @@ async def test_an_idle_daemon_polls_every_ten_seconds(stack):
     assert svc.poll_interval() == IDLE_POLL_SECONDS, "a shell is no agent"
     await it.user_runs(sid, "claude", job_pid=4242)
     await svc.tick()
-    assert svc.poll_interval() == POLL_SECONDS
+    assert svc.poll_interval() == IDLE_POLL_SECONDS, "an agent waiting at its prompt is not at work"
 
 
-async def test_an_agent_starting_cuts_the_idle_sleep_short(stack):
-    """The poll loop asleep for 10 s, an agent appears through sessions.update: the loop's next tick
-    comes within the 2 s an agent gets, not at the end of the idle sleep."""
+async def test_a_working_session_polls_every_two_seconds(stack):
+    from shellforged.service import POLL_SECONDS
     svc, it, files, r, w = stack
-    await asyncio.sleep(0.1)  # the loop has ticked once and gone to its idle sleep
     wid = (await call(r, w, "window.createTask", {"taskId": "t1", "cwd": "/wt", "title": "x", "frame": FRAME}))["result"]["windowId"]
     sid = it.windows[wid]["sessions"][0]
     await it.user_runs(sid, "claude", job_pid=4242)
     await svc.tick()
+    svc.status.apply_report(sid, "working")
+    assert svc.poll_interval() == POLL_SECONDS
+
+
+async def test_a_hook_keeps_the_two_second_poll_for_a_while_after_it(make_service):
+    from shellforged.service import ACTIVE_HOOK_SECONDS, IDLE_POLL_SECONDS, POLL_SECONDS
+    mono = Ticks()
+    svc = make_service(monotonic=mono)
+    await svc._on_hook("/hook/claude", {})
+    assert svc.poll_interval() == POLL_SECONDS
+    mono.now += ACTIVE_HOOK_SECONDS
+    assert svc.poll_interval() == IDLE_POLL_SECONDS, "a quiet agent goes back to the idle poll"
+
+
+async def test_a_hook_cuts_the_idle_sleep_short(stack):
+    """The poll loop asleep for 10 s, a hook comes: the loop's next tick comes within the 2 s an
+    agent at work gets, not at the end of the idle sleep."""
+    svc, it, files, r, w = stack
+    await asyncio.sleep(0.1)  # the loop has ticked once and gone to its idle sleep
     before = svc._ticks_started
+    await svc._on_hook("/hook/claude", {})
     await wait_until(lambda: svc._ticks_started > before, timeout=3.0)
 
 
+async def test_no_codex_tab_skips_the_rollout_read_once_its_caches_are_pruned(make_service, tmp_path):
+    svc = make_service()  # unstarted: only this test ticks it
+    calls = {"retain": 0}
+
+    class Counting(CodexSessionFiles):
+        def retain(self, session_ids):
+            calls["retain"] += 1
+            super().retain(session_ids)
+
+    svc.codex_files = Counting(tmp_path / "codex-sessions")
+    await svc.tick()
+    assert calls["retain"] == 1, "the first read prunes whatever an earlier tab left"
+    await svc.tick()
+    await svc.tick()
+    assert calls["retain"] == 1, "with nothing cached and no thread, no read"
 
 
 class Ticks:

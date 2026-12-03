@@ -433,3 +433,11 @@ def test_helper_python_is_replaced_whole(tmp_path, monkeypatch):
     entry.write_atomically(target, "/new/python")
     assert target.read_text() == "/new/python" and replaced == [(str(tmp_path), target)]
     assert sorted(p.name for p in tmp_path.iterdir()) == ["helper-python"]
+
+
+def test_the_idle_watchdog_wakes_no_more_often_than_the_idle_poll():
+    """With an app attached the watchdog only notes that it is: it need not wake an idle daemon
+    more often than its own poll does. The app's exit is watched by kqueue, not by it."""
+    import shellforged.__main__ as entry
+    from shellforged.service import IDLE_POLL_SECONDS
+    assert IDLE_POLL_SECONDS <= entry.IDLE_CHECK_SECONDS < IDLE_EXIT_SECONDS

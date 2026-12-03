@@ -26,7 +26,7 @@ EXIT_ALREADY_RUNNING = 3
 #: app is useless while still holding the socket the next launch needs. Generous enough that a
 #: relaunch inside the window still finds it up and adopts it, which beats a cold start.
 IDLE_EXIT_SECONDS = 60.0
-IDLE_CHECK_SECONDS = 2.0
+IDLE_CHECK_SECONDS = 10.0
 log = logging.getLogger("shellforged")
 
 
