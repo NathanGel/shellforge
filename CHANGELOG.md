@@ -9,6 +9,9 @@ it and refuses to release a version that has none.
 
 ## 1.2.1 — unreleased
 
+A release of improvements: a lighter load on the battery, safer handling of repositories and
+agents you didn’t write, and iTerm2 brought up to date.
+
 ### Changed
 
 - **A working agent no longer costs battery.** The spinning mark beside a working agent redrew the
@@ -17,19 +20,66 @@ it and refuses to release a version that has none.
   while it spins, and it stops whenever it can’t be seen: behind another panel, with the sidebar
   hidden, or in a covered, minimised or hidden window. The Working filter chip’s mark no longer
   spins at all, so a Mac with no agent working can let its display idle.
-- **Safer with repositories you didn’t write.** A folder whose name looks like an iTerm2
-  expression, such as one with `\(…)` in it, could run that expression when Shellforge opened a tab
-  in it; it’s now only a name. Open in Finder shows a `.app` folder in Finder instead of launching
-  it. A model name with a backslash, from a repository’s agent config, is refused rather than typed,
-  since fish reads a backslash as an escape inside quotes. And turning on lid-closed sleep for
-  backpack mode prepares its rule where only an administrator can write, so nothing else can swap
-  it before it’s installed.
+- **Shellforge rests while nothing happens.**
+  - The helper checks agents every 10 seconds instead of every 2 while they wait at their prompt,
+    and reads a Codex conversation’s file once, then only what was added to it.
+  - A tunnel’s traffic is counted only while its row is on screen.
+  - With every Shellforge window hidden or covered, the app checks its tabs every 5 seconds
+    instead of every second.
+  - A tab’s title change redraws only its own window’s sidebar, and a title spinner’s next frame
+    no longer resends every tab to the helper.
+  - Diff badges run git only when a worktree changes (or every 2 minutes), and only for badges on
+    screen. The Files and Git panels stop watching folders while they’re hidden, and a build in
+    an ignored folder runs no git, whatever `!` rules the repository’s ignore files hold.
+- **Faster to start and to open New Task.** The previous version’s app is removed in the
+  background after an update, putting lid sleep back at launch no longer holds up the window, and
+  Claude’s, Codex’s and Grok’s model lists are read again only when their files change.
+- **Logs stay a bounded size.** The helper’s log and each tunnel’s ssh log are cut to their last
+  lines once they grow large.
 - **iTerm2 brought up to date** with its latest development version (502 changes), including its
   security fixes for terminal reports and title reports a program could fill with commands,
   oversized Kitty, sixel and inline images, and malformed messages on the scripting API socket;
   OpenSSL 3.5.9 and libgit2 1.9.7; and its fixes for a crash when an ssh server disconnects during
   agent authentication, keyboard event taps slowing typing in other apps, and hangs resizing
   zoomed tmux windows.
+- **Release builds run with the hardened runtime**, as iTerm2’s do, so another program can’t load
+  its code into Shellforge.
+- **Agent hooks need one Repair.** Codex’s, Grok’s and PI’s hooks now post through the system’s
+  curl, never a proxy or `~/.curlrc`; their cards in Agent hooks show “Out of date” until you
+  click Repair once.
+
+### Security
+
+- **Repositories you didn’t write can’t run anything.**
+  - A folder whose name looks like an iTerm2 expression, such as one with `\(…)` in it, could run
+    that expression when Shellforge opened a tab in it; it’s now only a name.
+  - Open in Finder shows a `.app` folder in Finder instead of launching it.
+  - Shellforge’s own git reads keep a repository’s filters switched off even when they’re set in
+    an included config file or under an unusual name, and refuse to read when they can’t tell.
+  - A branch named like an option, such as `--upload-pack=…`, is pushed, switched to and compared
+    as a branch.
+  - An `AGENTS.md` that is a link to a device or a pipe can’t hang the branch-name suggestion.
+- **Agent secrets go only where they belong.** Keychain-backed agent settings are sent only to a
+  helper Shellforge started itself, and the helper serves only that app. A model name with a
+  backslash, from a repository’s agent config, is refused rather than typed, since fish reads a
+  backslash as an escape inside quotes.
+- **The helper trusts less.** It runs apart from your Python settings and packages, tunnels always
+  run the system’s ssh, it reads a hook’s transcript only inside Claude Code’s projects folder, a
+  status line with impossible numbers can no longer disconnect the app, and another program
+  holding the hook port no longer makes the helper restart over and over.
+- **Updates are checked before anything touches them.** A downloaded release’s signature is
+  checked against the running app’s own before its quarantine comes off, and a release holding a
+  link out of the app is refused.
+- **Less leaves your Mac.** Tokens are removed from Shellforge’s lines in the macOS log, installing
+  hooks keeps an agent config’s permissions, a known hotspot is joined without putting its
+  password in the process list, and the feedback relay keeps no IP address, refuses more kinds of
+  key in a report, and holds its daily limits under concurrent posts.
+- **Lid-closed sleep is set up safely.** Turning it on for backpack mode prepares its rule where
+  only an administrator can write, so nothing else can swap it before it’s installed.
+- **GitHub and GitLab.** A repository’s remote can’t steer your token to another GitHub API path,
+  and a GitLab fork’s merge request is refused in New Review, as a GitHub fork’s pull request is.
+- **An agent file must be named after its id.** One that isn’t no longer replaces an agent that
+  Settings then can’t remove; it’s listed among the files that couldn’t be read.
 
 ## 1.2.0 — 2026-11-26
 

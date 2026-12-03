@@ -464,10 +464,13 @@ Any coding agent that runs in a terminal can start a task, not only the four bui
 
 - **What it is.** A small Python process that tracks each tab's agent, status, model, context and tokens, reads usage, and runs tunnels.
   - Agents report to it through their hooks, on `127.0.0.1:47831`.
-  - The app tells it which sessions are open. Only the Shellforge that started the helper can do that, or start tunnels and agents through it: another program, even one of yours, is refused.
+  - The app tells it which sessions are open. Only the Shellforge that started the helper can do that, or start tunnels and agents through it: another program, even one of yours, is refused. In turn, Shellforge sends agent secrets and your login environment only to a helper it started itself.
+  - It runs apart from your Python settings and packages, and tunnels always use the system's `/usr/bin/ssh`.
+  - It checks agents every 2 seconds while one works or a hook just arrived, otherwise every 10. A tunnel's traffic is counted only while its row is on screen.
+  - If another program holds the hook port, the helper keeps running and tries the port again every 30 seconds.
   - Known risk: on a Mac shared by several accounts, another account can post status to the hook port or listen on it while Shellforge isn't running.
 - **When it runs.** It starts with Shellforge and needs Python 3.11 or newer on your login PATH. It restarts after a crash, waiting longer each time. It stops when the Shellforge that started it quits or crashes; the next launch starts a new one.
-- **Its files** are in `~/Library/Application Support/Shellforge/`: the socket, `shellforged.log`, `daemon.json`, `tunnels.json` and `hook-port`. A dev build's helper keeps its own in the dev build's data folder, on a port of its own.
+- **Its files** are in `~/Library/Application Support/Shellforge/`: the socket, `shellforged.log` (cut to its last lines past 8 MB), `daemon.json`, `tunnels.json` and `hook-port`. A dev build's helper keeps its own in the dev build's data folder, on a port of its own.
 - **Messages it can cause:**
   - starting or reconnecting;
   - Python missing or too old;
