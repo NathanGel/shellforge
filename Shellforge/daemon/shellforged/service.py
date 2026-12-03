@@ -19,7 +19,7 @@ from .hook_router import HookRouter
 from .hooks_server import HookServer
 from .iterm_port import ItermPort, ItermUnavailable
 from .launch_env import TAKE_WAIT_SECONDS, LaunchEnvironments
-from .offload import run_detached
+from .offload import DetachedWorker
 from .publisher import Publisher
 from .resolver import SessionResolver
 from .rpc_params import frame_param, guard, optional_param, param, require_iterm
@@ -135,6 +135,8 @@ class Service:
         # Each off-loop check's latest run, by name, while its worker thread may still be running: a
         # thread stuck on a hung mount cannot be cancelled, so no second one is started beside it.
         self._checks: dict[str, asyncio.Future[Any]] = {}
+        # Each off-loop check's thread, by name, kept between ticks rather than started for every run.
+        self._workers: dict[str, DetachedWorker] = {}
         # When the last re-read for unplaced hooks began, on the event loop's clock.
         self._hook_tick_started = float("-inf")
         self._register_handlers()
@@ -643,7 +645,9 @@ class Service:
             if not done.cancelled() and (error := done.exception()) is not None and gave_up:
                 log.warning("%s failed after its tick stopped waiting for it", name, exc_info=error)
 
-        check = run_detached(work)
+        if (worker := self._workers.get(name)) is None:
+            worker = self._workers[name] = DetachedWorker(f"shellforged-{name}")
+        check = worker.submit(work)
         check.add_done_callback(consume)
         self._checks[name] = check
         # Waited on, not awaited: a timeout must leave the worker's future pending until its thread returns.

@@ -26,3 +26,34 @@ async def test_work_that_finishes_after_its_future_was_cancelled_disturbs_nothin
     release.set()
     await asyncio.sleep(0.05)
     assert future.cancelled() and handled == []
+
+
+async def test_a_worker_runs_each_piece_on_the_thread_it_kept():
+    """A check every tick reuses one thread rather than starting one per run."""
+    from shellforged.offload import DetachedWorker
+    worker = DetachedWorker()
+    first = await worker.submit(threading.get_ident)
+    second = await worker.submit(threading.get_ident)
+    assert first == second != threading.get_ident()
+
+
+async def test_a_worker_answers_and_raises_as_run_detached_does():
+    from shellforged.offload import DetachedWorker
+    worker = DetachedWorker()
+
+    def broken():
+        raise ValueError("boom")
+
+    assert await worker.submit(lambda: 7) == 7
+    with pytest.raises(ValueError, match="boom"):
+        await worker.submit(broken)
+    assert await worker.submit(lambda: 8) == 8, "a piece that raised leaves the thread serving"
+
+
+async def test_an_idle_worker_lets_its_thread_go_and_starts_another_when_asked():
+    from shellforged.offload import DetachedWorker
+    worker = DetachedWorker(keep_seconds=0.01)
+    first = await worker.submit(threading.current_thread)
+    first.join(2)
+    assert not first.is_alive(), "no thread is held by a worker nobody asks"
+    assert await worker.submit(lambda: 9) == 9

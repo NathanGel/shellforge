@@ -1856,10 +1856,12 @@ async def test_a_title_only_change_is_not_broadcast_yet_still_drives_a_codex_tur
 async def test_codex_rollouts_are_read_off_the_event_loop(stack):
     svc, it, files, r, w = stack
     reader: dict[str, set[int]] = {}
+    workers: set[threading.Thread] = set()  # the objects, held: an ident is reused once its thread ends
 
     class Recording(CodexSessionFiles):
         def _note(self, what):
             reader.setdefault(what, set()).add(threading.get_ident())
+            workers.add(threading.current_thread())
 
         def context_percent(self, session_id):
             self._note("context")
@@ -1890,6 +1892,8 @@ async def test_codex_rollouts_are_read_off_the_event_loop(stack):
     assert svc.registry.get(sid).context_percent == 50
     assert set(reader) == {"context", "limits", "retain"}
     assert threading.get_ident() not in set().union(*reader.values())
+    await svc.tick()
+    assert len(workers) == 1, "every tick's Codex reads run on one kept thread, not one each"
 
 
 async def test_a_codex_context_read_that_timed_out_holds_back_both_reads_until_it_returns(stack, monkeypatch):
