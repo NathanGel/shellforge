@@ -140,6 +140,9 @@ public final class SidebarModel: ObservableObject {
     /// Where each project's provider and default branch are read: shared by every window.
     lazy var repositoryFacts = Self.sharedRepositoryFacts(launcher: launcher)
     var readingDiffs = false
+    /// Each task whose VS Code badge is on screen, counted by its badges' appearances; nil until
+    /// one has appeared (SidebarModel+Diffs.swift).
+    var diffBadgesOnScreen: [UUID: Int]?
     /// What the daemon says about the sessions: every dot is read from it.
     @Published public private(set) var sessions = SessionStore()
     /// How far the chain to the helper reaches; the sidebar says it while it is a problem.

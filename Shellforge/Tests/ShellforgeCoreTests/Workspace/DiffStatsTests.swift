@@ -254,6 +254,78 @@ import Testing
         #expect(recording.calls.isEmpty)
     }
 
+    /// Watched, a worktree nobody touches runs no git after its first read until the slow
+    /// reconciliation comes round.
+    @Test func aWatchedWorktreeNobodyTouchesRunsNoGit() throws {
+        let clock = TestClock()
+        let (repo, worktree) = try makeRepo()
+        let recording = RecordingGit(real: LauncherGit(launcher: repo.launcher))
+        let watchers = FakeWatchers()
+        let s = DiffStats(git: recording, now: { clock.now }, watcher: watchers.make, reconcile: 120)
+        #expect(s.diff(for: worktree, base: "main") == DiffStat(added: 0, removed: 0))
+        #expect(watchers.made.count == 1)
+        let read = recording.calls.count
+        for _ in 0..<10 {
+            clock.advance(by: 6)
+            _ = s.diff(for: worktree, base: "main")
+        }
+        #expect(recording.calls.count == read, "nothing changed: no git")
+        clock.advance(by: 61)
+        _ = s.diff(for: worktree, base: "main")
+        #expect(recording.calls.count > read, "reconciled")
+    }
+
+    /// A change the watcher tells is read once `ttl` has passed since the last read, not sooner.
+    @Test func aToldChangeIsReadAfterTheTTL() throws {
+        let clock = TestClock()
+        let (repo, worktree) = try makeRepo()
+        let watchers = FakeWatchers()
+        let s = DiffStats(git: LauncherGit(launcher: repo.launcher), now: { clock.now }, watcher: watchers.make)
+        #expect(s.diff(for: worktree, base: "main") == DiffStat(added: 0, removed: 0))
+        try write("x\ny\n", to: worktree + "/new.txt")
+        watchers.made[0].fire()
+        clock.advance(by: 2)
+        #expect(s.diff(for: worktree, base: "main") == DiffStat(added: 0, removed: 0), "within the ttl")
+        clock.advance(by: 4)
+        #expect(s.diff(for: worktree, base: "main") == DiffStat(added: 2, removed: 0))
+    }
+
+    /// The base moving on changes the merge-base, with no file in the worktree touched: the refs'
+    /// stamps catch it.
+    @Test func aMovedRefIsReadWithoutAnEvent() throws {
+        let clock = TestClock()
+        let (repo, worktree) = try makeRepo()
+        let recording = RecordingGit(real: LauncherGit(launcher: repo.launcher))
+        let s = DiffStats(git: recording, now: { clock.now }, watcher: FakeWatchers().make)
+        _ = s.diff(for: worktree, base: "main")
+        let read = recording.calls.count
+        try write("one\ntwo\nthree\nmain only\n", to: repo.path + "/a.txt")
+        try commit("main moves on", in: repo.path, repo)
+        clock.advance(by: 6)
+        _ = s.diff(for: worktree, base: "main")
+        #expect(recording.calls.dropFirst(read).contains { $0[0] == "merge-base" })
+    }
+
+    /// A checkout no pass asks for lets its watcher go; asked again, it is watched and read anew.
+    @Test func aWatcherNotAskedForIsStopped() throws {
+        let clock = TestClock()
+        let (repo, worktree) = try makeRepo()
+        let task = TaskItem(projectId: UUID(), title: "a", branch: "feat/x", worktreePath: worktree, baseBranch: "main")
+        let watchers = FakeWatchers()
+        let recording = RecordingGit(real: LauncherGit(launcher: repo.launcher))
+        let s = DiffStats(git: recording, now: { clock.now }, watcher: watchers.make)
+        _ = s.diffs(for: [task])
+        #expect(s.watchedCount == 1)
+        clock.advance(by: DiffStats.watchLinger + 1)
+        _ = s.diffs(for: [], keeping: [task])
+        #expect(s.watchedCount == 0)
+        #expect(watchers.made[0].isStopped)
+        let read = recording.calls.count
+        _ = s.diffs(for: [task], keeping: [task])
+        #expect(s.watchedCount == 1)
+        #expect(recording.calls.count > read, "unwatched meanwhile: read again")
+    }
+
     /// A file dated past 2262 (a network volume can report one) is stamped, not a crash.
     @Test func aFarFutureTimeIsStampedWithoutTrapping() {
         var info = stat()
@@ -312,5 +384,30 @@ final class HeldGit: GitCommands, @unchecked Sendable {
         lock.lock(); counts[args[0], default: 0] += 1; let holds = args[0] == holding; if holds { held += 1 }; lock.unlock()
         if holds { gate.wait() }
         return try real.git(args, in: directory, remote: remote, timeout: timeout)
+    }
+}
+
+/// Watchers a test fires by hand, kept in the order made.
+final class FakeWatchers: @unchecked Sendable {
+    final class Watcher: FolderWatching, @unchecked Sendable {
+        private let lock = NSLock()
+        private var handler: (@Sendable ([String]) -> Void)?
+        private var stopped = false
+        func watch(_ path: String, onChange: @escaping @Sendable () -> Void) { watch(path, onChanges: { _ in onChange() }) }
+        func watch(_ path: String, onChanges: @escaping @Sendable ([String]) -> Void) { lock.withLock { handler = onChanges } }
+        func stop() { lock.withLock { stopped = true } }
+        var isStopped: Bool { lock.withLock { stopped } }
+        func fire(_ changes: [String] = ["new.txt"]) { lock.withLock { handler }?(changes) }
+    }
+
+    private let lock = NSLock()
+    private var all: [Watcher] = []
+    var made: [Watcher] { lock.withLock { all } }
+    var make: DiffStats.MakeWatcher {
+        { [self] in
+            let watcher = Watcher()
+            lock.withLock { all.append(watcher) }
+            return watcher
+        }
     }
 }

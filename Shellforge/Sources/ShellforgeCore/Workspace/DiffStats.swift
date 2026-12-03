@@ -14,7 +14,9 @@ public struct DiffStat: Equatable, Sendable {
 ///
 /// No one file changes when a diff does — any edit in the tree does — so an answer is kept for
 /// `ttl` seconds — `backgroundTTL` while the app is not active — which is what stops every window's
-/// tick from running `git diff` over every worktree each second. The merge-base the diff starts from is tied to the refs it joins, so it is
+/// tick from running `git diff` over every worktree each second. With a watcher (the app's), each
+/// checkout asked for is watched, and its answer stands past that until something in it changes,
+/// a ref moves, or a slow `reconcile` comes round: a worktree nobody touches runs no git. The merge-base the diff starts from is tied to the refs it joins, so it is
 /// kept until one of them moves; an untracked file's lines are kept against its `lstat`, so an
 /// expired answer reads only the files that changed.
 ///
@@ -55,6 +57,10 @@ public final class DiffStats: Sendable {
         /// Checkouts being read now: every window asks on the same tick, and a second ask gets the
         /// last known answer rather than running git beside the first.
         var reading: Set<String> = []
+        /// Checkouts whose files changed since their last read began, as their watchers told.
+        var touched: Set<String> = []
+        /// When each checkout was last asked for: a watcher not asked for in `watchLinger` stops.
+        var asked: [String: Date] = [:]
     }
 
     /// Untracked files bigger than this are skipped rather than read.
@@ -69,17 +75,42 @@ public final class DiffStats: Sendable {
     private let backgroundTTL: TimeInterval
     private let cap: UntrackedCap
     private let kept = Locked(Kept())
+    /// Makes the watcher of one checkout's files; nil reads again each `ttl`.
+    public typealias MakeWatcher = @Sendable () -> FolderWatching
+    private let makeWatcher: MakeWatcher?
+    private let reconcile: TimeInterval
+    /// Each watched checkout's watcher. Never locked together with `kept`: a watcher's stop waits
+    /// for its last event, which takes `kept`.
+    private let watching = Locked<[String: FolderWatching]>([:])
+
+    /// How long a checkout no pass asks for keeps its watcher: every window asks each second, so
+    /// one that is folded, scrolled away or closed is let go soon.
+    public static let watchLinger: TimeInterval = 10
+    /// With a watcher, how long an answer stands while nothing changes: a slow pass that catches
+    /// what an event stream can miss.
+    public static let standardReconcile: TimeInterval = 120
 
     /// `backgroundTTL` is how long an answer stands while nobody is looking: the app is not active.
-    /// It is never shorter than `ttl`.
+    /// It is never shorter than `ttl`. With `watcher`, each checkout asked for is watched, and an
+    /// answer then stands until its files change, a ref its merge-base came from moves, or
+    /// `reconcile` passes — `ttl` (or `backgroundTTL`) still the least time between reads.
     public init(git: any GitCommands, now: @escaping @Sendable () -> Date = Date.init, ttl: TimeInterval = 5,
-                backgroundTTL: TimeInterval = 30, untrackedCap: UntrackedCap = .standard) {
+                backgroundTTL: TimeInterval = 30, untrackedCap: UntrackedCap = .standard,
+                watcher: MakeWatcher? = nil, reconcile: TimeInterval = DiffStats.standardReconcile) {
         self.git = git; self.now = now; self.ttl = ttl; self.backgroundTTL = max(ttl, backgroundTTL); self.cap = untrackedCap
+        self.makeWatcher = watcher; self.reconcile = reconcile
     }
 
     /// The app's: git through `launcher`, every call an `AutomaticGitRead` — a badge is never
-    /// something the person asked git for.
-    public convenience init(launcher: CommandLauncher) { self.init(git: LauncherGit(launcher: launcher, automatic: true)) }
+    /// something the person asked git for — and each checkout's files watched, so one nobody
+    /// touches runs no git.
+    public convenience init(launcher: CommandLauncher) {
+        self.init(git: LauncherGit(launcher: launcher, automatic: true), watcher: { FolderWatcher() })
+    }
+
+    deinit {
+        for watcher in watching.withLock({ $0.values }) { watcher.stop() }
+    }
 
     private static let sharedOne = Locked<DiffStats?>(nil)
     /// The one every window asks: an answer one window paid for is every window's.
@@ -100,12 +131,22 @@ public final class DiffStats: Sendable {
         guard !worktree.isEmpty, !base.isEmpty, FileManager.default.fileExists(atPath: worktree) else { return nil }
         let key = Self.key(worktree, base)
         let ttl = background ? backgroundTTL : self.ttl
+        let watched = watch(worktree, key: key)
+        // Only stats: the refs the merge-base came from, moved by a commit, a fetch or a pull.
+        let refsMoved = watched && !(kept.withLock { $0.mergeBases[key] }?.refs.areCurrent ?? false)
+        let reconcile = max(self.reconcile, ttl)
         let (known, stands): (Entry?, Bool) = kept.withLock { kept in
             let known = kept.entries[key], at = now()
-            let fresh = known.map { at.timeIntervalSince($0.at) < ttl } ?? false
+            kept.asked[key] = at
+            let quiet = watched && !refsMoved && !kept.touched.contains(key)
+            let fresh = known.map { at.timeIntervalSince($0.at) < (quiet ? reconcile : ttl) } ?? false
             let waiting = kept.timeouts[key].map { at.timeIntervalSince($0) < Self.failureBackoff } ?? false
             let stands = fresh || waiting || kept.reading.contains(key)
-            if !stands { kept.reading.insert(key) }
+            if !stands {
+                kept.reading.insert(key)
+                // A change from here on is after this read began: it counts against the next.
+                kept.touched.remove(key)
+            }
             return (known, stands)
         }
         if stands { return known?.value }
@@ -130,15 +171,49 @@ public final class DiffStats: Sendable {
             kept.mergeBases = kept.mergeBases.filter { live.contains($0.key) }
             kept.counted = kept.counted.filter { live.contains($0.key) }
             kept.timeouts = kept.timeouts.filter { live.contains($0.key) }
+            kept.touched = kept.touched.filter(live.contains)
         }
         var out: [UUID: DiffStat] = [:]
         for task in tasks {
             if let diff = diff(for: task.worktreePath, base: task.baseBranch, background: background) { out[task.id] = diff }
         }
+        retireWatchers(keeping: live)
         return out
     }
 
     private static func key(_ worktree: String, _ base: String) -> String { worktree + "\u{0}" + base }
+
+    /// Whether `worktree`'s files are watched for `key`, starting a watcher when there is none.
+    /// A new watcher marks its checkout changed: what was read before it watched is unchecked.
+    private func watch(_ worktree: String, key: String) -> Bool {
+        guard let makeWatcher else { return false }
+        guard watching.withLock({ $0[key] == nil }) else { return true }
+        kept.withLock { _ = $0.touched.insert(key) }
+        watching.withLock { watchers in
+            guard watchers[key] == nil else { return }
+            let watcher = makeWatcher()
+            watchers[key] = watcher
+            watcher.watch(worktree, onChanges: { [weak self] _ in self?.kept.withLock { _ = $0.touched.insert(key) } })
+        }
+        return true
+    }
+
+    /// Stops the watchers of checkouts not asked for in `watchLinger`, or no longer among `live`.
+    private func retireWatchers(keeping live: Set<String>) {
+        guard makeWatcher != nil else { return }
+        let at = now()
+        let retired: Set<String> = kept.withLock { kept in
+            let gone = kept.asked.filter { !live.contains($0.key) || at.timeIntervalSince($0.value) >= Self.watchLinger }.keys
+            for key in gone { kept.asked[key] = nil }
+            return Set(gone)
+        }
+        guard !retired.isEmpty else { return }
+        let stopped = watching.withLock { watchers in retired.compactMap { watchers.removeValue(forKey: $0) } }
+        for watcher in stopped { watcher.stop() }
+    }
+
+    /// Checkouts watched now. For tests.
+    var watchedCount: Int { watching.withLock { $0.count } }
 
     /// Throws when git ran out of time; any other failure is nil, no answer.
     private func read(_ worktree: String, base: String, key: String) throws -> DiffStat? {

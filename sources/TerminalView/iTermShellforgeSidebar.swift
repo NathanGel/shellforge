@@ -805,15 +805,17 @@ extension iTermShellforgeSidebar {
     }
 
     /// Each task's +n −m in every sidebar that can be seen — none for a window hidden, in the Dock or
-    /// covered — and the Mac's readings only while one can. DiffStats keeps an answer 5 s, 30 s
-    /// while the app is in the background, so this costs git that often at most.
+    /// covered — and the Mac's readings only while one can. DiffStats keeps an answer until its
+    /// worktree changes, and 5 s at least (30 s while the app is in the background), so this costs
+    /// git that often at most, and none for a worktree nobody touches.
     private static func refreshShownSidebars() {
         let background = !NSApp.isActive
         var anyShown = false
         for model in sidebars.allObjects {
             guard let view = sidebarViews.object(forKey: model), SidebarVisibility.isShowing(view) else { continue }
             anyShown = true
-            Task { await model.refreshDiffs(background: background) }
+            // No badge drawn — VS Code not installed, or another panel selected — reads no diff.
+            if ShellforgeSidebar.drawsDiffBadges(in: view) { Task { await model.refreshDiffs(background: background) } }
         }
         if anyShown == machine.paused {
             DLog("Shellforge: a sidebar shows: \(anyShown); the Mac's readings \(anyShown ? "resume" : "pause")")

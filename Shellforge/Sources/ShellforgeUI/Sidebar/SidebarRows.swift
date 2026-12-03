@@ -246,6 +246,8 @@ struct TaskRowView: View {
     var closeTitle = "Close Tab"
     /// Its worktree's lines against its base, for the VS Code badge; nil until read.
     var diff: DiffStat? = nil
+    /// Told when its VS Code badge comes on screen and leaves it.
+    var diffBadgeOnScreen: (Bool) -> Void = { _ in }
     /// Rearrange mode, greyed while another window is in it.
     var canRearrange = true
     var rearrange: () -> Void = {}
@@ -323,7 +325,8 @@ struct TaskRowView: View {
                       action: { ExternalLink.open(request.url) })
             }
             if parts.vsCode {
-                VSCodeBadge(folder: node.task.worktreePath, diff: diff, base: node.task.baseBranch, showsCounts: parts.counts)
+                VSCodeBadge(folder: node.task.worktreePath, diff: diff, base: node.task.baseBranch, showsCounts: parts.counts,
+                            onScreen: diffBadgeOnScreen)
             }
             if parts.branch {
                 // Asks for little room when tried, so a long name doesn't rule this line out; given

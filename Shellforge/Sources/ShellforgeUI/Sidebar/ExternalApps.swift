@@ -101,12 +101,17 @@ struct VSCodeBadge: View {
     var base = ""
     /// False on a row too narrow for the counts: the mark alone, its tooltip still saying them.
     var showsCounts = true
+    /// Told when the badge comes on screen (true) and leaves it: only a task whose badge is drawn
+    /// has its diff read.
+    var onScreen: (Bool) -> Void = { _ in }
 
     var body: some View {
         if OpenIn.vsCodeInstalled {
             Badge(nil, icon: .brand(Palette.vscode), help: Self.help(diff: diff, base: base),
                   diff: Self.shown(showsCounts ? diff : nil, base: base).map { Badge.Diff(added: $0.added, removed: $0.removed) }, style: .quiet,
                   action: { OpenIn.open(OpenIn.Item(title: "Open in VS Code", app: .vsCode, folder: folder)) })
+                .onAppear { onScreen(true) }
+                .onDisappear { onScreen(false) }
         }
     }
 

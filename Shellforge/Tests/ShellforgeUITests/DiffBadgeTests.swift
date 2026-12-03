@@ -61,6 +61,37 @@ import Testing
         #expect(await eventually { model.diffs[task.id] == DiffStat(added: 2, removed: 0) }, "opened: read without a tick")
     }
 
+    /// Once badges tell where they are, a task whose badge is scrolled away is not read; it keeps
+    /// its last badge, and is read again when its badge is back. A row redrawn can show its new
+    /// badge before the old one goes: still on screen.
+    @Test func aBadgeOffScreenIsNotRead() async throws {
+        let (model, task) = try await model()
+        model.diffBadge(task.id, onScreen: true)
+        await model.refreshDiffs()
+        #expect(model.diffs[task.id] == DiffStat(added: 0, removed: 0))
+        model.diffBadge(task.id, onScreen: true)
+        model.diffBadge(task.id, onScreen: false)
+        try "a\nb\n".write(toFile: task.worktreePath + "/new.txt", atomically: true, encoding: .utf8)
+        await model.refreshDiffs()
+        #expect(model.diffs[task.id] == DiffStat(added: 2, removed: 0), "one of its two badges still shows")
+        model.diffBadge(task.id, onScreen: false)
+        try "a\nb\nc\n".write(toFile: task.worktreePath + "/new.txt", atomically: true, encoding: .utf8)
+        await model.refreshDiffs()
+        #expect(model.diffs[task.id] == DiffStat(added: 2, removed: 0), "scrolled away: kept, not read")
+        model.diffBadge(task.id, onScreen: true)
+        await model.refreshDiffs()
+        #expect(model.diffs[task.id] == DiffStat(added: 3, removed: 0))
+    }
+
+    /// The badges are VS Code's, in Sessions: without VS Code, or with another panel selected,
+    /// none is drawn and none read.
+    @Test func badgesAreDrawnOnlyWithVSCodeInSessions() {
+        #expect(ShellforgeSidebar.drawsDiffBadges(vsCodeInstalled: true, panel: .sessions))
+        #expect(ShellforgeSidebar.drawsDiffBadges(vsCodeInstalled: true, panel: nil))
+        #expect(!ShellforgeSidebar.drawsDiffBadges(vsCodeInstalled: true, panel: .git))
+        #expect(!ShellforgeSidebar.drawsDiffBadges(vsCodeInstalled: false, panel: .sessions))
+    }
+
     /// Nothing changed, no base or no answer: the plain badge and its plain help.
     @Test func theBadgeHelpNamesTheBase() {
         #expect(VSCodeBadge.help(diff: DiffStat(added: 12, removed: 3), base: "main") == "Open in VS Code \u{2014} 12 added, 3 removed against main")
