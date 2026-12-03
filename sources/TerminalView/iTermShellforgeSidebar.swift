@@ -195,7 +195,7 @@ final class iTermShellforgeSidebar: NSObject {
         // A window opened after the schedule came due shows the note at once.
         feedback.refresh()
         watchClicks()
-        let view = ShellforgeSidebar.makeView(model: model, chooseFolder: FolderChooser.choose, hooks: hooks, machine: machine,
+        let view = ShellforgeSidebar.makeView(model: model, chooseFolder: { FolderChooser.choose() }, hooks: hooks, machine: machine,
                                           backpack: backpack, zoom: zoom, terminalMatch: iTermShellforgeTerminalMatch.settings, theme: iTermShellforgeThemes.settings,
                                           appDefaults: iTermUserDefaults.userDefaults(),
                                           feedback: feedback, activityOrder: activityOrder, files: files, git: git,
@@ -560,7 +560,10 @@ final class iTermShellforgeHost: TerminalHost {
     /// and types `command`, for the `shellforge-run` at the head of it to take.
     func openTab(in directory: String, taskId: UUID, projectId: UUID, title: String, command: String?, environment: [String: String],
                  beside: String?, launch: AgentLaunch?) {
-        guard let windowController, let base = ProfileModel.sharedInstance()?.defaultBookmark() else { return }
+        guard let windowController, let bookmark = ProfileModel.sharedInstance()?.defaultBookmark() else { return }
+        // The profile dictionary is copied, never shared: the completion below runs on the main
+        // thread, where it was made.
+        nonisolated(unsafe) let base = bookmark
         let profile = iTermShellforgeSidebar.taskTabProfile(base: base, directory: directory,
                                                             initialText: TabCommand.exporting(environment, then: command).map(TabCommand.initialText))
         iTermSessionLauncher.launchBookmark(profile, in: windowController, style: .tab, withURL: nil,
