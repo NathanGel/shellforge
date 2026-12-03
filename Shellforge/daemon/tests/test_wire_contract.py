@@ -22,7 +22,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, get_args
 
-from shellforged import protocol, service
+from shellforged import protocol, service, tunnels
 from shellforged.models import AgentKind, State
 from tests.conftest import wait_until
 from tests.fake_iterm import FakeIterm
@@ -95,6 +95,8 @@ async def emitted(make_service, monkeypatch) -> dict[str, str]:
     # Only this script ticks: a poll between its steps would make what each event carries depend
     # on timing.
     monkeypatch.setattr(service, "POLL_SECONDS", 3600)
+    # No ssh to run: the tunnel fails at once, the same way every run, and nothing reaches the network.
+    monkeypatch.setattr(tunnels, "SSH", "/nonexistent/ssh")
 
     async def no_pause(_seconds: float) -> None:
         await asyncio.sleep(0)
@@ -176,7 +178,7 @@ async def emitted(make_service, monkeypatch) -> dict[str, str]:
         svc.status.apply_report(gemini, "working")
         replies["sessions.list"] = await app.call("sessions.list")
         replies["usage.get"] = await app.call("usage.get")
-        # A tunnel whose ssh is not on the handed-in PATH: it fails at once, the same way every run.
+        # A tunnel with no ssh to run (SSH, above): it fails at once, the same way every run.
         replies["tunnels.start"] = await app.call("tunnels.start", {"alias": "db-staging", "environment": {"PATH": "/nonexistent"}})
         events[protocol.TUNNEL_CHANGED] = await app.event(protocol.TUNNEL_CHANGED, mark)
         await wait_until(lambda: svc.tunnels.list()[0]["state"] == "failed")

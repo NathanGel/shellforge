@@ -89,7 +89,7 @@
         "alias": "db-staging",
         "bytesIn": null,
         "bytesOut": null,
-        "error": "ssh isn’t on the login shell’s PATH.",
+        "error": "ssh isn’t at /nonexistent/ssh.",
         "heldBy": null,
         "needsInput": null,
         "since": 1000,
