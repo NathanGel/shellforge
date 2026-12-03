@@ -124,7 +124,7 @@ def test_rate_limits_are_not_reread_until_a_rollout_changes(tmp_path, monkeypatc
     files = CodexSessionFiles(root)
     reads = []
     real = CodexSessionFiles._lines_reverse
-    monkeypatch.setattr(CodexSessionFiles, "_lines_reverse", staticmethod(lambda p, *a: reads.append(p) or real(p, *a)))
+    monkeypatch.setattr(CodexSessionFiles, "_lines_reverse", staticmethod(lambda p, *a, **k: reads.append(p) or real(p, *a, **k)))
 
     first = files.rate_limits()
     assert files.rate_limits() == first and reads == [path]
@@ -134,7 +134,7 @@ def test_rate_limits_are_not_reread_until_a_rollout_changes(tmp_path, monkeypatc
         stream.write(json.dumps(rate_limited({"used_percent": 53.0, "window_minutes": 10080, "resets_at": 1})) + "\n")
     os.utime(path, ns=(path.stat().st_mtime_ns + 1, path.stat().st_mtime_ns + 1))
     limits, _ = files.rate_limits()
-    assert limits["primary"]["used_percent"] == 53.0 and reads == [path, path]
+    assert limits["primary"]["used_percent"] == 53.0 and reads == [path], "the append is read forward, not the file again"
 
 
 def test_rejects_non_finite_codex_context_numbers(tmp_path):
@@ -185,13 +185,13 @@ def test_context_is_not_reparsed_until_its_rollout_changes(tmp_path, monkeypatch
     files = CodexSessionFiles(root)
     reads = []
     real = CodexSessionFiles._lines_reverse
-    monkeypatch.setattr(CodexSessionFiles, "_lines_reverse", staticmethod(lambda p, *a: reads.append(p) or real(p, *a)))
+    monkeypatch.setattr(CodexSessionFiles, "_lines_reverse", staticmethod(lambda p, *a, **k: reads.append(p) or real(p, *a, **k)))
 
     assert files.context_percent("t") == 10
     assert files.context_percent("t") == 10 and reads == [path]
     with path.open("a") as stream:
         stream.write(json.dumps(token_count(20, 100)) + "\n")
-    assert files.context_percent("t") == 20 and reads == [path, path]
+    assert files.context_percent("t") == 20 and reads == [path], "the append is read forward, not the file again"
 
 
 def test_a_thread_without_a_rollout_is_not_searched_for_across_the_tree_every_tick(tmp_path):
@@ -302,11 +302,126 @@ def test_totals_are_not_reread_until_a_rollout_changes(tmp_path, monkeypatch):
     root, reads = tmp_path / "sessions", []
     write_rollout(root, "t1", [meta("t1"), totals(10, 0, 1)])
     files = CodexSessionFiles(root)
-    original = files._read_total
-    monkeypatch.setattr(files, "_read_total", lambda path: (reads.append(path), original(path))[1])
+    original = files._read_fresh
+    monkeypatch.setattr(files, "_read_fresh", lambda *a: (reads.append(a[0]), original(*a))[1])
     files.tally("t1")
     files.tally("t1")
     assert len(reads) == 1
+
+
+def grow(path, *records):
+    with path.open("a") as stream:
+        stream.write("".join((json.dumps(r) if isinstance(r, dict) else r) + "\n" for r in records))
+
+
+def count_reads(monkeypatch):
+    """Every byte the module reads from a rollout, by path."""
+    from pathlib import Path
+    read: dict = {}
+    real_open = Path.open
+
+    class Counting:
+        def __init__(self, stream, path):
+            self._stream, self._path = stream, path
+
+        def read(self, *a):
+            data = self._stream.read(*a)
+            read[self._path] = read.get(self._path, 0) + len(data)
+            return data
+
+        def __getattr__(self, name):
+            return getattr(self._stream, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return self._stream.__exit__(*a)
+
+    def counting_open(self, mode="r", *a, **k):
+        stream = real_open(self, mode, *a, **k)
+        return Counting(stream, self) if "b" in mode and self.suffix == ".jsonl" else stream
+
+    monkeypatch.setattr(Path, "open", counting_open)
+    return read
+
+
+def test_a_rollout_without_rate_limits_is_read_whole_once_then_only_its_new_end(tmp_path, monkeypatch):
+    """Codex signed in with an API key writes no rate limits: the rollout was read to its start on
+    every tick it grew. It is read whole once; from then on only what was appended."""
+    root = tmp_path / "sessions"
+    chatter = {"type": "response_item", "payload": {"type": "message", "content": "x" * 2000}}
+    path = write_rollout(root, "t", [token_count(10, 100), *[chatter] * 200])
+    size = path.stat().st_size
+    files = CodexSessionFiles(root)
+    read = count_reads(monkeypatch)
+    assert files.rate_limits() is None
+    assert read[path] >= size
+    read.clear()
+    grow(path, chatter, token_count(20, 100))
+    assert files.rate_limits() is None
+    assert read[path] < size // 10, "only the appended lines are read"
+    grow(path, limits(41.0))
+    assert files.rate_limits()[0]["primary"]["used_percent"] == 41.0
+
+
+def test_one_read_of_a_rollout_serves_its_limits_context_and_total(tmp_path, monkeypatch):
+    root = tmp_path / "sessions"
+    record = limits(12.0)
+    record["payload"]["info"]["total_token_usage"] = {"input_tokens": 30, "cached_input_tokens": 0, "output_tokens": 3}
+    write_rollout(root, "t", [meta("t"), record])
+    files = CodexSessionFiles(root)
+    reads = []
+    real = CodexSessionFiles._lines_reverse
+    monkeypatch.setattr(CodexSessionFiles, "_lines_reverse", staticmethod(lambda p, *a, **k: reads.append(p) or real(p, *a, **k)))
+    assert files.rate_limits()[0]["primary"]["used_percent"] == 12.0
+    assert files.context_percent("t") == 10
+    assert files.tally("t") == TokenTally(30, 0, 3)
+    assert len(reads) == 1
+
+
+def test_a_line_still_being_written_is_read_once_it_is_whole(tmp_path):
+    root = tmp_path / "sessions"
+    path = write_rollout(root, "t", [token_count(10, 100)])
+    files = CodexSessionFiles(root)
+    assert files.context_percent("t") == 10
+    line = json.dumps(token_count(30, 100))
+    with path.open("a") as stream:
+        stream.write(line[:15])
+    assert files.context_percent("t") == 10
+    with path.open("a") as stream:
+        stream.write(line[15:] + "\n")
+    assert files.context_percent("t") == 30
+
+
+def test_a_rollout_replaced_or_cut_short_is_read_again_from_its_end(tmp_path):
+    root = tmp_path / "sessions"
+    path = write_rollout(root, "t", [token_count(10, 100), token_count(20, 100)])
+    files = CodexSessionFiles(root)
+    assert files.context_percent("t") == 20
+    path.write_text(json.dumps(token_count(5, 100)) + "\n")  # shorter than the cursor
+    assert files.context_percent("t") == 5
+    replacement = path.with_name("replacement.tmp")
+    replacement.write_text(json.dumps(token_count(7, 100)) + "\n" + json.dumps(token_count(8, 100)) + "\n" * 5)
+    os.replace(replacement, path)  # another file in its place, longer than the cursor
+    assert files.context_percent("t") == 8
+
+
+def test_a_threads_day_directories_are_listed_again_only_when_one_changes(tmp_path, monkeypatch):
+    import pathlib
+    root = tmp_path / "sessions"
+    write_rollout(root, "t1", [meta("t1"), totals(10, 0, 1)])
+    files = CodexSessionFiles(root)
+    assert files.tally("t1") == TokenTally(10, 0, 1)
+    globs = []
+    real_glob = pathlib.Path.glob
+    monkeypatch.setattr(pathlib.Path, "glob", lambda self, *a, **k: globs.append(self) or real_glob(self, *a, **k))
+    assert files.tally("t1") == TokenTally(10, 0, 1)
+    assert globs == [], "nothing changed in any day directory"
+    child = write_rollout(root, "c1", [meta("c1", parent="t1"), totals(5, 0, 1)])
+    os.utime(child.parent, ns=(child.parent.stat().st_mtime_ns + 1,) * 2)
+    assert files.tally("t1") == TokenTally(15, 0, 2)
+    assert globs == [child.parent]
 
 
 def test_after_the_first_listing_only_recent_days_are_listed(tmp_path, monkeypatch):

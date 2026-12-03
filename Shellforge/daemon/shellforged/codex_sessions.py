@@ -1,9 +1,10 @@
 from __future__ import annotations
-import contextlib
 import json
 import math
+import os
 import time
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -28,7 +29,20 @@ CHILD_DAYS = 31
 # What every `token_count` record contains, so a line without it can be skipped unparsed.
 _TOKEN_COUNT = b'"token_count"'
 
-Stamp = tuple[Path, int, int]  # path, st_mtime_ns, st_size
+# How much of a rollout's new end is read at once.
+FORWARD_BLOCK = 1 << 20
+
+
+@dataclass(slots=True)
+class _Scan:
+    """What a rollout has said so far -- its newest rate limits, context fill and total -- and how far
+    it has been read: a rollout only grows, so the next read starts at `cursor`, never at its end
+    again. `cursor` is the end of its last whole line; `inode` tells a file put in its place."""
+    inode: int
+    cursor: int
+    limits: tuple[dict[str, Any], int | None] | None = None
+    context: int | None = None
+    total: TokenTally | None = None
 
 
 class CodexSessionFiles:
@@ -40,13 +54,15 @@ class CodexSessionFiles:
         self._missed: dict[str, float] = {}
         self._listed_at: float | None = None
         self._recent: list[Path] = []
-        # Thread id -> the rollout as last parsed, and the fill it gave.
-        self._context: dict[str, tuple[Stamp, int | None]] = {}
+        # Each rollout read so far: what it said and how far it was read (`_scan`).
+        self._scans: dict[Path, _Scan] = {}
+        # Each day directory as last listed, by its mtime: a rollout made in it changes that.
+        self._listings: dict[Path, tuple[int, list[Path]]] = {}
+        # Thread id -> the day directories' mtimes its descendants were last found under, and them.
+        self._families: dict[str, tuple[tuple[Path, tuple[int | None, ...]], list[Path]]] = {}
         # Each rollout's (thread id, session id, parent thread id), from its first record, which
         # never changes. Kept from the earliest day a running thread is on (`retain`).
         self._lineage: dict[Path, tuple[str | None, str | None, str | None]] = {}
-        # Rollout -> its stamp as last read, and the total it gave.
-        self._totals: dict[Path, tuple[Stamp, TokenTally | None]] = {}
         # Thread id -> the rollouts of its subagents as last found, for `retain`.
         self._children: dict[str, list[Path]] = {}
         # The rollouts `rate_limits()` last consulted, by (path, mtime), and what they said: the
@@ -56,19 +72,32 @@ class CodexSessionFiles:
 
     def retain(self, session_ids: set[str]) -> None:
         """Drops what is cached for threads no tab is running any more."""
-        for cache in (self._paths, self._missed, self._context, self._children):
+        for cache in (self._paths, self._missed, self._children, self._families):
             for session_id in cache.keys() - session_ids:
                 del cache[session_id]
-        kept = {*self._paths.values(), *(p for paths in self._children.values() for p in paths)}
-        for path in self._totals.keys() - kept:
-            del self._totals[path]
+        self._prune_scans()
         # A running thread's children are looked for from its day to CHILD_DAYS after it: lineage
         # outside every such window is never asked again; with no thread running, none is.
         starts = {day for path in self._paths.values() if path is not None and (day := self._day(path)) is not None}
+
+        def needed(day: date | None) -> bool:
+            return day is not None and any(start <= day <= start + timedelta(days=CHILD_DAYS) for start in starts)
+
         for path in list(self._lineage):
-            day = self._day(path)
-            if day is None or not any(start <= day <= start + timedelta(days=CHILD_DAYS) for start in starts):
+            if not needed(self._day(path)):
                 del self._lineage[path]
+        # A day directory's listing is kept while a thread's children or the rate limits may be looked for in it.
+        recent = min(date.today(), datetime.now(UTC).date()) - timedelta(days=RECENT_DAYS)
+        for folder in list(self._listings):
+            day = self._day(folder / "rollout")
+            if not needed(day) and (day is None or day < recent):
+                del self._listings[folder]
+
+    def _prune_scans(self) -> None:
+        """Drops what was read of rollouts that are no running thread's, no child's and no rate-limit candidate's."""
+        kept = {*self._paths.values(), *(p for paths in self._children.values() for p in paths), *self._recent}
+        for path in self._scans.keys() - kept:
+            del self._scans[path]
 
     def _day(self, path: Path) -> date | None:
         """The day directory a rollout is in."""
@@ -81,31 +110,73 @@ class CodexSessionFiles:
         path = self._path_for(session_id)
         if path is None:
             return None
+        scan = self._scan(path)
+        return scan.context if scan is not None else None
+
+    def _scan(self, path: Path) -> _Scan | None:
+        """What `path` has said so far, reading only what was added since it was last read. The first
+        read goes back from its end and stops once it has all three readings; later ones go forward
+        from the cursor over the lines appended since. None when it cannot be read."""
         try:
             st = path.stat()
         except OSError:
             return None
-        stamp = (path, st.st_mtime_ns, st.st_size)
-        cached = self._context.get(session_id)
-        if cached is not None and cached[0] == stamp:
-            return cached[1]
-        percent = self._read_context(path)
-        self._context[session_id] = (stamp, percent)
-        return percent
+        scan = self._scans.get(path)
+        if scan is not None and scan.inode == st.st_ino and st.st_size >= scan.cursor:
+            if st.st_size > scan.cursor:
+                self._read_forward(path, scan, st.st_size)
+            return scan
+        scan = self._scans[path] = self._read_fresh(path, st.st_ino, st.st_size)
+        return scan
 
-    def _read_context(self, path: Path) -> int | None:
-        for _, payload in self._token_counts(path):
-            info = payload.get("info")
-            last = info.get("last_token_usage") if isinstance(info, dict) else None
-            total = finite_number(last.get("total_tokens")) if isinstance(last, dict) else None
-            window = finite_number(info.get("model_context_window")) if isinstance(info, dict) else None
-            if total is None or window is None or window <= 0:
-                continue
-            percent = total / window * 100
-            if not math.isfinite(percent):
-                continue
-            return max(0, min(100, round(percent)))
-        return None
+    def _read_fresh(self, path: Path, inode: int, size: int) -> _Scan:
+        end = _whole_lines_end(path, size)
+        scan = _Scan(inode, end)
+        found_limits = found_context = found_total = False
+        for record, payload in self._token_counts(path, end):
+            if not found_limits and (limits := _limits_of(record, payload)) is not None:
+                scan.limits, found_limits = limits, True
+            if not found_context and (context := _context_of(payload)) is not None:
+                scan.context, found_context = context, True
+            if not found_total and (total := _total_of(payload)) is not None:
+                scan.total, found_total = total, True
+            if found_limits and found_context and found_total:
+                break
+        return scan
+
+    @staticmethod
+    def _read_forward(path: Path, scan: _Scan, size: int) -> None:
+        """The whole lines appended to `path` since `scan.cursor`, oldest first: each newer reading
+        replaces the one held. A line still being written waits for the next read."""
+        try:
+            with path.open("rb") as stream:
+                stream.seek(scan.cursor)
+                pending = b""
+                position = scan.cursor
+                while position < size:
+                    block = stream.read(min(FORWARD_BLOCK, size - position))
+                    if not block:
+                        break
+                    position += len(block)
+                    pending += block
+                    last = pending.rfind(b"\n")
+                    if last < 0:
+                        continue
+                    whole, pending = pending[:last], pending[last + 1:]
+                    scan.cursor += last + 1
+                    if _TOKEN_COUNT not in whole:
+                        continue
+                    for line in whole.split(b"\n"):
+                        if _TOKEN_COUNT in line and (parsed := _token_count(line)) is not None:
+                            record, payload = parsed
+                            if (limits := _limits_of(record, payload)) is not None:
+                                scan.limits = limits
+                            if (context := _context_of(payload)) is not None:
+                                scan.context = context
+                            if (total := _total_of(payload)) is not None:
+                                scan.total = total
+        except OSError:
+            return
 
     def tally(self, thread_id: str) -> TokenTally | None:
         """What the thread has spent with its subagents'. Codex keeps each child's tokens in the
@@ -120,8 +191,14 @@ class CodexSessionFiles:
     def _descendants(self, thread_id: str, path: Path) -> list[Path]:
         """The rollouts started under `thread_id` at any depth: a child names its parent thread
         (`parent_thread_id`, or its spawn's) and its conversation's root (`session_id`). A child starts
-        after its parent, so only the parent's day directory and the ones since are looked in."""
-        lineages = {p: self._lineage_of(p) for p in self._list_days_since(path) if p != path}
+        after its parent, so only the parent's day directory and the ones since are looked in. Found
+        again only once one of those directories has had a rollout added, or one's lineage was unknown."""
+        folders = self._day_folders_since(path)
+        key = (path, tuple(_mtime(folder) for folder in folders))
+        if (known := self._families.get(thread_id)) is not None and known[0] == key:
+            return known[1]
+        listed = [p for folder in folders for p in self._list_dir(folder)]
+        lineages = {p: self._lineage_of(p) for p in listed if p != path}
         family, found = {thread_id}, set()
         grew = True
         while grew:
@@ -132,16 +209,20 @@ class CodexSessionFiles:
                     grew = True
                     if own:
                         family.add(own)
-        return sorted(found)
+        children = sorted(found)
+        # A rollout whose first line was not written yet may turn out a child: asked again next time.
+        if all(p in self._lineage for p in lineages):
+            self._families[thread_id] = (key, children)
+        else:
+            self._families.pop(thread_id, None)
+        return children
 
-    def _list_days_since(self, path: Path) -> list[Path]:
-        """The rollouts in `path`'s day directory and each one after it, up to today (local or UTC)."""
-        try:
-            first = date(*map(int, path.relative_to(self.root).parts[:3]))
-        except (ValueError, TypeError):
+    def _day_folders_since(self, path: Path) -> list[Path]:
+        """`path`'s day directory and each one after it, up to today (local or UTC)."""
+        if (first := self._day(path)) is None:
             return []
-        last = max(date.today(), datetime.now(UTC).date())
-        return self._list_days(first, min(last, first + timedelta(days=CHILD_DAYS)))
+        last = min(max(date.today(), datetime.now(UTC).date()), first + timedelta(days=CHILD_DAYS))
+        return [self.root / f"{first + timedelta(days=offset):%Y/%m/%d}" for offset in range((last - first).days + 1)]
 
     def _list_recent_days(self) -> list[Path]:
         """The rollouts in the directories of the last RECENT_DAYS days and today, local or UTC."""
@@ -152,8 +233,22 @@ class CodexSessionFiles:
         """The rollouts in the day directories from `first` to `last`, both included."""
         found: list[Path] = []
         for offset in range((last - first).days + 1):
-            with contextlib.suppress(OSError):
-                found += (self.root / f"{first + timedelta(days=offset):%Y/%m/%d}").glob("rollout-*.jsonl")
+            found += self._list_dir(self.root / f"{first + timedelta(days=offset):%Y/%m/%d}")
+        return found
+
+    def _list_dir(self, folder: Path) -> list[Path]:
+        """The rollouts in one day directory, listed again only once its mtime changes: a rollout
+        added to it, or one removed."""
+        if (mtime := _mtime(folder)) is None:
+            self._listings.pop(folder, None)
+            return []
+        if (listing := self._listings.get(folder)) is not None and listing[0] == mtime:
+            return listing[1]
+        try:
+            found = list(folder.glob("rollout-*.jsonl"))
+        except OSError:
+            return []
+        self._listings[folder] = (mtime, found)
         return found
 
     def _lineage_of(self, path: Path) -> tuple[str | None, str | None, str | None]:
@@ -165,32 +260,9 @@ class CodexSessionFiles:
         return lineage or (None, None, None)
 
     def _total(self, path: Path) -> TokenTally | None:
-        """The rollout's own spend, cached until the file changes."""
-        try:
-            st = path.stat()
-        except OSError:
-            return None
-        stamp = (path, st.st_mtime_ns, st.st_size)
-        if (cached := self._totals.get(path)) is not None and cached[0] == stamp:
-            return cached[1]
-        total = self._read_total(path)
-        self._totals[path] = (stamp, total)
-        return total
-
-    def _read_total(self, path: Path) -> TokenTally | None:
-        """The newest `total_token_usage`. Its `input_tokens` already counts the cache
-        (`total_tokens` = input + output in every rollout measured)."""
-        for _, payload in self._token_counts(path):
-            info = payload.get("info")
-            usage = info.get("total_token_usage") if isinstance(info, dict) else None
-            if not isinstance(usage, dict):
-                continue
-            spent_in, spent_out = whole_count(usage.get("input_tokens")), whole_count(usage.get("output_tokens"))
-            if spent_in is None or spent_out is None:
-                continue
-            read, written = whole_count(usage.get("cached_input_tokens")), whole_count(usage.get("cache_write_input_tokens")) or 0
-            return TokenTally(spent_in, None if read is None else read + written, spent_out)
-        return None
+        """The rollout's own spend, as far as it has been read."""
+        scan = self._scan(path)
+        return scan.total if scan is not None else None
 
     def rate_limits(self) -> tuple[dict[str, Any], int | None] | None:
         """The newest `rate_limits` block any Codex session has written, with the record's own
@@ -203,14 +275,15 @@ class CodexSessionFiles:
         if newest == self._limits_seen:
             return self._limits_answer
         self._limits_seen, self._limits_answer = newest, self._read_rate_limits([path for path, _ in newest])
+        self._prune_scans()
         return self._limits_answer
 
     def _read_rate_limits(self, paths: list[Path]) -> tuple[dict[str, Any], int | None] | None:
+        """The newest rate limits of the first of `paths` that has any. A rollout without one is read
+        to its start once, and from then on only as far as it has grown."""
         for path in paths:
-            for record, payload in self._token_counts(path):
-                limits = payload.get("rate_limits")
-                if isinstance(limits, dict):
-                    return limits, _epoch(record.get("timestamp"))
+            if (scan := self._scan(path)) is not None and scan.limits is not None:
+                return scan.limits
         return None
 
     def _newest_rollouts(self, count: int) -> tuple[tuple[Path, int], ...]:
@@ -260,36 +333,29 @@ class CodexSessionFiles:
         days = {datetime.now().strftime("%Y/%m/%d"), datetime.now(UTC).strftime("%Y/%m/%d")}
         found: list[Path] = []
         for day in days:
-            with contextlib.suppress(OSError):
-                found += (self.root / day).glob("rollout-*.jsonl")
+            found += self._list_dir(self.root / day)
         return found
 
     @classmethod
-    def _token_counts(cls, path: Path) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
-        """Every `token_count` event of a rollout, newest first, with the record that carries it."""
+    def _token_counts(cls, path: Path, end: int | None = None) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
+        """Every `token_count` event of a rollout, newest first, with the record that carries it; only
+        those before byte `end`, when given."""
         # Most of a rollout is messages and tool output: parsing them to find that they are not
         # token counts made a rollout with none cost tens of milliseconds a megabyte.
-        for line in cls._lines_reverse(path, _TOKEN_COUNT):
-            try:
-                record = json.loads(line)
-            except (UnicodeDecodeError, ValueError):
-                continue
-            if not isinstance(record, dict) or record.get("type") != "event_msg":
-                continue
-            payload = record.get("payload")
-            if isinstance(payload, dict) and payload.get("type") == "token_count":
-                yield record, payload
+        for line in cls._lines_reverse(path, _TOKEN_COUNT, end=end):
+            if (parsed := _token_count(line)) is not None:
+                yield parsed
 
     @staticmethod
-    def _lines_reverse(path: Path, containing: bytes = b"", block_size: int = 64 * 1024) -> Iterator[bytes]:
+    def _lines_reverse(path: Path, containing: bytes = b"", block_size: int = 64 * 1024,
+                       end: int | None = None) -> Iterator[bytes]:
         """The lines of `path` that contain `containing`, last first. A block holding none is not
         even split into lines. A line longer than a block is kept as its blocks, newest read first,
         and joined once its start is found: only each new block is searched for a newline, so one
-        long record costs its length, not its length squared."""
+        long record costs its length, not its length squared. With `end`, only the bytes before it."""
         try:
             with path.open("rb") as stream:
-                stream.seek(0, 2)
-                position = stream.tell()
+                position = stream.seek(0, os.SEEK_END) if end is None else end
                 # The line being read, which began in a block not read yet: its pieces, last first.
                 pending: list[bytes] = []
                 while position > 0:
@@ -317,6 +383,70 @@ class CodexSessionFiles:
                     yield line
         except OSError:
             return
+
+
+def _whole_lines_end(path: Path, size: int, block_size: int = 64 * 1024) -> int:
+    """Where the last whole line of `path`'s first `size` bytes ends: just after its last newline, 0 for none."""
+    try:
+        with path.open("rb") as stream:
+            position = size
+            while position > 0:
+                step = min(block_size, position)
+                position -= step
+                stream.seek(position)
+                if (last := stream.read(step).rfind(b"\n")) >= 0:
+                    return position + last + 1
+    except OSError:
+        pass
+    return 0
+
+
+def _token_count(line: bytes) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """The record and payload of a `token_count` event line, None for any other line."""
+    try:
+        record = json.loads(line)
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(record, dict) or record.get("type") != "event_msg":
+        return None
+    payload = record.get("payload")
+    if isinstance(payload, dict) and payload.get("type") == "token_count":
+        return record, payload
+    return None
+
+
+def _limits_of(record: dict[str, Any], payload: dict[str, Any]) -> tuple[dict[str, Any], int | None] | None:
+    """A token count's account rate limits, with the record's own timestamp as their age."""
+    limits = payload.get("rate_limits")
+    return (limits, _epoch(record.get("timestamp"))) if isinstance(limits, dict) else None
+
+
+def _context_of(payload: dict[str, Any]) -> int | None:
+    """How full the context window was at a token count, in whole percent."""
+    info = payload.get("info")
+    last = info.get("last_token_usage") if isinstance(info, dict) else None
+    total = finite_number(last.get("total_tokens")) if isinstance(last, dict) else None
+    window = finite_number(info.get("model_context_window")) if isinstance(info, dict) else None
+    if total is None or window is None or window <= 0:
+        return None
+    percent = total / window * 100
+    if not math.isfinite(percent):
+        return None
+    return max(0, min(100, round(percent)))
+
+
+def _total_of(payload: dict[str, Any]) -> TokenTally | None:
+    """A token count's `total_token_usage`. Its `input_tokens` already counts the cache
+    (`total_tokens` = input + output in every rollout measured)."""
+    info = payload.get("info")
+    usage = info.get("total_token_usage") if isinstance(info, dict) else None
+    if not isinstance(usage, dict):
+        return None
+    spent_in, spent_out = whole_count(usage.get("input_tokens")), whole_count(usage.get("output_tokens"))
+    if spent_in is None or spent_out is None:
+        return None
+    read, written = whole_count(usage.get("cached_input_tokens")), whole_count(usage.get("cache_write_input_tokens")) or 0
+    return TokenTally(spent_in, None if read is None else read + written, spent_out)
 
 
 def _mtime(path: Path) -> int | None:
