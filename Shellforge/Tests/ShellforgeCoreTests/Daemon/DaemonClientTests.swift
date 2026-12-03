@@ -42,7 +42,7 @@ final class DaemonClientTests {
     init() {
         let path = "/tmp/sf-test-\(UUID().uuidString.prefix(8)).sock"
         server = FakeSocketServer(path: path); server.start()
-        client = DaemonClient(socketPath: path)
+        client = DaemonClient(socketPath: path, trustsPeer: { _ in true })
     }
     deinit { client.disconnect(); server.stop() }
 
@@ -123,6 +123,32 @@ final class DaemonClientTests {
         try client.connect()
         #expect(server.waitForClient(timeout: 2))
         try await client.armLaunch(session: "SESSION-GUID", agentId: "gemini", environment: ["GEMINI_API_KEY": "placeholder"])
+    }
+
+    /// Whoever serves the socket, this app's helper or a process that listened there first, is asked
+    /// about by the connection's own peer pid; one this app did not launch is handed no secret, and
+    /// the request is never written.
+    @Test func aPeerThisAppDidNotLaunchIsHandedNoSecret() async throws {
+        server.handler = { req in ["id": req["id"]!, "result": ["changed": 1]] }
+        let asked = Locked<[pid_t]>([])
+        let untrusting = DaemonClient(socketPath: server.path, trustsPeer: { pid in
+            asked.withLock { $0.append(pid) }
+            return HelperTrust.isLaunchedHelper(pid)
+        })
+        defer { untrusting.disconnect() }
+        try untrusting.connect()
+        #expect(server.waitForClient(timeout: 2))
+        #expect(asked.withLock { $0 } == [getpid()], "the fake serves from this process")
+        #expect(!untrusting.peerIsTrusted)
+        await #expect(throws: DaemonError(code: .untrustedHelper, message: "agents.armLaunch not sent: the helper on \(server.path), pid \(getpid()), is not one this app launched")) {
+            try await untrusting.armLaunch(session: "S", agentId: "gemini", environment: ["GEMINI_API_KEY": "placeholder"])
+        }
+        await #expect(throws: DaemonError.self) {
+            try await untrusting.startTunnel(alias: "db", environment: ["SSH_AUTH_SOCK": "/tmp/agent.sock"])
+        }
+        // What carries no secret still goes.
+        _ = try await untrusting.markSeen(sessions: ["A"])
+        #expect(server.received.map { $0["method"] as? String } == ["sessions.markSeen"])
     }
 
     /// An agent with no environment is still armed: the runner always sets `SHELLFORGE_AGENT_ID`.

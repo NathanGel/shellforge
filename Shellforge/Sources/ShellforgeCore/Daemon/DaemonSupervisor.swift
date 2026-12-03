@@ -171,12 +171,18 @@ public final class DaemonSupervisor: Sendable {
             child = try ChildProcess.launch(python.path, arguments ?? Self.arguments(supportDirectory: supportDirectory, socketPath: socketPath, hookPort: hookPort),
                                             environment: Self.daemonEnvironment(inheriting: ProcessInfo.processInfo.environment),
                                             directory: daemonDir.path, output: openLog()) { [weak self] child, status in
+                // At once, not on the queue: its pid is free for another process from now on.
+                HelperTrust.ended(child.pid)
                 self?.queue.async { [weak self] in self?.exited(child, status: status) }
             }
         } catch {
             recordFailure(message: error.localizedDescription)
             return
         }
+        // Before `.listening`, the first the app connects on: only this helper is handed secrets.
+        HelperTrust.started(child.pid)
+        // One that already ended may have been forgotten before it was added.
+        if child.waitForExit(until: .now()) { HelperTrust.ended(child.pid) }
         state.withLock { $0.process = child; $0.startedAt = Date() }
         onStateChange(.running(pid: child.pid))
         awaitListening(child)

@@ -92,5 +92,8 @@ extension DaemonError {
         public static let connect: Code = "connect"
         /// The request could not be written to the socket.
         public static let write: Code = "write"
+        /// A request that carries a secret, not sent: the helper on the socket is not one this app
+        /// launched (`HelperTrust`).
+        public static let untrustedHelper: Code = "untrusted_helper"
     }
 }

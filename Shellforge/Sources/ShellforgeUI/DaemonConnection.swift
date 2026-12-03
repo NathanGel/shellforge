@@ -24,13 +24,17 @@ final class DaemonConnection {
     private let now: @Sendable () -> ContinuousClock.Instant
     private var lifetime: Task<Void, Never>?
     private var client: DaemonClient?
+    /// Whether a connection's peer may be handed a secret (`DaemonClient.trustsPeer`).
+    private let trustsPeer: @Sendable (pid_t) -> Bool
 
     init(socketPath: String, onClient: @escaping @MainActor (DaemonClient?) -> Void,
          onStatus: @escaping @MainActor (HelperStatus) -> Void, onEvent: @escaping @MainActor (DaemonEvent) -> Void,
          backoff: @escaping @Sendable (_ attempt: Int) -> TimeInterval = { Backoff.delay(attempt: $0) },
          steadyAfter: Duration = .seconds(5), refusalGrace: Duration = .zero,
-         now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }) {
+         now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
+         trustsPeer: @escaping @Sendable (pid_t) -> Bool = HelperTrust.isLaunchedHelper) {
         self.socketPath = socketPath
+        self.trustsPeer = trustsPeer
         self.onClient = onClient
         self.onStatus = onStatus
         self.onEvent = onEvent
@@ -71,7 +75,7 @@ final class DaemonConnection {
         var recordsConnectFailure = true
         let began = now()
         while !Task.isCancelled {
-            let connection = DaemonClient(socketPath: socketPath)
+            let connection = DaemonClient(socketPath: socketPath, trustsPeer: trustsPeer)
             client = connection
             var attached: ContinuousClock.Instant?
             let statuses = HeldStatus(holding: mismatched, onStatus: onStatus)

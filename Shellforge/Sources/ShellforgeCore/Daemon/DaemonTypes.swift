@@ -180,6 +180,7 @@ public struct DaemonError: Error, Equatable, LocalizedError, CustomStringConvert
         case .disconnected, .connect, .socket, .write, .connectionUsed: "Shellforge’s helper isn’t connected."
         case .unknownMethod, .incompatible: "Shellforge’s helper is from another version."
         case .badParams, .protocol: "Shellforge’s helper couldn’t read the request."
+        case .untrustedHelper: "Shellforge didn’t start the helper it’s connected to, so nothing private was sent to it."
         default: "Shellforge’s helper ran into a problem."
         }
     }

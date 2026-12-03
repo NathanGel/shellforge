@@ -157,7 +157,7 @@ import os
     @Test func tunnelsStartWithTheLoginEnvironmentAndStopByAlias() async throws {
         let server = server()
         let link = DaemonLink(socketPath: server.path, daemonDir: nil, findPython: { nil }, reports: { [] },
-                              environment: { ["PATH": "/opt/bin", "SSH_AUTH_SOCK": "/tmp/agent"] })
+                              environment: { ["PATH": "/opt/bin", "SSH_AUTH_SOCK": "/tmp/agent"] }, trustsHelper: { _ in true })
         defer { link.shutdown(); server.stop() }
         link.supervisorChanged(.listening(pid: 1))
         #expect(await eventually { link.status == .connected })
@@ -186,7 +186,7 @@ import os
 
     @Test func aRefusedTunnelStartIsSaid() async throws {
         let server = tunnelRefusingServer()
-        let link = DaemonLink(socketPath: server.path, daemonDir: nil, findPython: { nil }, reports: { [] }, environment: { [:] })
+        let link = DaemonLink(socketPath: server.path, daemonDir: nil, findPython: { nil }, reports: { [] }, environment: { [:] }, trustsHelper: { _ in true })
         defer { link.shutdown(); server.stop() }
         link.supervisorChanged(.listening(pid: 1))
         #expect(await eventually { link.status == .connected })
@@ -198,7 +198,7 @@ import os
     /// neither shows an old failure nor hides its own load problem behind it.
     @Test func aWindowOpenedLaterHearsNoOldTunnelError() async throws {
         let server = tunnelRefusingServer()
-        let link = DaemonLink(socketPath: server.path, daemonDir: nil, findPython: { nil }, reports: { [] }, environment: { [:] })
+        let link = DaemonLink(socketPath: server.path, daemonDir: nil, findPython: { nil }, reports: { [] }, environment: { [:] }, trustsHelper: { _ in true })
         defer { link.shutdown(); server.stop() }
         link.supervisorChanged(.listening(pid: 1))
         #expect(await eventually { link.status == .connected })
@@ -249,7 +249,7 @@ import os
 
     @Test func anArmedLaunchReachesTheHelperAndARefusalIsSaid() async throws {
         let server = rejectingServer(code: "bad_params", method: "agents.armLaunch")
-        let link = DaemonLink(socketPath: server.path, daemonDir: nil, findPython: { nil }, reports: { [] })
+        let link = DaemonLink(socketPath: server.path, daemonDir: nil, findPython: { nil }, reports: { [] }, trustsHelper: { _ in true })
         defer { link.shutdown(); server.stop() }
         link.supervisorChanged(.listening(pid: 1))
         #expect(await eventually { link.status == .connected })
@@ -257,6 +257,28 @@ import os
         #expect(await eventually { link.launchError == "Couldn’t start gemini: Shellforge’s helper couldn’t read the request." })
         let armed = server.received.first { $0["method"] as? String == "agents.armLaunch" }?["params"] as? [String: Any]
         #expect(armed?["sessionId"] as? String == "S" && armed?["agentId"] as? String == "gemini")
+    }
+
+    /// A helper serving the socket that this app did not launch (another process listening there
+    /// first) still gets the app's sessions, but no secret: the launch and the tunnel are refused
+    /// before anything is written, and the sidebar says why.
+    @Test func aHelperThisAppDidNotLaunchIsHandedNoSecret() async throws {
+        let server = server()
+        let asked = Locked<[pid_t]>([])
+        let link = DaemonLink(socketPath: server.path, daemonDir: nil, findPython: { nil }, reports: { [] },
+                              environment: { ["SSH_AUTH_SOCK": "/tmp/agent"] },
+                              trustsHelper: { pid in asked.withLock { $0.append(pid) }; return HelperTrust.isLaunchedHelper(pid) })
+        defer { link.shutdown(); server.stop() }
+        link.supervisorChanged(.adopted)
+        #expect(await eventually { link.status == .connected })
+        link.armLaunch(session: "S", agentId: "gemini", environment: ["API_KEY": "placeholder"])
+        link.startTunnel(alias: "db", keepRunning: false)
+        let refused = "Shellforge didn’t start the helper it’s connected to, so nothing private was sent to it."
+        #expect(await eventually { link.launchError == "Couldn’t start gemini: \(refused)" })
+        #expect(await eventually { link.tunnelError == "Couldn’t start tunnel db: \(refused)" })
+        #expect(!server.received.contains { ["agents.armLaunch", "tunnels.start"].contains($0["method"] as? String) })
+        // The fake serves from this process: the pid asked about is the connection's own peer.
+        #expect(asked.withLock { $0 }.first == getpid())
     }
 
     /// The daemon's answer to `sessions.update`, as a fake server gives it.

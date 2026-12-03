@@ -48,6 +48,11 @@ public final class DaemonClient: Sendable {
         var events: AsyncStream<DaemonEvent>.Continuation?
         /// Why the stream was finished: set by the disconnect that finished it, and never again.
         var ending: Ending?
+        /// The process at the other end, as the kernel gave it when this connected; 0 before then or
+        /// where it could not be read.
+        var peer: pid_t = 0
+        /// Whether that process may be handed a secret (`trustsPeer`), decided once, at connect.
+        var peerTrusted = false
     }
     private let state: Locked<State>
     /// A helper whose loop is stuck still has its process and its socket, so neither the supervisor
@@ -90,11 +95,19 @@ public final class DaemonClient: Sendable {
     public var ending: Ending? { state.withLock { $0.ending } }
     /// The connection's descriptor, -1 when there is none: a test reads its flags.
     var descriptor: Int32 { state.withLock { $0.fd } }
+    /// Whether the process this connected to may be handed a secret: false until connected.
+    public var peerIsTrusted: Bool { state.withLock { $0.peerTrusted } }
+    /// Asked once per connection with its peer's pid; `HelperTrust.isLaunchedHelper` in the app.
+    private let trustsPeer: @Sendable (pid_t) -> Bool
 
-    public init(socketPath: String, requestTimeout: TimeInterval = 15, livenessTimeout: TimeInterval = 3) {
+    /// `trustsPeer`: whether the process at the other end of the connection may be handed a secret
+    /// (`startTunnel`, `armLaunch`); a test's fake server, in its own process, passes its own.
+    public init(socketPath: String, requestTimeout: TimeInterval = 15, livenessTimeout: TimeInterval = 3,
+                trustsPeer: @escaping @Sendable (pid_t) -> Bool = HelperTrust.isLaunchedHelper) {
         self.socketPath = socketPath
         self.requestTimeout = requestTimeout
         self.livenessTimeout = livenessTimeout
+        self.trustsPeer = trustsPeer
         let stream = AsyncStream<DaemonEvent>.makeStream(bufferingPolicy: .bufferingOldest(512))
         self.events = stream.stream
         self.state = Locked(State(events: stream.continuation))
@@ -138,9 +151,18 @@ public final class DaemonClient: Sendable {
             throw DaemonError(code: .connect, message: reason)
         }
         _ = fcntl(s, F_SETFL, flags)
+        // This connection's own peer, not a probe's: whoever answers on it is who a secret would reach.
+        var peer: pid_t = 0
+        var peerSize = socklen_t(MemoryLayout<pid_t>.size)
+        if getsockopt(s, SOL_LOCAL, LOCAL_PEERPID, &peer, &peerSize) != 0 { peer = 0 }
+        let trusted = peer > 0 && trustsPeer(peer)
+        if !trusted {
+            daemonLog.notice("The helper on the socket, pid \(peer), is not one this app launched: no secret goes to it")
+        }
         let generation: Int? = state.withLock { state in
             guard state.events != nil else { return nil }
             state.generation += 1; state.fd = s
+            state.peer = peer; state.peerTrusted = trusted
             return state.generation
         }
         guard let generation else {
@@ -524,6 +546,7 @@ public final class DaemonClient: Sendable {
     /// Starts the `~/.ssh/config` host `alias` as a tunnel, run with `environment` — the app's login
     /// shell's, which the daemon, started from launchd's, does not have.
     public func startTunnel(alias: String, environment: [String: String], keepRunning: Bool = false) async throws {
+        try requireTrustedPeer(.tunnelsStart)
         _ = try await request(.tunnelsStart, params: TunnelStartParams(alias: alias, environment: environment, keepRunning: keepRunning),
                               as: OkResult.self)
     }
@@ -542,7 +565,20 @@ public final class DaemonClient: Sendable {
     /// included: `shellforge-run` in that tab takes it from the helper once, within a minute, so no
     /// value is typed into the shell. Never logged: a failure logs only the helper's code and words.
     public func armLaunch(session: String, agentId: String, environment: [String: String]) async throws {
+        try requireTrustedPeer(.agentsArmLaunch)
         _ = try await request(.agentsArmLaunch, params: ArmLaunchParams(sessionId: session, agentId: agentId, environment: environment),
                               as: OkResult.self)
+    }
+
+    /// Before a request that carries a secret: refused, and said in the error log, unless the
+    /// process this connected to is a helper this app launched (`HelperTrust`). A client not yet
+    /// connected sends nothing either way, and says so as any request would.
+    private func requireTrustedPeer(_ method: DaemonMethod) throws {
+        let (fd, peer, trusted) = state.withLock { ($0.fd, $0.peer, $0.peerTrusted) }
+        guard fd >= 0, !trusted else { return }
+        let error = DaemonError(code: .untrustedHelper,
+                                message: "\(method.rawValue) not sent: the helper on \(socketPath), pid \(peer), is not one this app launched")
+        ErrorLogging.record("daemon", error.message)
+        throw Self.logged(error, method)
     }
 }

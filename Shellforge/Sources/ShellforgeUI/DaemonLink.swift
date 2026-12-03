@@ -24,6 +24,9 @@ public final class DaemonLink: ObservableObject {
     private let reports: @MainActor () -> [SessionReport]
     /// The login shell's environment, which tunnels start with: the helper has none of its own.
     private let environment: @Sendable () -> [String: String]
+    /// Whether the helper on the socket may be handed a secret: one this app launched
+    /// (`HelperTrust`), unless a test says otherwise for its fake server.
+    private let trustsHelper: @Sendable (pid_t) -> Bool
     private var supervisor: DaemonSupervisor?
     private var connection: DaemonConnection?
     private var client: DaemonClient?
@@ -39,13 +42,15 @@ public final class DaemonLink: ObservableObject {
     /// unless given; `socketPath`, a test's socket in place of the folder's.
     public init(support: ShellforgeSupport = ShellforgePaths.current, socketPath: String? = nil, daemonDir: URL?,
                 findPython: @escaping @Sendable () -> URL?, reports: @escaping @MainActor () -> [SessionReport],
-                environment: @escaping @Sendable () -> [String: String] = { [:] }) {
+                environment: @escaping @Sendable () -> [String: String] = { [:] },
+                trustsHelper: @escaping @Sendable (pid_t) -> Bool = HelperTrust.isLaunchedHelper) {
         self.support = support
         self.socketPath = socketPath ?? support.socketPath
         self.daemonDir = daemonDir
         self.findPython = findPython
         self.reports = reports
         self.environment = environment
+        self.trustsHelper = trustsHelper
     }
 
     /// Looks for Python off the main thread — a login shell and a check per candidate — then starts
@@ -218,7 +223,8 @@ public final class DaemonLink: ObservableObject {
                     onClient: { [weak self] in self?.attached($0) },
                     onStatus: { [weak self] in self?.connectionSaid($0) },
                     onEvent: { [weak self] in self?.store.apply($0) },
-                    refusalGrace: state == .adopted ? DaemonConnection.adoptedRefusalGrace : .zero)
+                    refusalGrace: state == .adopted ? DaemonConnection.adoptedRefusalGrace : .zero,
+                    trustsPeer: trustsHelper)
             }
             connection?.start()
         // One failure is a restart in progress; from the second on the helper is stuck.

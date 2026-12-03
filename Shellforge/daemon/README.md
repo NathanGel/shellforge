@@ -64,6 +64,13 @@ tab and one agent, single-use, held in memory for at most 60 seconds and never l
 `shellforge-run` in that tab takes it (`agents.takeLaunch`, `run_agent.py`) and execs the agent,
 so no value is typed, shown in scrollback or kept in shell history.
 
+The app checks the other way too: it sends `agents.armLaunch` and `tunnels.start` (the login
+environment) only over a connection whose peer pid (`LOCAL_PEERPID`, read on that connection) is a
+helper it launched itself and has not seen end (`HelperTrust` in the Swift package). A helper it
+adopted from elsewhere, or one run by hand, still gets the sessions and answers the rest, but those
+two calls are refused before anything is written, with a line in the error log and the reason in
+the sidebar.
+
 ## Hook receiver
 
 The daemon listens on `127.0.0.1:<hookPort>` (default 47831) for eight POST
