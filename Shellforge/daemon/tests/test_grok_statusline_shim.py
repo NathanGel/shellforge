@@ -145,6 +145,16 @@ def test_shim_runs_usr_bin_curl_not_the_first_on_path(home, daemon, tmp_path):
     assert not (tmp_path / "path-curl-ran").exists()
 
 
+def test_a_large_payload_reaches_the_daemon_and_the_original_whole(home, daemon):
+    # Read in chunks, not a byte at a time: every byte still arrives, in both places.
+    payload = {**PAYLOAD, "padding": "x" * 200_000}
+    installed = home / "Library" / "Application Support" / "Shellforge"
+    (installed / "grok-statusline-original.cmd").write_text("cat > \"$HOME/original-input.json\"")
+    run_shim(home, payload=payload)
+    assert (home / "original-input.json").read_text() == json.dumps(payload)
+    assert wait_for(daemon)[0][2] == payload
+
+
 def test_a_session_id_with_a_line_break_cannot_add_a_header(home, daemon):
     run_shim(home, extra_env={"ITERM_SESSION_ID": "a\r\nX-Evil: 1"})
     _, headers, _ = wait_for(daemon)[0]

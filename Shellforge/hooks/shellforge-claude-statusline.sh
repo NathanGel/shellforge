@@ -8,9 +8,10 @@
 # sourcing the user's rc files, stdin is read with a builtin rather than a forked `cat`, and the
 # two things it needs are plain-text files ClaudeDriver writes in the support folder: the hook port
 # (ShellforgePaths.hookPortURL; no port, or anything but one, no post) and the user's original
-# command, run through `sh -c` as the agent itself would run it. The builtin `read` takes its
-# input a byte at a time, so it costs more than the `cat` fork it replaces once a payload passes
-# about 10 KB (33 ms against 10 ms at 60 KB, measured); a tick's payload is a few KB.
+# command, run through `sh -c` as the agent itself would run it. stdin is read with zsh/system's
+# `sysread`, 64 KB a call: the builtin `read -d ''` takes its input a byte at a time, one syscall
+# per byte, which costs more than a `cat` fork once a payload passes about 10 KB (33 ms against
+# 10 ms at 60 KB, measured). `sysread` keeps every byte, trailing newlines included.
 # The redirection wraps the whole backgrounded pipeline, not just curl: a redirection written after
 # only the last command leaves printf's stderr pointed at this script's own — a grandchild holding
 # that pipe open past the parent's exit, exactly the pattern ProcessRunner.swift warns about.
@@ -20,7 +21,12 @@ set -u
 # otherwise start each other for ever. The variable reaches the chain through the environment.
 [ -n "${SHELLFORGE_STATUSLINE_ACTIVE-}" ] && exit 0
 export SHELLFORGE_STATUSLINE_ACTIVE=1
-IFS= read -r -d '' INPUT || true
+INPUT="" CHUNK=""
+if zmodload -F zsh/system b:sysread 2>/dev/null; then
+  while sysread -s 65536 CHUNK 2>/dev/null; do INPUT+=$CHUNK; done
+else
+  IFS= read -r -d '' INPUT || true
+fi
 # A dev build sets SHELLFORGE_SUPPORT to its own folder in its terminals, so the post goes to its
 # helper; unset, the installed app's. The user's original command describes a global settings
 # file, so it is always the installed app's record.

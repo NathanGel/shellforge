@@ -16,7 +16,13 @@ set -u
 # otherwise start each other for ever. The variable reaches the chain through the environment.
 [ -n "${SHELLFORGE_STATUSLINE_ACTIVE-}" ] && exit 0
 export SHELLFORGE_STATUSLINE_ACTIVE=1
-IFS= read -r -d '' INPUT || true
+# Read 64 KB a call with zsh/system's `sysread`, as the Claude shim does, not a byte at a time.
+INPUT="" CHUNK=""
+if zmodload -F zsh/system b:sysread 2>/dev/null; then
+  while sysread -s 65536 CHUNK 2>/dev/null; do INPUT+=$CHUNK; done
+else
+  IFS= read -r -d '' INPUT || true
+fi
 # A dev build sets SHELLFORGE_SUPPORT to its own folder in its terminals, so the post goes to its
 # helper; unset, the installed app's. The user's original command describes a global settings
 # file, so it is always the installed app's record.
