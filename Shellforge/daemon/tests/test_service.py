@@ -1081,18 +1081,18 @@ async def test_closed_sessions_leave_nothing_behind(stack):
     assert not svc.codex_files._paths and not svc.codex_files._missed and not svc.codex_files._context
 
 
-async def test_a_hook_port_in_use_leaves_no_rpc_socket_behind(make_service):
-    import socket as socket_module
-    blocker = socket_module.socket()
-    blocker.bind(("127.0.0.1", 0))
-    blocker.listen(1)
-    try:
-        svc = make_service(hooks=HookServer(on_post=None, port=blocker.getsockname()[1]))
-        with pytest.raises(OSError):
-            await svc.start()
-        assert not os.path.exists(svc.rpc.path)
-    finally:
-        blocker.close()
+async def test_a_hook_port_that_cannot_be_opened_leaves_no_rpc_socket_behind(make_service):
+    # One in use is retried in the background (test_hooks_server); any other failure ends the start.
+    import errno
+
+    class Refused(HookServer):
+        async def start(self) -> None:
+            raise OSError(errno.EACCES, "Permission denied")
+
+    svc = make_service(hooks=Refused(on_post=None, port=0))
+    with pytest.raises(OSError):
+        await svc.start()
+    assert not os.path.exists(svc.rpc.path)
 
 
 async def test_a_compaction_mid_turn_keeps_the_turn_open_for_its_subagents(stack):

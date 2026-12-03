@@ -94,6 +94,54 @@ async def server():
     await srv.stop()
 
 
+async def test_a_port_in_use_is_retried_in_the_background_until_it_is_free():
+    """Another process on the port: start returns rather than raising, and the server listens,
+    and delivers, once that process lets go."""
+    import socket
+
+    blocker = socket.socket()
+    blocker.bind(("127.0.0.1", 0))
+    blocker.listen(1)
+    port = blocker.getsockname()[1]
+    received = Received()
+
+    async def on_post(path, body):
+        await received.add((path, body))
+
+    srv = HookServer(port=port, on_post=on_post, bind_retry_seconds=0.01)
+    try:
+        await srv.start()
+        assert not srv.listening
+        blocker.close()
+        deadline = asyncio.get_running_loop().time() + 2
+        while not srv.listening:
+            assert asyncio.get_running_loop().time() < deadline, "never took the freed port"
+            await asyncio.sleep(0.01)
+        assert srv.port == port
+        assert await http(port, "POST", "/statusline", {"x": 1}) == 200
+        await received.delivered(1)
+    finally:
+        blocker.close()
+        await srv.stop()
+
+
+async def test_stop_ends_the_retry_of_a_port_in_use():
+    import socket
+
+    blocker = socket.socket()
+    blocker.bind(("127.0.0.1", 0))
+    blocker.listen(1)
+    srv = HookServer(port=blocker.getsockname()[1], bind_retry_seconds=0.01)
+    try:
+        await srv.start()
+        retry = srv._retry
+        assert retry is not None and not retry.done()
+        await srv.stop()
+        assert retry.done() and not srv.listening
+    finally:
+        blocker.close()
+
+
 async def closed_by_server(r):
     """Reads the rest of the reply, returning once the server has closed its end: its handler for
     that request has finished."""

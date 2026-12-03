@@ -1,6 +1,7 @@
 """Minimal HTTP/1.1 receiver for agent hooks and the Codex hook MCP bridge."""
 from __future__ import annotations
 import asyncio
+import errno
 import json
 import logging
 from collections.abc import Awaitable, Callable
@@ -20,6 +21,8 @@ MAX_HEAD_BYTES = 32 << 10
 # How long a client may take to send its whole request before the connection is dropped.
 READ_TIMEOUT_SECONDS = 5.0
 MCP_PROTOCOL_VERSION = "2025-06-18"
+# How often a helper whose hook port another process holds tries it again.
+BIND_RETRY_SECONDS = 30.0
 
 
 class _HeadTooLarge(Exception):
@@ -32,16 +35,52 @@ class _Misdirected(Exception):
 
 class HookServer:
     def __init__(self, on_post: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any] | None]] | None = None,
-                 host: str = "127.0.0.1", port: int = 47831, read_timeout: float = READ_TIMEOUT_SECONDS):
+                 host: str = "127.0.0.1", port: int = 47831, read_timeout: float = READ_TIMEOUT_SECONDS,
+                 bind_retry_seconds: float | None = None):
         self.host, self.port, self.on_post = host, port, on_post
         self.read_timeout = read_timeout
+        self.bind_retry_seconds = bind_retry_seconds
         self._server: asyncio.AbstractServer | None = None
+        self._retry: asyncio.Task[None] | None = None
+
+    @property
+    def listening(self) -> bool:
+        return self._server is not None
 
     async def start(self) -> None:
+        """Listens on the port; when another process holds it, keeps trying in the background
+        rather than failing, so the helper's socket, sessions and tunnels still serve the app
+        meanwhile: a helper that exited instead was restarted, met the same port, and exited again."""
+        try:
+            await self._bind()
+        except OSError as exc:
+            if exc.errno != errno.EADDRINUSE:
+                raise
+            log.warning("hook port %s is in use; agents' hooks reach nothing until it is free", self.port)
+            self._retry = asyncio.get_running_loop().create_task(self._bind_when_free())
+
+    async def _bind(self) -> None:
         self._server = await asyncio.start_server(self._serve, self.host, self.port)
         self.port = self._server.sockets[0].getsockname()[1]
 
+    async def _bind_when_free(self) -> None:
+        while True:
+            # BIND_RETRY_SECONDS read here, not at construction, so a test can shorten it.
+            await asyncio.sleep(self.bind_retry_seconds if self.bind_retry_seconds is not None else BIND_RETRY_SECONDS)
+            try:
+                await self._bind()
+            except OSError as exc:
+                if exc.errno != errno.EADDRINUSE:
+                    log.error("hook port %s: %s", self.port, exc)
+                continue
+            log.info("hook port %s is free again; listening", self.port)
+            return
+
     async def stop(self) -> None:
+        if (retry := self._retry) is not None:
+            self._retry = None
+            retry.cancel()
+            await asyncio.gather(retry, return_exceptions=True)
         if self._server:
             self._server.close()
             await self._server.wait_closed()

@@ -231,7 +231,7 @@ def main(argv: list[str] | None = None) -> int:
         except RuntimeError as exc:
             print(str(exc), file=sys.stderr)
             return 1
-        except OSError as exc:  # e.g. the hook port in use: say so, without a traceback
+        except OSError as exc:  # e.g. a socket folder it cannot write: say so, without a traceback
             print(f"shellforged could not start: {exc}", file=sys.stderr)
             return 1
         return 0

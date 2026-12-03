@@ -124,20 +124,46 @@ def test_run_exits_with_already_running_status_without_touching_iterm2(capsys, s
         srv_sock.close()
 
 
-def test_run_reports_a_hook_port_in_use_cleanly(capsys, sock_dir):
+async def test_a_hook_port_in_use_leaves_the_helper_serving_and_is_taken_once_free(monkeypatch, tmp_path, sock_dir):
+    """Another process on the hook port no longer ends the helper: exiting made the app restart it
+    into the same port, over and over. It serves the app, and listens for hooks once the port frees."""
+    import shellforged.__main__ as entry
+    from shellforged import hooks_server
+
+    monkeypatch.setattr(hooks_server, "BIND_RETRY_SECONDS", 0.02)
     blocker = socket.socket()
     blocker.bind(("127.0.0.1", 0))
     blocker.listen(1)
+    port = blocker.getsockname()[1]
+    support = tmp_path / "support"
+    sock = os.path.join(sock_dir, "p.sock")
+    ns = parse_args(["run", "--support-dir", str(support), "--socket", sock, "--hook-port", str(port), "--idle-exit-seconds", "0"])
+    daemon = asyncio.create_task(entry.run_daemon(ns))
     try:
-        sock_path = os.path.join(sock_dir, "s.sock")
-        support = os.path.join(sock_dir, "support")
-        result = main(["run", "--support-dir", support, "--socket", sock_path, "--hook-port", str(blocker.getsockname()[1])])
-        assert result == 1
-        err = capsys.readouterr().err
-        assert "Traceback" not in err and "could not start" in err
-        assert not os.path.exists(sock_path)
+        await wait_until(lambda: os.path.exists(support / "daemon.json"))
+        assert not daemon.done()
+        r, w = await asyncio.open_unix_connection(sock)
+        w.close()
+        blocker.close()
+
+        async def hook_port_answers() -> bool:
+            try:
+                _, writer = await asyncio.open_connection("127.0.0.1", port)
+            except OSError:
+                return False
+            writer.close()
+            return True
+
+        deadline = asyncio.get_running_loop().time() + 2
+        while not await hook_port_answers():
+            assert asyncio.get_running_loop().time() < deadline, "the helper never took the freed port"
+            await asyncio.sleep(0.01)
     finally:
         blocker.close()
+        daemon.cancel()
+        await asyncio.gather(daemon, return_exceptions=True)
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            asyncio.get_running_loop().remove_signal_handler(sig)
 
 
 def test_ctl_bad_params_exit_code(capsys):
@@ -345,15 +371,13 @@ async def test_with_sessions_from_the_app_no_iterm2_cookie_is_asked_for(monkeypa
 def test_the_tunnel_ledger_lives_beside_the_socket(sock_dir, tmp_path, monkeypatch):
     """A daemon run on a socket of its own keeps its tunnels beside it, never in the user's support
     folder: the app's socket is in that folder, a test's is not."""
+    import shellforged.__main__ as entry
+
     home = tmp_path / "home"
     monkeypatch.setenv("HOME", str(home))
-    blocker = socket.socket()
-    blocker.bind(("127.0.0.1", 0))
-    blocker.listen(1)
-    try:
-        main(["run", "--socket", os.path.join(sock_dir, "s.sock"), "--hook-port", str(blocker.getsockname()[1])])
-    finally:
-        blocker.close()
+    # No app ever connects: the helper ends itself at once.
+    monkeypatch.setattr(entry, "IDLE_CHECK_SECONDS", 0.01)
+    assert main(["run", "--socket", os.path.join(sock_dir, "s.sock"), "--hook-port", "0", "--idle-exit-seconds", "0.01"]) == 0
     assert os.path.exists(os.path.join(sock_dir, "tunnels.json"))
     assert not (home / "Library/Application Support/Shellforge/tunnels.json").exists()
 
