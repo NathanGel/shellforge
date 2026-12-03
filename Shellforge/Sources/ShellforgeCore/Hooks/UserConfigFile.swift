@@ -86,12 +86,37 @@ struct UserConfigFile: Sendable {
         }
     }
 
-    /// Atomically, through the link, creating the directory it goes in.
+    /// Atomically, through the link, creating the directory it goes in. The file keeps its
+    /// permissions: these files often hold an API key and are `0600`, which `Data.write(.atomic)`
+    /// would reset to the umask's `0644`. The temporary file has them from the start, so the new
+    /// contents are never readable by anyone the old ones were not. A new file gets the umask's.
     func write(_ data: Data) throws {
         if let target = Self.danglingLinkTarget(url) { throw refusal("links to \(target), which does not exist") }
         let file = target
-        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try data.write(to: file, options: .atomic)
+        let fileManager = FileManager.default
+        try fileManager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard let mode = (try? fileManager.attributesOfItem(atPath: file.path))?[.posixPermissions] as? NSNumber else {
+            try data.write(to: file, options: .atomic)
+            return
+        }
+        try Self.replace(file, with: data, mode: mode_t(truncatingIfNeeded: mode.intValue) & 0o7777)
+    }
+
+    /// Writes a temporary file beside `file` with `mode`, then renames it over `file`.
+    private static func replace(_ file: URL, with data: Data, mode: mode_t) throws {
+        let temporary = file.deletingLastPathComponent()
+            .appendingPathComponent(".\(file.lastPathComponent).shellforge-\(UUID().uuidString)")
+        let descriptor = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode)
+        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        var written = false
+        defer { if !written { unlink(temporary.path) } }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        // The umask can have taken bits from `mode`.
+        guard fchmod(descriptor, mode) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        try handle.write(contentsOf: data)
+        try handle.close()
+        guard rename(temporary.path, file.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        written = true
     }
 
     /// Where `url` points when it is a symlink that leads nowhere. `fileExists` follows the link

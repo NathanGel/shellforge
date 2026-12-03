@@ -79,6 +79,29 @@ import Testing
         #expect(try Data(contentsOf: backup) == Data("first".utf8))
     }
 
+    /// A file that holds an API key is often `0600`; installing hooks must not open it to others.
+    @Test func writingKeepsTheFilesPermissions() throws {
+        let home = try tempHome(); defer { try? fm.removeItem(at: home) }
+        let file = UserConfigFile(home: home, ".tool/config")
+        let real = home.appendingPathComponent("dotfiles/config")
+        try fm.createDirectory(at: real.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("first".utf8).write(to: real)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: real.path)
+        try fm.createSymbolicLink(at: file.url, withDestinationURL: real)
+
+        try file.write(Data("second".utf8))
+
+        #expect(try fm.attributesOfItem(atPath: real.path)[.posixPermissions] as? Int == 0o600)
+        #expect(try fm.attributesOfItem(atPath: file.url.path)[.type] as? FileAttributeType == .typeSymbolicLink)
+        #expect(try Data(contentsOf: real) == Data("second".utf8))
+        // No temporary file is left beside it.
+        #expect(try fm.contentsOfDirectory(atPath: real.deletingLastPathComponent().path) == ["config"])
+
+        try fm.setAttributes([.posixPermissions: 0o640], ofItemAtPath: real.path)
+        try file.write(Data("third".utf8))
+        #expect(try fm.attributesOfItem(atPath: real.path)[.posixPermissions] as? Int == 0o640)
+    }
+
     @Test func writingCreatesTheDirectory() throws {
         let home = try tempHome(); defer { try? fm.removeItem(at: home) }
         let file = UserConfigFile(home: home, ".other/deep/config")
