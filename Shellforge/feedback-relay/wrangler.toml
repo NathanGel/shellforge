@@ -3,7 +3,7 @@ main = "src/index.js"
 compatibility_date = "2026-11-01"
 workers_dev = true
 
-# The relay keeps nothing but a daily counter, so there is nothing to observe.
+# The relay keeps nothing but the day's counts, so there is nothing to observe.
 [observability]
 enabled = false
 
@@ -15,10 +15,15 @@ RELAY_ENABLED = "true"
 GITHUB_APP_ID = "5642847"
 GITHUB_INSTALLATION_ID = "179262881"
 
-# Made with `npx wrangler kv namespace create FEEDBACK_KV` (README step 6).
-[[kv_namespaces]]
-binding = "FEEDBACK_KV"
-id = "fd9734f5c39c44d1add5efa1ccc9c528"
+# The daily caps (src/limiter.js): one SQLite-backed Durable Object, exact under concurrent
+# requests. It replaced the FEEDBACK_KV namespace, which held them before v1.
+[[durable_objects.bindings]]
+name = "DAILY_LIMITS"
+class_name = "DailyLimits"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["DailyLimits"]
 
 [[ratelimits]]
 name = "PER_SENDER"

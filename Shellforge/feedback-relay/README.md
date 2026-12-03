@@ -12,12 +12,14 @@ when switched off) or 500 (`internal`). Any other method or path is 405. There i
 app calls it.
 
 **Limits.** 3 posts per minute per sender (`CF-Connecting-IP`, or its /64 for IPv6), 10 per minute
-overall, 50 per UTC day, and a kill switch. A body is at most 16 KiB and text 4,000 code points per field, and text
-that looks like a secret is refused. The per-minute bindings are approximate; the daily cap is
-approximate too, because KV is eventually consistent.
+overall, 3 per sender and 50 in all per UTC day, and a kill switch. A body is at most 16 KiB and text 4,000 code points per field, and text
+that looks like a secret is refused. The per-minute bindings are approximate. The daily caps are
+exact: one Durable Object (`DailyLimits`, `src/limiter.js`) takes each request in turn. If it, or a
+per-minute limiter, fails, nothing is posted.
 
-**What it keeps.** No feedback and no IP addresses; only the daily counter (`count:<YYYY-MM-DD>`,
-two-day TTL). It never logs, and observability is off in `wrangler.toml`. GitHub's response text is
+**What it keeps.** No feedback and no IP addresses. The Durable Object keeps the day's counts: one
+for the relay, and one per sender under SHA-256 of a random salt for the day and the sender's key.
+The salt and the counts are deleted when the UTC day ends. It never logs, and observability is off in `wrangler.toml`. GitHub's response text is
 never passed back to the app.
 
 ## Setup (once)
@@ -36,7 +38,8 @@ never passed back to the app.
    - note the App ID and the installation ID (the number at the end of the installation's URL).
 4. Run `gh label create feedback -R NathanGel/shellforge`.
 5. Run `npx wrangler@latest login`.
-6. Run `npx wrangler kv namespace create FEEDBACK_KV` and put its id in `wrangler.toml`.
+6. Nothing to create for the daily caps: the first deploy creates the `DailyLimits` Durable Object
+   (its `[[migrations]]` entry in `wrangler.toml`).
 7. Put the App ID and installation ID in `wrangler.toml`.
 8. Run `npx wrangler@latest deploy`. Wrangler offers to create a `workers.dev` subdomain if there isn't one, and prints the Worker's URL.
 9. Run `npx wrangler secret put GITHUB_APP_KEY` and paste the contents of `app-pkcs8.pem`. Then delete both `.pem` files.

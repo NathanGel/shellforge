@@ -169,7 +169,7 @@ public enum FeedbackFormPresentation {
     static func primaryTitle(viaRelay: Bool) -> String { viaRelay ? "Send" : "Open in GitHub" }
     public static let githubWarning = "Opens GitHub in your browser. You need a GitHub account, and the issue is posted publicly under your name. Don’t include names, client details, commands, output, paths or passwords."
     static func alsoSent(_ versions: AppVersions) -> String { "Also sent: Shellforge \(versions.version), macOS \(versions.macOS)." }
-    static let ipNote = "Your IP address is used only for a one-minute rate limit and is not kept."
+    static let ipNote = "Your IP address is used only for rate limits and isn’t stored. A scrambled form of it is kept until the end of the day (UTC), then deleted."
     static let sending = "Sending…"
     static func thanks(_ n: Int) -> String { "Thanks — posted as issue #\(n)." }
     static let copied = "Copied."

@@ -57,7 +57,7 @@ private final class Gate: @unchecked Sendable {
         #expect(P.relayWarning == "This becomes a public issue on github.com/NathanGel/shellforge, posted anonymously. Anyone can read it, and you can’t edit or delete it yourself. Don’t include names, client details, commands, output, paths or passwords.")
         #expect(P.githubWarning == "Opens GitHub in your browser. You need a GitHub account, and the issue is posted publicly under your name. Don’t include names, client details, commands, output, paths or passwords.")
         #expect(P.alsoSent(Self.versions) == "Also sent: Shellforge 0.8.0, macOS 26.1.0.")
-        #expect(P.ipNote == "Your IP address is used only for a one-minute rate limit and is not kept.")
+        #expect(P.ipNote == "Your IP address is used only for rate limits and isn’t stored. A scrambled form of it is kept until the end of the day (UTC), then deleted.")
         #expect(P.thanks(12) == "Thanks — posted as issue #12.")
         #expect(P.sending == "Sending…")
         #expect(P.copied == "Copied.")

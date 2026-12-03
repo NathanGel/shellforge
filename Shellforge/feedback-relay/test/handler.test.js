@@ -2,6 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { handle } from "../src/handler.js";
 import { makeTestKey, recordingFetch } from "./helpers.js";
+import { fakeLimitsNamespace } from "./fakeLimits.js";
+import { DAILY_CAP, SENDER_DAILY_CAP } from "../src/limits.js";
 
 const NOW = Date.UTC(2026, 10, 6, 12);
 const GOOD = { version: "0.8.0", macos: "26.1.0", good: "Nice" };
@@ -10,17 +12,6 @@ const ok = [
   { status: 201, json: { number: 42 } },
 ];
 
-function fakeKV({ value, sender, throwOnPut = false } = {}) {
-  const kv = {
-    puts: [],
-    get: async (k) => (k.startsWith("sender:") ? sender ?? null : value ?? null),
-    put: async (k, v, o) => {
-      if (throwOnPut) throw new Error("kv down");
-      kv.puts.push([k, v, o]);
-    },
-  };
-  return kv;
-}
 const limiter = (success = true) => {
   const l = { keys: [], limit: async ({ key }) => (l.keys.push(key), { success }) };
   return l;
@@ -33,7 +24,7 @@ async function setup(over = {}) {
     GITHUB_APP_ID: "1",
     GITHUB_INSTALLATION_ID: "2",
     GITHUB_APP_KEY: pem,
-    FEEDBACK_KV: fakeKV(),
+    DAILY_LIMITS: fakeLimitsNamespace(),
     PER_SENDER: limiter(),
     GLOBAL: limiter(),
     ...over,
@@ -55,7 +46,7 @@ const noSideEffects = (env, fetch) => {
   assert.equal(fetch.calls.length, 0);
   assert.equal(env.PER_SENDER.keys.length, 0);
   assert.equal(env.GLOBAL.keys.length, 0);
-  assert.equal(env.FEEDBACK_KV.puts.length, 0);
+  assert.equal(env.DAILY_LIMITS.calls, 0);
 };
 
 test("onlyPostFeedback", async () => {
@@ -82,8 +73,8 @@ test("killSwitch", async () => {
   }
 });
 
-test("kvMissingFailsClosed", async () => {
-  const env = await setup({ FEEDBACK_KV: undefined });
+test("limitsMissingFailsClosed", async () => {
+  const env = await setup({ DAILY_LIMITS: undefined });
   const { res } = await run(post(GOOD), env);
   assert.equal(res.status, 503);
 });
@@ -145,7 +136,7 @@ test("minuteLimits", async () => {
     assert.equal(res.status, 429);
     assert.deepEqual(json, { error: "rate" });
     assert.equal(fetch.calls.length, 0);
-    assert.equal(env.FEEDBACK_KV.puts.length, 0);
+    assert.equal(env.DAILY_LIMITS.calls, 0);
   }
   for (const which of ["PER_SENDER", "GLOBAL"]) {
     const env = await setup({ [which]: undefined });
@@ -154,41 +145,58 @@ test("minuteLimits", async () => {
   }
 });
 
+// Ok answers from GitHub for `n` posts.
+const okTimes = (n) => Array.from({ length: n }, () => ok).flat();
+
 test("dailyCap", async () => {
-  let env = await setup({ FEEDBACK_KV: fakeKV({ value: "50" }) });
-  let r = await run(post(GOOD), env);
-  assert.equal(r.res.status, 429);
-  assert.deepEqual(r.json, { error: "daily" });
-  assert.equal(r.fetch.calls.length, 0);
-
-  env = await setup({ FEEDBACK_KV: fakeKV({ value: "49" }) });
-  r = await run(post(GOOD), env);
-  assert.equal(r.res.status, 201);
-  assert.deepEqual(env.FEEDBACK_KV.puts, [
-    ["sender:2026-11-06:unknown", "1", { expirationTtl: 172800 }],
-    ["count:2026-11-06", "50", { expirationTtl: 172800 }],
-  ]);
-});
-
-test("aSenderOverItsDailyCapIsTurnedAwayBeforeTheGlobalSlot", async () => {
-  const env = await setup({ FEEDBACK_KV: fakeKV({ sender: "3" }) });
+  const env = await setup();
+  for (let i = 0; i < DAILY_CAP; i++) {
+    const r = await run(post(GOOD, { "CF-Connecting-IP": `198.51.100.${i}` }), env);
+    assert.equal(r.res.status, 201);
+  }
   const r = await run(post(GOOD, { "CF-Connecting-IP": "203.0.113.9" }), env);
   assert.equal(r.res.status, 429);
   assert.deepEqual(r.json, { error: "daily" });
   assert.equal(r.fetch.calls.length, 0);
-  assert.equal(env.FEEDBACK_KV.puts.length, 0);
 });
 
-test("aSenderUnderItsDailyCapStillPosts", async () => {
-  const env = await setup({ FEEDBACK_KV: fakeKV({ sender: "2" }) });
+test("aSenderOverItsDailyCapIsTurnedAway", async () => {
+  const env = await setup();
+  for (let i = 0; i < SENDER_DAILY_CAP; i++) {
+    assert.equal((await run(post(GOOD, { "CF-Connecting-IP": "203.0.113.9" }), env)).res.status, 201);
+  }
   const r = await run(post(GOOD, { "CF-Connecting-IP": "203.0.113.9" }), env);
-  assert.equal(r.res.status, 201);
-  assert.equal(env.FEEDBACK_KV.puts[0][1], "3");
+  assert.equal(r.res.status, 429);
+  assert.deepEqual(r.json, { error: "daily" });
+  assert.equal(r.fetch.calls.length, 0);
+  assert.equal((await run(post(GOOD, { "CF-Connecting-IP": "203.0.113.10" }), env)).res.status, 201);
 });
 
-test("kvWriteFailureStillPosts", async () => {
-  const env = await setup({ FEEDBACK_KV: fakeKV({ throwOnPut: true }) });
-  assert.equal((await run(post(GOOD), env)).res.status, 201);
+// Ten at once from one sender: three post, whatever the interleaving.
+test("concurrentPostsFromOneSenderStopAtItsCap", async () => {
+  const env = await setup();
+  const fetch = recordingFetch(okTimes(10));
+  const results = await Promise.all(
+    Array.from({ length: 10 }, () => handle(post(GOOD, { "CF-Connecting-IP": "203.0.113.9" }), env, { fetch, now: () => NOW })),
+  );
+  assert.equal(results.filter((res) => res.status === 201).length, SENDER_DAILY_CAP);
+  assert.equal(results.filter((res) => res.status === 429).length, 10 - SENDER_DAILY_CAP);
+});
+
+test("aBrokenLimitsStoreFailsClosed", async () => {
+  const env = await setup({ DAILY_LIMITS: fakeLimitsNamespace({ broken: true }) });
+  const { res, json, fetch } = await run(post(GOOD), env);
+  assert.equal(res.status, 500);
+  assert.deepEqual(json, { error: "internal" });
+  assert.equal(fetch.calls.length, 0);
+});
+
+test("aThrowingMinuteLimiterFailsClosed", async () => {
+  const env = await setup({ PER_SENDER: { limit: async () => { throw new Error("down"); } } });
+  const { res, json, fetch } = await run(post(GOOD), env);
+  assert.equal(res.status, 429);
+  assert.deepEqual(json, { error: "rate" });
+  assert.equal(fetch.calls.length, 0);
 });
 
 test("success", async () => {
