@@ -352,18 +352,18 @@ async def test_tick_reads_codex_context_after_a_hook_identifies_the_thread(stack
     assert svc.registry.get(sid).tokens == TokenTally(70_800, 60_700, 920)
 
 
-async def test_tick_tallies_a_claude_conversation_and_its_subagents(stack, tmp_path):
+async def test_tick_tallies_a_claude_conversation_and_its_subagents(stack, tmp_path, claude_projects):
     svc, it, files, r, w = stack
     wid = (await call(r, w, "window.createTask", {"taskId": "t1", "cwd": "/wt", "title": "x", "frame": FRAME}))["result"]["windowId"]
     sid = it.windows[wid]["sessions"][0]
     await it.user_runs(sid, "claude", job_pid=120, title="Claude")
     await svc.tick()
-    transcript = tmp_path / "projects" / "c1.jsonl"
-    transcript.parent.mkdir(parents=True)
+    transcript = claude_projects / "c1.jsonl"
+    transcript.parent.mkdir(parents=True, exist_ok=True)
     transcript.write_text(json.dumps({"type": "assistant", "message": {"id": "m1", "model": "claude-opus-5", "usage": {
         "input_tokens": 2, "cache_creation_input_tokens": 8, "cache_read_input_tokens": 90, "output_tokens": 7}}}) + "\n")
-    child = tmp_path / "projects" / "c1" / "subagents" / "agent-a1.jsonl"
-    child.parent.mkdir(parents=True)
+    child = claude_projects / "c1" / "subagents" / "agent-a1.jsonl"
+    child.parent.mkdir(parents=True, exist_ok=True)
     child.write_text(json.dumps({"type": "assistant", "message": {"id": "a1", "model": "claude-haiku-5", "usage": {
         "input_tokens": 50, "output_tokens": 3}}}) + "\n")
     await svc.hook_router.handle_hook("/statusline", {"session_id": "c1", "cwd": "/wt", "transcript_path": str(transcript),
@@ -424,14 +424,14 @@ async def test_a_codex_tally_that_raises_still_lets_the_context_through(stack, m
     assert svc.registry.get(sid).context_percent == 50
 
 
-async def test_a_claude_tally_read_before_a_clear_is_not_written_onto_the_new_conversation(stack, tmp_path, monkeypatch):
+async def test_a_claude_tally_read_before_a_clear_is_not_written_onto_the_new_conversation(stack, tmp_path, monkeypatch, claude_projects):
     svc, it, files, r, w = stack
     wid = (await call(r, w, "window.createTask", {"taskId": "t1", "cwd": "/wt", "title": "x", "frame": FRAME}))["result"]["windowId"]
     sid = it.windows[wid]["sessions"][0]
     await it.user_runs(sid, "claude", job_pid=121, title="Claude")
     await svc.tick()
-    old, new = tmp_path / "projects" / "old.jsonl", tmp_path / "projects" / "new.jsonl"
-    old.parent.mkdir(parents=True)
+    old, new = claude_projects / "old.jsonl", claude_projects / "new.jsonl"
+    old.parent.mkdir(parents=True, exist_ok=True)
     old.write_text(json.dumps({"type": "assistant", "message": {"id": "m1", "model": "claude-opus-5", "usage": {
         "input_tokens": 40, "output_tokens": 4}}}) + "\n")
     await svc.hook_router.handle_hook("/statusline", {"session_id": "old", "cwd": "/wt", "transcript_path": str(old),
@@ -1115,7 +1115,7 @@ async def test_a_compaction_mid_turn_keeps_the_turn_open_for_its_subagents(stack
     assert svc.registry.get(sid).state == "done"
 
 
-async def test_a_subagent_killed_without_subagent_stop_no_longer_holds_its_row(stack, tmp_path):
+async def test_a_subagent_killed_without_subagent_stop_no_longer_holds_its_row(stack, tmp_path, claude_projects):
     """Claude's stream watchdog kills a stalled background child: its transcript ends in an
     interruption and no SubagentStop is ever sent. The tick finds that and lands the deferred done."""
     svc, it, files, r, w = stack
@@ -1125,9 +1125,9 @@ async def test_a_subagent_killed_without_subagent_stop_no_longer_holds_its_row(s
     files.root.mkdir(parents=True)
     (files.root / "931.json").write_text(json.dumps({"pid": 931, "sessionId": "c1", "cwd": "/wt", "status": "busy", "updatedAt": 1}))
     await svc.tick()
-    base = {"session_id": "c1", "cwd": "/wt", "transcript_path": str(tmp_path / "c1.jsonl")}
-    child = tmp_path / "c1" / "subagents" / "agent-a1.jsonl"
-    child.parent.mkdir(parents=True)
+    base = {"session_id": "c1", "cwd": "/wt", "transcript_path": str(claude_projects / "c1.jsonl")}
+    child = claude_projects / "c1" / "subagents" / "agent-a1.jsonl"
+    child.parent.mkdir(parents=True, exist_ok=True)
     child.write_text(json.dumps({"type": "user", "message": {"content": "Fix it"}}) + "\n")
     await svc.hook_router.handle_hook("/hook/claude", {**base, "hook_event_name": "UserPromptSubmit"})
     await svc.hook_router.handle_hook("/hook/claude", {**base, "hook_event_name": "SubagentStart", "agent_id": "a1"})
@@ -1163,7 +1163,7 @@ async def test_a_stop_listing_no_running_subagent_ends_the_turn(stack, tmp_path)
     assert svc.registry.get(sid).state == "done"
 
 
-async def test_a_turn_with_nothing_deferred_reads_no_transcript(stack, tmp_path, monkeypatch):
+async def test_a_turn_with_nothing_deferred_reads_no_transcript(stack, tmp_path, monkeypatch, claude_projects):
     svc, it, files, r, w = stack
     wid = (await call(r, w, "window.createTask", {"taskId": "t1", "cwd": "/wt", "title": "x", "frame": FRAME}))["result"]["windowId"]
     sid = it.windows[wid]["sessions"][0]
@@ -1171,7 +1171,7 @@ async def test_a_turn_with_nothing_deferred_reads_no_transcript(stack, tmp_path,
     files.root.mkdir(parents=True)
     (files.root / "932.json").write_text(json.dumps({"pid": 932, "sessionId": "c2", "cwd": "/wt", "status": "busy", "updatedAt": 1}))
     await svc.tick()
-    base = {"session_id": "c2", "cwd": "/wt", "transcript_path": str(tmp_path / "c2.jsonl")}
+    base = {"session_id": "c2", "cwd": "/wt", "transcript_path": str(claude_projects / "c2.jsonl")}
     await svc.hook_router.handle_hook("/hook/claude", {**base, "hook_event_name": "UserPromptSubmit"})
     await svc.hook_router.handle_hook("/hook/claude", {**base, "hook_event_name": "SubagentStart", "agent_id": "a1"})
     monkeypatch.setattr(svc.subagent_transcripts, "read_all", lambda paths: pytest.fail("read a transcript mid-turn"))
@@ -1179,7 +1179,7 @@ async def test_a_turn_with_nothing_deferred_reads_no_transcript(stack, tmp_path,
     assert svc.registry.get(sid).state == "working"
 
 
-async def test_a_transcript_read_that_hangs_releases_nothing(stack, tmp_path, monkeypatch):
+async def test_a_transcript_read_that_hangs_releases_nothing(stack, tmp_path, monkeypatch, claude_projects):
     monkeypatch.setattr(service, "OFF_LOOP_CHECK_SECONDS", 0.05)
     svc, it, files, r, w = stack
     wid = (await call(r, w, "window.createTask", {"taskId": "t1", "cwd": "/wt", "title": "x", "frame": FRAME}))["result"]["windowId"]
@@ -1188,7 +1188,7 @@ async def test_a_transcript_read_that_hangs_releases_nothing(stack, tmp_path, mo
     files.root.mkdir(parents=True)
     (files.root / "933.json").write_text(json.dumps({"pid": 933, "sessionId": "c3", "cwd": "/wt", "status": "busy", "updatedAt": 1}))
     await svc.tick()
-    base = {"session_id": "c3", "cwd": "/wt", "transcript_path": str(tmp_path / "c3.jsonl")}
+    base = {"session_id": "c3", "cwd": "/wt", "transcript_path": str(claude_projects / "c3.jsonl")}
     await svc.hook_router.handle_hook("/hook/claude", {**base, "hook_event_name": "UserPromptSubmit"})
     await svc.hook_router.handle_hook("/hook/claude", {**base, "hook_event_name": "SubagentStart", "agent_id": "a1"})
     await svc.hook_router.handle_hook("/hook/claude", {**base, "hook_event_name": "Stop"})

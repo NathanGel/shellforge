@@ -105,17 +105,29 @@ def test_subagent_lifecycle_hooks_identify_the_parent_session_and_child(parser, 
 
 @pytest.mark.parametrize("payload,expected", [
     # SubagentStart carries only the session's transcript: the child's sits beside it, in <session>/subagents/.
-    ({"transcript_path": "/p/sess.jsonl"}, "/p/sess/subagents/agent-child-1.jsonl"),
+    ({"transcript_path": "{P}/sess.jsonl"}, "{P}/sess/subagents/agent-child-1.jsonl"),
     # A path the hook gives for the child itself wins.
-    ({"transcript_path": "/p/sess.jsonl", "agent_transcript_path": "/p/sess/subagents/wf/agent-child-1.jsonl"},
-     "/p/sess/subagents/wf/agent-child-1.jsonl"),
+    ({"transcript_path": "{P}/sess.jsonl", "agent_transcript_path": "{P}/sess/subagents/wf/agent-child-1.jsonl"},
+     "{P}/sess/subagents/wf/agent-child-1.jsonl"),
     ({}, None),
-    ({"transcript_path": "/p/sess.txt"}, None),
-    ({"transcript_path": ["/p/sess.jsonl"]}, None),
+    ({"transcript_path": "{P}/sess.txt"}, None),
+    ({"transcript_path": ["{P}/sess.jsonl"]}, None),
+    # Outside Claude Code's projects folder, the child's own path is no transcript either.
+    ({"transcript_path": "{P}/sess.jsonl", "agent_transcript_path": "/elsewhere/agent-child-1.jsonl"}, None),
+    ({"transcript_path": "/elsewhere/sess.jsonl"}, None),
 ])
-def test_a_claude_subagent_start_names_the_childs_transcript(payload, expected):
+def test_a_claude_subagent_start_names_the_childs_transcript(payload, expected, claude_projects):
+    def placed(value):
+        return value.replace("{P}", str(claude_projects)) if isinstance(value, str) else value
+    payload = {key: placed(value) for key, value in payload.items()}
     start = parse_claude_hook({"session_id": "abc", "cwd": "/x", "hook_event_name": "SubagentStart", "agent_id": "child-1", **payload})
-    assert start.subagent_transcript == expected
+    assert start.subagent_transcript == placed(expected)
+
+
+def test_a_child_id_cannot_lead_its_transcript_out_of_the_projects_folder(claude_projects):
+    start = parse_claude_hook({"session_id": "abc", "cwd": "/x", "hook_event_name": "SubagentStart",
+                               "agent_id": "../../../../../../../../tmp/x", "transcript_path": str(claude_projects / "sess.jsonl")})
+    assert start.subagent_transcript is None
 
 
 def test_only_a_claude_subagent_start_names_a_transcript():
@@ -467,22 +479,57 @@ def test_grok_totals_are_none_when_unusable(cw):
     assert parse_grok_statusline(payload, now=1).tokens is None
 
 
-def test_claude_statusline_names_the_conversations_transcript_and_no_totals():
-    tick = parse_claude_statusline({"session_id": "c", "transcript_path": "/p/c.jsonl",
+def test_claude_statusline_names_the_conversations_transcript_and_no_totals(claude_projects):
+    path = str(claude_projects / "-wt" / "c.jsonl")
+    tick = parse_claude_statusline({"session_id": "c", "transcript_path": path,
                                     "context_window": {"total_input_tokens": 15_500, "total_output_tokens": 1_200}}, now=1)
     # Claude's `total_*` are the window's fill now, not the conversation's spend: never a tally.
-    assert tick.transcript == "/p/c.jsonl" and tick.tokens is None
+    assert tick.transcript == path and tick.tokens is None
 
 
-@pytest.mark.parametrize("path", ["relative/c.jsonl", "/p/c.json", "", ["/p/c.jsonl"], None])
-def test_a_transcript_must_be_an_absolute_jsonl_path(path):
+@pytest.mark.parametrize("path", ["relative/c.jsonl", "{P}/c.json", "", ["{P}/c.jsonl"], None])
+def test_a_transcript_must_be_an_absolute_jsonl_path(path, claude_projects):
+    if isinstance(path, str):
+        path = path.replace("{P}", str(claude_projects))
     assert parse_claude_statusline({"transcript_path": path}, now=1).transcript is None
 
 
 @pytest.mark.parametrize("name", ["UserPromptSubmit", "Stop", "PermissionRequest", "SessionStart"])
-def test_every_claude_hook_names_its_conversations_transcript(name):
-    event = parse_claude_hook({"hook_event_name": name, "session_id": "c", "cwd": "/wt", "transcript_path": "/p/c.jsonl"})
-    assert event is not None and event.transcript == "/p/c.jsonl"
+def test_every_claude_hook_names_its_conversations_transcript(name, claude_projects):
+    path = str(claude_projects / "c.jsonl")
+    event = parse_claude_hook({"hook_event_name": name, "session_id": "c", "cwd": "/wt", "transcript_path": path})
+    assert event is not None and event.transcript == path
+
+
+# A hook's transcript_path is any local process's string, and the helper reads that file, and every
+# agent-*.jsonl below its folder, on each tick: only Claude Code's own projects folder is read.
+
+def test_a_transcript_outside_claudes_projects_folder_is_none(claude_projects, tmp_path):
+    for path in ["/etc/x.jsonl", str(tmp_path / "c.jsonl"), str(claude_projects / ".." / "c.jsonl"),
+                 str(claude_projects / "-wt" / ".." / ".." / "settings.jsonl"), str(claude_projects) + "-x/c.jsonl"]:
+        assert parse_claude_statusline({"transcript_path": path}, now=1).transcript is None, path
+
+
+def test_a_symlink_out_of_the_projects_folder_is_none(claude_projects, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (claude_projects / "link").symlink_to(outside)
+    assert parse_claude_statusline({"transcript_path": str(claude_projects / "link" / "c.jsonl")}, now=1).transcript is None
+
+
+def test_a_projects_folder_reached_through_a_symlink_is_still_claudes(claude_projects, tmp_path, monkeypatch):
+    # A home whose ~/.claude is a link into a dotfiles folder.
+    dotfiles = tmp_path / "dotfiles"
+    (claude_projects.parent).rename(dotfiles)
+    (claude_projects.parent).symlink_to(dotfiles)
+    path = str(claude_projects / "c.jsonl")
+    assert parse_claude_statusline({"transcript_path": path}, now=1).transcript == path
+
+
+def test_claudes_configured_folder_is_claudes_too(claude_projects, tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
+    path = str(tmp_path / "claude-config" / "projects" / "c.jsonl")
+    assert parse_claude_statusline({"transcript_path": path}, now=1).transcript == path
 
 
 def test_pi_reports_the_sessions_tally():

@@ -57,11 +57,41 @@ def _claude_subagent_transcript(p: dict[str, Any], child: str) -> str | None:
     Claude Code writes the child's beside it, at `<dir>/<session>/subagents/agent-<id>.jsonl`. A path
     the hook gives for the child itself (SubagentStop's `agent_transcript_path`) wins."""
     if (own := _nonempty_string(p.get("agent_transcript_path"))) is not None:
-        return own
-    session = _nonempty_string(p.get("transcript_path"))
-    if session is None or not session.endswith(".jsonl"):
+        return own if claude_transcript(own) is not None else None
+    session = _transcript(p)
+    if session is None:
         return None
-    return os.path.join(session.removesuffix(".jsonl"), "subagents", f"agent-{child}.jsonl")
+    child_path = os.path.join(session.removesuffix(".jsonl"), "subagents", f"agent-{child}.jsonl")
+    # The child's id is another process's string too: a `/` or `..` in it must not lead outside.
+    return child_path if claude_transcript(child_path) is not None else None
+
+
+#: Where Claude Code may set its folder instead of `~/.claude`.
+CLAUDE_CONFIG_ENV = "CLAUDE_CONFIG_DIR"
+
+
+def _claude_projects_folders() -> list[str]:
+    """Where Claude Code writes its transcripts, resolved: `~/.claude/projects`, and the same under
+    CLAUDE_CONFIG_DIR when the helper's environment sets it. Read at call time, so HOME is the
+    current one."""
+    folders = [os.path.join(os.path.expanduser("~"), ".claude", "projects")]
+    if configured := os.environ.get(CLAUDE_CONFIG_ENV):
+        folders.append(os.path.join(os.path.expanduser(configured), "projects"))
+    return [os.path.realpath(folder) for folder in folders]
+
+
+def claude_transcript(path: str) -> str | None:
+    """`path`, when it is an absolute `.jsonl` that resolves, through every symlink and `..`, to a
+    file inside Claude Code's projects folder; otherwise None. A hook's `transcript_path` is
+    another process's string, and the helper reads that file, and every `agent-*.jsonl` below its
+    folder, on each tick: nothing else on the Mac is for it to read."""
+    if not os.path.isabs(path) or not path.endswith(".jsonl") or "\0" in path:
+        return None
+    real = os.path.realpath(path)
+    for folder in _claude_projects_folders():
+        if real.startswith(folder + os.sep):
+            return path
+    return None
 
 
 # The `background_tasks` types whose children the daemon can match by id: a subagent's task id is its
@@ -180,9 +210,10 @@ def _clamped_percent(value: Any) -> int | None:
 
 def _transcript(p: dict[str, Any]) -> str | None:
     """A Claude conversation's transcript as its hooks and status line name it: an absolute `.jsonl`
-    path, the one shape whose subagents directory can be found beside it."""
+    path, the one shape whose subagents directory can be found beside it, inside Claude Code's
+    projects folder (`claude_transcript`)."""
     path = _nonempty_string(p.get("transcript_path"))
-    return path if path is not None and os.path.isabs(path) and path.endswith(".jsonl") else None
+    return claude_transcript(path) if path is not None else None
 
 
 def _tally(input_tokens: Any, cached: int | None, output_tokens: Any) -> TokenTally | None:

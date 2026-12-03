@@ -66,6 +66,18 @@ def no_real_iterm_launch(monkeypatch):
 
 
 @pytest.fixture
+def claude_projects(tmp_path, monkeypatch):
+    """Claude Code's projects folder in a scratch HOME, made: the one place a hook's
+    `transcript_path` may name (`hook_events.claude_transcript`)."""
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    folder = home / ".claude" / "projects"
+    folder.mkdir(parents=True)
+    return folder
+
+
+@pytest.fixture
 def sock_dir():
     """A directory for Unix sockets. pytest's tmp_path is longer than the 104 bytes macOS allows
     a socket path."""

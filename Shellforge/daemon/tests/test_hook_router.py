@@ -316,11 +316,12 @@ async def test_a_statusline_tick_carrying_only_tokens_lands_on_its_tab(hooks):
     assert [payload["tokens"] for _, payload in hooks.events] == [{"input": 12, "cached": None, "output": 3}]
 
 
-async def test_a_statusline_tick_carrying_only_a_transcript_is_remembered(hooks):
+async def test_a_statusline_tick_carrying_only_a_transcript_is_remembered(hooks, claude_projects):
     [sid] = hooks.tabs(("s1", "claude", 101))
+    path = str(claude_projects / "c.jsonl")
     await hooks.post("/statusline", {"session_id": "c", "cwd": "/wt", "_shellforge_iterm_session_id": sid,
-                                     "transcript_path": "/p/c.jsonl"})
-    assert hooks.registry.get(sid).transcript == "/p/c.jsonl"
+                                     "transcript_path": path})
+    assert hooks.registry.get(sid).transcript == path
 
 
 def custom_tab(hooks, agent="gemini", sid="s1", command="-zsh"):
