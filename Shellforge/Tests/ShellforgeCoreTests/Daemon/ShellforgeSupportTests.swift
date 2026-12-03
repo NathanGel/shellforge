@@ -55,7 +55,7 @@ import Testing
     @Test func theHelperIsStartedInTheFolder() {
         let support = ShellforgeSupport(folder: devFolder, home: home)
         #expect(DaemonSupervisor.arguments(supportDirectory: support.folder, socketPath: support.socketPath, hookPort: support.hookPort, appPid: 4242)
-                == ["-m", "shellforged", "run", "--support-dir", devFolder.path, "--socket", devFolder.path + "/shellforged.sock",
+                == ["-E", "-s", "-B", "-u", "-m", "shellforged", "run", "--support-dir", devFolder.path, "--socket", devFolder.path + "/shellforged.sock",
                     "--hook-port", String(support.hookPort), "--app-pid", "4242"])
     }
 

@@ -627,7 +627,8 @@ final class iTermShellforgeHost: TerminalHost {
 /// The app's one helper: started at launch, told about every session, stopped at quit.
 extension iTermShellforgeSidebar {
     /// The daemon's package is copied to `Contents/Resources/daemon/shellforged`, alone in its folder:
-    /// that folder is the daemon's PYTHONPATH, and iTerm2's own scripts sit at the top of Resources.
+    /// the helper runs in that folder and imports its package from there, and iTerm2's own scripts
+    /// sit at the top of Resources.
     static let link = DaemonLink(support: support, daemonDir: Bundle.main.resourceURL?.appendingPathComponent("daemon"),
                                  findPython: { PythonFinder.find(launcher: launcher).map(URL.init(fileURLWithPath:)) },
                                  reports: { allReports() },

@@ -68,7 +68,7 @@ private func quickFor(_ quick: Int) -> @Sendable (Int) -> TimeInterval {
     /// Sessions come from the app, so the daemon is never told to ask it for iTerm2 cookies.
     @Test func theHelperRunsAsShellforgedWithoutCookies() {
         #expect(DaemonSupervisor.arguments(supportDirectory: URL(fileURLWithPath: "/tmp/sf"), socketPath: "/tmp/s.sock", hookPort: 47831, appPid: 4242)
-                == ["-m", "shellforged", "run", "--support-dir", "/tmp/sf", "--socket", "/tmp/s.sock", "--hook-port", "47831", "--app-pid", "4242"])
+                == ["-E", "-s", "-B", "-u", "-m", "shellforged", "run", "--support-dir", "/tmp/sf", "--socket", "/tmp/s.sock", "--hook-port", "47831", "--app-pid", "4242"])
         #expect(DaemonSupervisor.arguments(supportDirectory: URL(fileURLWithPath: "/tmp/sf"), socketPath: "/tmp/s.sock", hookPort: 1).suffix(2)
                 == ["--app-pid", String(getpid())])
     }
@@ -175,29 +175,37 @@ private func quickFor(_ quick: Int) -> @Sendable (Int) -> TimeInterval {
         #expect(child.waitForExit(until: .now()), "a second wait ends at once")
     }
 
-    // The daemon runs from inside the signed app bundle (PYTHONPATH), so it must not be
-    // allowed to write `__pycache__` there — that breaks `codesign --verify --deep --strict`.
-    @Test func testSupervisorDisablesBytecodeWritingInTheDaemonEnvironment() async throws {
-        let out = TestScratch.root.appendingPathComponent("aiterm-env-\(UUID().uuidString).txt")
-        defer { try? FileManager.default.removeItem(at: out) }
-        let box = StateBox()
-        // A "python" that dumps the two variables we care about and then stays alive. (BSD
-        // `printenv` takes a single name, hence the shell expansion.)
-        let sup = DaemonSupervisor(python: URL(fileURLWithPath: "/bin/sh"), daemonDir: URL(fileURLWithPath: "/tmp"), socketPath: "/tmp/env.sock",
-                                   arguments: ["-c", "echo \"nobytecode=$PYTHONDONTWRITEBYTECODE pythonpath=$PYTHONPATH\" > '\(out.path)'; \(untilStopped)"],
-                                   logURL: logURL, bindDeadline: neverAbandoned) { state in
-            box.append(state)
-        }
+    /// The helper runs isolated from the user's Python setup (no `PYTHON*` variable, no user
+    /// site-packages), finds its own package in `daemonDir`, and writes no `__pycache__` there: the
+    /// folder is inside the signed app bundle, and one written breaks `codesign --verify --deep --strict`.
+    @Test func theHelperRunsIsolatedFromItsFolderWithoutWritingBytecode() async throws {
+        let daemonDir = TestScratch.root.appendingPathComponent("isolated-\(UUID().uuidString.prefix(8))")
+        let package = daemonDir.appendingPathComponent("shellforged")
+        try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: daemonDir) }
+        try Data().write(to: package.appendingPathComponent("__init__.py"))
+        // A helper that says how it was started, then stays up until the supervisor stops it.
+        try Data("""
+        import os, sys
+        f = sys.flags
+        with open("flags.txt", "w") as out:
+            out.write(f"{f.ignore_environment} {f.no_user_site} {int(sys.dont_write_bytecode)} {os.path.dirname(os.path.dirname(__file__))}")
+        os.execv("/bin/sleep", ["sleep", "86400"])
+        """.utf8).write(to: package.appendingPathComponent("__main__.py"))
+        let flags = daemonDir.appendingPathComponent("flags.txt")
+        let sup = DaemonSupervisor(python: URL(fileURLWithPath: "/usr/bin/python3"), daemonDir: daemonDir,
+                                   socketPath: daemonDir.appendingPathComponent("s.sock").path,
+                                   logURL: logURL, bindDeadline: neverAbandoned) { _ in }
         sup.start()
 
-        func dumped() -> String {
-            (try? String(contentsOf: out, encoding: .utf8))?.trimmingCharacters(in: .newlines) ?? ""
-        }
-        await eventually { dumped().contains("pythonpath=") }
+        func said() -> String { (try? String(contentsOf: flags, encoding: .utf8)) ?? "" }
+        await eventually { !said().isEmpty }
         sup.stop()
 
-        #expect(dumped() == "nobytecode=1 pythonpath=/tmp",
-                "the daemon environment must disable bytecode writing, got \(dumped())")
+        let parts = said().split(separator: " ", maxSplits: 3).map(String.init)
+        #expect(parts.prefix(3) == ["1", "1", "1"], "ignore_environment, no_user_site, dont_write_bytecode: \(said())")
+        #expect(parts.last.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path } == daemonDir.resolvingSymlinksInPath().path)
+        #expect(!FileManager.default.fileExists(atPath: package.appendingPathComponent("__pycache__").path))
     }
 
     // 2026-09-22: every osascript the daemon's `iterm2` library ran to ask for a cookie inherited
@@ -211,7 +219,7 @@ private func quickFor(_ quick: Int) -> @Sendable (Int) -> TimeInterval {
             "__CF_USER_TEXT_ENCODING": "0x1F5:0x0:0x0",
             "HOME": "/Users/someone", "PATH": "/usr/bin:/bin", "PYTHONPATH": "/elsewhere",
         ]
-        let env = DaemonSupervisor.daemonEnvironment(inheriting: inherited, daemonDir: URL(fileURLWithPath: "/bundle/daemon"))
+        let env = DaemonSupervisor.daemonEnvironment(inheriting: inherited)
 
         #expect(env["__CFBundleIdentifier"] == nil)
         #expect(env["XPC_SERVICE_NAME"] == nil)
@@ -219,8 +227,6 @@ private func quickFor(_ quick: Int) -> @Sendable (Int) -> TimeInterval {
         // The user's text encoding is not an identity, and osascript reads its output through it.
         #expect(env["__CF_USER_TEXT_ENCODING"] == "0x1F5:0x0:0x0")
         #expect(env["HOME"] == "/Users/someone" && env["PATH"] == "/usr/bin:/bin")
-        #expect(env["PYTHONPATH"] == "/bundle/daemon")
-        #expect(env["PYTHONUNBUFFERED"] == "1" && env["PYTHONDONTWRITEBYTECODE"] == "1")
     }
 
     // A `python` that can never be launched (Process.run() throws every attempt) must still

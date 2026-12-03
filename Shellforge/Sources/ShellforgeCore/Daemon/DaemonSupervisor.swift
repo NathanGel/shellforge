@@ -142,20 +142,26 @@ public final class DaemonSupervisor: Sendable {
     /// it (by the socket's peer pid), and quits when it exits, so a later launch never adopts a
     /// helper that trusts a pid that is no longer the app; it starts its own.
     static func arguments(supportDirectory: URL, socketPath: String, hookPort: Int, appPid: Int32 = getpid()) -> [String] {
-        ["-m", "shellforged", "run", "--support-dir", supportDirectory.path, "--socket", socketPath, "--hook-port", String(hookPort),
-         "--app-pid", String(appPid)]
+        interpreterFlags + ["-m", "shellforged", "run", "--support-dir", supportDirectory.path, "--socket", socketPath,
+                            "--hook-port", String(hookPort), "--app-pid", String(appPid)]
     }
+
+    /// The helper runs isolated from the user's Python setup, as `shellforge-run` does. `-E` ignores
+    /// every `PYTHON*` variable: a `PYTHONPATH` or `PYTHONSTARTUP` in the login environment would
+    /// otherwise run code of its own inside the helper. `-s` leaves out the user's site-packages,
+    /// which the helper does not need: it uses the standard library only (`--session-source iterm`,
+    /// which needs `iterm2`, is for a helper run by hand). Its own package is found as `-m` finds one,
+    /// in the working folder, which `launch()` sets to `daemonDir`; `-I` would leave that folder out.
+    /// `-B` because that folder is inside the signed app bundle, where a `__pycache__` written on each
+    /// launch breaks the bundle's signature (`codesign --verify --deep --strict`); `-u` so the log has
+    /// each line as it is written.
+    static let interpreterFlags = ["-E", "-s", "-B", "-u"]
 
     /// The app's environment minus its launch identity (`LoginEnvironment.forChildren`): a child that
     /// inherited `__CFBundleIdentifier` or `XPC_*` would check in with LaunchServices as Shellforge.
-    static func daemonEnvironment(inheriting inherited: [String: String], daemonDir: URL) -> [String: String] {
-        var env = LoginEnvironment.forChildren(inherited)
-        env["PYTHONPATH"] = daemonDir.path; env["PYTHONUNBUFFERED"] = "1"
-        // PYTHONPATH points inside the signed app bundle. Without this, the daemon
-        // writes `__pycache__/*.pyc` next to its own modules on every launch, which breaks the
-        // bundle's code signature (`codesign --verify --deep --strict` fails after the first run).
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        return env
+    /// Python's own settings are in `interpreterFlags`, since `-E` reads none from here.
+    static func daemonEnvironment(inheriting inherited: [String: String]) -> [String: String] {
+        LoginEnvironment.forChildren(inherited)
     }
 
     private func launch() {
@@ -163,7 +169,7 @@ public final class DaemonSupervisor: Sendable {
         let child: RunningChild
         do {
             child = try ChildProcess.launch(python.path, arguments ?? Self.arguments(supportDirectory: supportDirectory, socketPath: socketPath, hookPort: hookPort),
-                                            environment: Self.daemonEnvironment(inheriting: ProcessInfo.processInfo.environment, daemonDir: daemonDir),
+                                            environment: Self.daemonEnvironment(inheriting: ProcessInfo.processInfo.environment),
                                             directory: daemonDir.path, output: openLog()) { [weak self] child, status in
                 self?.queue.async { [weak self] in self?.exited(child, status: status) }
             }
