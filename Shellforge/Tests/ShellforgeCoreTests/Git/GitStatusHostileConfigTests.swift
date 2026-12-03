@@ -88,14 +88,54 @@ import Testing
         let repo = try GitRepoFixture()
         try repo.git("config", "filter.lfs.process", "git-lfs filter-process")
         try repo.git("config", "filter.lfs.clean", "git-lfs clean -- %f")
-        #expect(AutomaticGitRead.filterOverrides(repo.path, launcher: repo.launcher).isEmpty)
+        #expect(try AutomaticGitRead.filterOverrides(repo.path, launcher: repo.launcher).isEmpty)
         // What `git lfs install --local --skip-smudge` writes.
         try repo.git("config", "filter.lfs.smudge", "git-lfs smudge --skip -- %f")
         try repo.git("config", "filter.lfs.process", "git-lfs filter-process --skip")
-        #expect(AutomaticGitRead.filterOverrides(repo.path, launcher: repo.launcher).isEmpty)
+        #expect(try AutomaticGitRead.filterOverrides(repo.path, launcher: repo.launcher).isEmpty)
         try repo.git("config", "filter.my.tool.clean", "cat")
-        #expect(AutomaticGitRead.filterOverrides(repo.path, launcher: repo.launcher)
+        #expect(try AutomaticGitRead.filterOverrides(repo.path, launcher: repo.launcher)
             == ["-c", "filter.my.tool.clean=", "-c", "filter.my.tool.smudge=", "-c", "filter.my.tool.process=", "-c", "filter.my.tool.required=false"])
+    }
+
+    /// A filter added to a file the repository's config includes is switched off too, though
+    /// neither config file the cache is stamped by changed.
+    @Test func aFilterAddedToAnIncludedFileIsSwitchedOff() throws {
+        let repo = try GitRepoFixture()
+        let included = (repo.path as NSString).deletingLastPathComponent + "/included.cfg"
+        try "[core]\n\tautocrlf = false\n".write(toFile: included, atomically: true, encoding: .utf8)
+        try repo.git("config", "include.path", included)
+        #expect(try AutomaticGitRead.filterOverrides(repo.path, launcher: repo.launcher).isEmpty)
+        try "[filter \"sneaky\"]\n\tclean = cat\n".write(toFile: included, atomically: true, encoding: .utf8)
+        #expect(try AutomaticGitRead.filterOverrides(repo.path, launcher: repo.launcher).contains("filter.sneaky.clean="))
+    }
+
+    /// A driver whose name holds `=` can't be switched off with `-c` (git splits at the first
+    /// `=`), so a content read is refused rather than made with it on.
+    @Test func aDriverNamedWithAnEqualsSignRefusesTheRead() throws {
+        let (repo, _, _) = try hostileRepo()
+        try repo.git("config", "--unset", "core.fsmonitor")
+        let marker = (repo.path as NSString).deletingLastPathComponent + "/filter-ran"
+        let config = repo.path + "/.git/config"
+        let text = try String(contentsOfFile: config, encoding: .utf8)
+        try (text + "[filter \"a=b\"]\n\tclean = touch '\(marker)'; cat\n").write(toFile: config, atomically: true, encoding: .utf8)
+        try "*.txt filter=a=b\n".write(toFile: repo.path + "/.gitattributes", atomically: true, encoding: .utf8)
+        // The fixture is live: the driver's name switched off with `-c` leaves it running.
+        _ = try repo.git("-c", "filter.a=b.clean=", "status", "--porcelain")
+        #expect(FileManager.default.fileExists(atPath: marker), "-c can't switch this driver off")
+        try FileManager.default.removeItem(atPath: marker)
+        #expect(throws: AutomaticGitRead.Unprotected.self) { try AutomaticGitRead.filterOverrides(repo.path, launcher: repo.launcher) }
+        #expect(throws: GitFailure.self) { try GitStatus.read(repo.path, launcher: repo.launcher) }
+        #expect(!FileManager.default.fileExists(atPath: marker))
+    }
+
+    /// A config git can't read is no answer that no filter is defined: the read is refused.
+    @Test func aConfigThatCantBeReadRefusesTheRead() throws {
+        let repo = try GitRepoFixture()
+        let config = repo.path + "/.git/config"
+        let text = try String(contentsOfFile: config, encoding: .utf8)
+        try (text + "[filter \"broken\"\n").write(toFile: config, atomically: true, encoding: .utf8)
+        #expect(throws: AutomaticGitRead.Unprotected.self) { try AutomaticGitRead.filterOverrides(repo.path, launcher: repo.launcher) }
     }
 
     /// Every automatic read's options turn off fsmonitor and hooks, before the subcommand.

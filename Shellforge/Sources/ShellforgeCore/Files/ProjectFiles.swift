@@ -91,6 +91,8 @@ public enum ProjectFiles {
         let out: ChildOutput
         do {
             out = try launcher.run("git", AutomaticGitRead.arguments(args + ["-z"], in: projectPath, launcher: launcher), extra: ["LC_ALL": "C"], timeout: gitTimeout)
+        } catch let unprotected as AutomaticGitRead.Unprotected {
+            throw GitListingProblem.failed(unprotected.localizedDescription)
         } catch {
             throw GitListingProblem.notARepository
         }
