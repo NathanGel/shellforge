@@ -5,7 +5,7 @@ import Foundation
 /// tool's. It is Shellforge's when its first line carries the schema marker.
 struct PiHooks: HookDriver {
     static let path = ".pi/agent/extensions/shellforge-status.ts"
-    static let schemaVersion = 5
+    static let schemaVersion = 6
     private static let markerPrefix = "// Shellforge PI extension schema: "
     /// Where the bundled extension names the hook port, which Install fills in: a copy of the file
     /// in PI's home cannot read the app's constant, and one that named another port than the

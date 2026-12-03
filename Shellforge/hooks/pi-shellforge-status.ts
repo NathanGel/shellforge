@@ -1,4 +1,4 @@
-// Shellforge PI extension schema: 5
+// Shellforge PI extension schema: 6
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 // The port is ShellforgePaths.hookPort, which PiDriver writes in place of the placeholder.
@@ -11,7 +11,7 @@ const settle = (posted: Promise<void>) => process.env.SHELLFORGE_INTEGRATION_TES
 
 type Usage = { input?: number; output?: number; cacheRead?: number; cacheWrite?: number };
 type Tally = { input: number; cached: number; output: number };
-type Entry = { type?: string; usage?: Usage; message?: { role?: string; usage?: Usage } };
+type Entry = { id?: unknown; type?: string; usage?: Usage; message?: { role?: string; usage?: Usage } };
 
 // What this PI process's subagents have spent, by session. pi-subagents runs every child in this
 // process and loads this extension into each, so a child records its own tally here and the
@@ -30,15 +30,37 @@ function add(tally: Tally, usage: Usage | undefined) {
 	tally.output += usage.output ?? 0;
 }
 
+// How far each session's entries have been summed: how many, the last of them, and their tally.
+// Every report would otherwise sum the whole session again, which grows with every turn.
+type Cursor = { count: number; last: unknown; tally: Tally };
+const cursors = new Map<string, Cursor>();
+
+// An entry as the cursor knows it: its id when it has one, as a list rebuilt for each call holds
+// new objects; else the object itself.
+const key = (entry: Entry | undefined) => (entry && entry.id !== undefined ? entry.id : entry);
+
 // The session's own spend, as PI's getSessionStats sums it, but without a tool result's usage:
 // that is where pi-subagents' `reportUsage` hangs a child's spend, which the ledger already counts.
+// Only the entries since the last call are added. A shorter list, or another entry where the last
+// summed one was (another branch of the session's tree), starts the sum over.
 function ownTally(ctx: ExtensionContext): Tally {
-	const tally = { input: 0, cached: 0, output: 0 };
-	for (const entry of ctx.sessionManager.getEntries() as unknown as Entry[]) {
-		if (entry.type === "usage" || entry.type === "compaction" || entry.type === "branch_summary") add(tally, entry.usage);
-		else if (entry.type === "message" && entry.message?.role === "assistant") add(tally, entry.message.usage);
+	const id = ctx.sessionManager.getSessionId();
+	const entries = ctx.sessionManager.getEntries() as unknown as Entry[];
+	let cursor = cursors.get(id);
+	if (!cursor || entries.length < cursor.count || (cursor.count > 0 && key(entries[cursor.count - 1]) !== cursor.last)) {
+		cursor = { count: 0, last: undefined, tally: { input: 0, cached: 0, output: 0 } };
+		cursors.set(id, cursor);
 	}
-	return tally;
+	for (let i = cursor.count; i < entries.length; i++) {
+		const entry = entries[i];
+		if (entry.type === "usage" || entry.type === "compaction" || entry.type === "branch_summary") add(cursor.tally, entry.usage);
+		else if (entry.type === "message" && entry.message?.role === "assistant") add(cursor.tally, entry.message.usage);
+	}
+	if (entries.length > cursor.count) {
+		cursor.count = entries.length;
+		cursor.last = key(entries[entries.length - 1]);
+	}
+	return { ...cursor.tally };
 }
 
 function sessionTally(ctx: ExtensionContext): Tally {
@@ -121,7 +143,7 @@ export default function (pi: ExtensionAPI) {
 		session = ctx;
 		if (ctx.hasUI) {
 			// A new conversation's subagents start from nothing; a reload keeps the running ones.
-			if (event.reason !== "reload") ledger.children.clear();
+			if (event.reason !== "reload") { ledger.children.clear(); cursors.clear(); }
 			ledger.changed = () => { if (session) void report("tokens", session); };
 		}
 		return settle(report("session_start", ctx, { reason: event.reason }));

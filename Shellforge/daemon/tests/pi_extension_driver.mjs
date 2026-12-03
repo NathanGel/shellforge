@@ -101,6 +101,32 @@ await phase("stale", async () => {
 	bus.emit("subagents:started", { id: "a4" });
 });
 
+// A long session's reports add only the entries since the last one; another branch, or a shorter
+// list, is summed afresh. `reads` counts how often an entry's type is looked at.
+let reads = 0;
+const counted = (entry) => ({ ...entry, get type() { reads++; return entry.type; } });
+const reply = (input, output) => counted({ type: "message", message: { role: "assistant", usage: { input, output } } });
+const longEntries = Array.from({ length: 50 }, () => reply(1, 1));
+const longCtx = context("long", true, longEntries);
+phases.incremental = [];
+const step = async (name) => {
+	posts = [];
+	reads = 0;
+	await root(name, longCtx, { reason: "startup" });
+	await settled();
+	phases.incremental.push({ tokens: posts[0]?.tokens, reads });
+};
+await step("session_start");
+longEntries.push(reply(10, 20));
+await step("turn_end");
+await step("turn_end");
+// Another branch of the session's tree: the same length, its last entries different.
+longEntries.splice(40, 11, ...Array.from({ length: 11 }, () => reply(2, 3)));
+await step("turn_end");
+// A shorter list.
+longEntries.splice(5);
+await step("turn_end");
+
 // What a handler hands back to PI, which may wait on it: nothing, unless the driver test asked for
 // the acknowledgement. Raced against a timer so a handler that does return the stalled post fails
 // rather than hangs.

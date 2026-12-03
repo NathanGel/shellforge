@@ -110,3 +110,17 @@ def test_handlers_do_not_hand_pi_the_network_promise(phases):
 
 def test_the_driver_test_still_gets_the_promise_it_waits_on(phases):
     assert phases["returned_under_test"] == ["pending"]
+
+
+def test_a_long_sessions_reports_add_only_its_new_entries(phases):
+    steps = phases["incremental"]
+    tokens = [step["tokens"] for step in steps]
+    assert tokens == [{"input": 50, "cached": 0, "output": 50}, {"input": 60, "cached": 0, "output": 70},
+                      {"input": 60, "cached": 0, "output": 70},
+                      # Another branch: 40 shared entries and 11 of its own, summed afresh.
+                      {"input": 62, "cached": 0, "output": 73},
+                      # A shorter list: its five entries.
+                      {"input": 5, "cached": 0, "output": 5}]
+    per_entry = steps[0]["reads"] / 50
+    assert per_entry > 0
+    assert [step["reads"] for step in steps[1:]] == [per_entry, 0, 51 * per_entry, 5 * per_entry]
