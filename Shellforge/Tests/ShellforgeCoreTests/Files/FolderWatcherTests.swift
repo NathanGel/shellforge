@@ -66,4 +66,28 @@ final class FolderWatcherTests: XCTestCase {
         try "x".write(to: folder.appendingPathComponent("src/app.ts"), atomically: true, encoding: .utf8)
         wait(for: [changed], timeout: 30)
     }
+
+    /// Paused while no panel shows it, the stream is gone; resumed, it tells what changed meanwhile.
+    func testAChangeWhilePausedIsToldOnResume() throws {
+        let folder = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let told = expectation(description: "the change made while paused")
+        told.assertForOverFulfill = false
+        let watcher = FolderWatcher()
+        watcher.watch(folder.path, onChanges: { changes in
+            if changes.contains("src/while-paused.ts") { told.fulfill() }
+        })
+        defer { watcher.stop() }
+        watcher.pause()
+        try "x".write(to: folder.appendingPathComponent("src/while-paused.ts"), atomically: false, encoding: .utf8)
+        watcher.resume()
+        wait(for: [told], timeout: 30)
+    }
+
+    func testGitObjectsAndTaskWorktreesAreExcludedFromTheStream() {
+        XCTAssertEqual(FolderWatcher.exclusions(for: "/tmp/demo", root: "/private/tmp/demo"),
+                       ["/tmp/demo/.git/objects", "/tmp/demo/.git/logs", "/tmp/demo/.worktrees",
+                        "/private/tmp/demo/.git/objects", "/private/tmp/demo/.git/logs", "/private/tmp/demo/.worktrees"])
+        XCTAssertEqual(FolderWatcher.exclusions(for: root, root: root).count, 3)
+    }
 }

@@ -15,6 +15,10 @@ private final class FakeWatcher: FolderWatching, @unchecked Sendable {
     /// Keeps its handler, so a test can fire a late event after the stop.
     func stop() { lock.withLock { stopped = true } }
     var isStopped: Bool { lock.withLock { stopped } }
+    private var paused = false
+    func pause() { lock.withLock { paused = true } }
+    func resume() { lock.withLock { paused = false } }
+    var isPaused: Bool { lock.withLock { paused } }
     func fire(_ changes: [String] = []) { lock.withLock { handler }?(changes) }
 }
 
@@ -620,6 +624,21 @@ extension GitModelTests {
         XCTAssertEqual(ShellforgeSidebar.visiblePanels([(true, .git), (false, .files), (true, .sessions), (true, nil)]),
                        [.git, .sessions])
         XCTAssertEqual(ShellforgeSidebar.visiblePanels([(false, .git)]), [])
+    }
+
+    /// Hidden, every repository's watcher pauses, so no change wakes the app; shown, they resume.
+    func testWatchersPauseWhileThePanelIsHidden() async throws {
+        let scratch = try Scratch()
+        let demo = try await scratch.project("demo")
+        var made: [String: FakeWatcher] = [:]
+        let git = model(scratch, [demo], watchers: { made[$0.path] = $0 })
+        await git.settled()
+        XCTAssertFalse(made[demo.path]!.isPaused)
+        git.setShown(false)
+        XCTAssertTrue(made[demo.path]!.isPaused)
+        git.setShown(true)
+        XCTAssertFalse(made[demo.path]!.isPaused)
+        await git.settled()
     }
 
     /// A refresh queued when the panel hides is not run: it waits for the panel.

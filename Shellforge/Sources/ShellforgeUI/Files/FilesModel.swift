@@ -131,15 +131,16 @@ public final class FilesModel: ObservableObject {
             watcher.watch(project.path, onChanges: { [weak self, hops] changes in
                 hops.hop { self?.fileEvent(project: id, changes: changes) }
             })
-            if isShown { startLoop(project: id) } else { stale.insert(id) }
+            if isShown { startLoop(project: id) } else { watcher.pause(); stale.insert(id) }
         }
     }
 
-    /// Whether a window shows the panel. Shown again, the projects that changed meanwhile are
-    /// listed again.
+    /// Whether a window shows the panel. Hidden, the watchers pause: no change wakes the app.
+    /// Shown again, they tell what changed meanwhile, and those projects are listed again.
     public func setShown(_ shown: Bool) {
         guard shown != isShown else { return }
         isShown = shown
+        for watcher in watchers.values { shown ? watcher.resume() : watcher.pause() }
         guard shown else {
             // A listing promised after the running one waits for the panel too.
             stale.formUnion(dirty)

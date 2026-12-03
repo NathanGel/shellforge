@@ -216,15 +216,19 @@ public final class GitModel: ObservableObject {
         watcher.watch(repo.path, onChanges: { [weak self, hops] changes in
             hops.hop { self?.changed(id, changes) }
         })
+        if !isShown { watcher.pause() }
         rulesChanged.insert(id)
         request(id)
     }
 
     /// Whether a window shows the panel. Shown again, the repositories that changed meanwhile are
     /// read again, projects first.
+    /// Hidden, the watchers pause, so no change wakes the app; shown again, they tell what changed
+    /// meanwhile.
     public func setShown(_ shown: Bool) {
         guard shown != isShown else { return }
         isShown = shown
+        for watcher in watchers.values { shown ? watcher.resume() : watcher.pause() }
         guard shown else {
             // A refresh queued and not started waits for the panel too.
             for (id, pending) in pendingRefresh {

@@ -10,9 +10,16 @@ public protocol FolderWatching: AnyObject, Sendable {
     /// itself). An empty list says something changed but not what.
     func watch(_ path: String, onChanges: @escaping @Sendable ([String]) -> Void)
     func stop()
+    /// Stops telling changes for now, without forgetting what is watched: nothing shows them.
+    func pause()
+    /// Tells what changed while paused, then each change as before.
+    func resume()
 }
 
 extension FolderWatching {
+    public func pause() {}
+    public func resume() {}
+
     public func watch(_ path: String, onChanges: @escaping @Sendable ([String]) -> Void) {
         watch(path, onChange: { onChanges([]) })
     }
@@ -26,6 +33,12 @@ public final class FolderWatcher: FolderWatching, @unchecked Sendable {
     private let lock = NSLock()
     private var stream: FSEventStreamRef?
     private var box: Box?
+    /// The folder as `watch` was given it, for `resume()`.
+    private var watched: String?
+    /// The running stream's start, in the system's event numbering.
+    private var startedAt: FSEventStreamEventId = 0
+    /// Where a paused stream left off; nil while running or stopped.
+    private var resumeFrom: FSEventStreamEventId?
     private let filter: @Sendable (String, String) -> Bool
 
     private final class Box {
@@ -97,23 +110,71 @@ public final class FolderWatcher: FolderWatching, @unchecked Sendable {
     public func watch(_ path: String, onChanges: @escaping @Sendable ([String]) -> Void) {
         stop()
         let box = Box(root: Self.resolvedRoot(path), filter: filter, onChanges: onChanges)
+        lock.withLock {
+            self.box = box
+            self.watched = path
+        }
+        start(path, box: box, since: FSEventStreamEventId(kFSEventStreamEventIdSinceNow))
+    }
+
+    /// Ends the stream and remembers where it was: `resume()` starts another from there, so what
+    /// changed meanwhile is told then, from the system's event history, rather than each change as
+    /// it happens. Nothing while not watching or already paused.
+    public func pause() {
+        let taken: FSEventStreamRef? = lock.withLock {
+            guard let stream else { return nil }
+            let latest = FSEventStreamGetLatestEventId(stream)
+            // A stream that has told nothing yet still says "since now": from when it started.
+            resumeFrom = latest == FSEventStreamEventId(kFSEventStreamEventIdSinceNow) ? startedAt : latest
+            self.stream = nil
+            return stream
+        }
+        if let taken { end(taken) }
+    }
+
+    /// Watches again from where `pause()` left off. Nothing unless paused.
+    public func resume() {
+        let resumed: (path: String, box: Box, since: FSEventStreamEventId)? = lock.withLock {
+            guard stream == nil, let since = resumeFrom, let watched, let box else { return nil }
+            resumeFrom = nil
+            return (watched, box, since)
+        }
+        if let resumed { start(resumed.path, box: resumed.box, since: resumed.since) }
+    }
+
+    /// What the stream never needs to see: git's objects and logs, which churn on every commit
+    /// and fetch, and task worktrees, which have watchers of their own. Every filter drops them;
+    /// excluded, the system doesn't wake the app for them. As given and as resolved, since the
+    /// stream may match either.
+    static func exclusions(for path: String, root: String) -> [String] {
+        let names = [".git/objects", ".git/logs", ".worktrees"]
+        let bases = path == root ? [path] : [path, root]
+        return bases.flatMap { base in names.map { (base as NSString).appendingPathComponent($0) } }
+    }
+
+    private func start(_ path: String, box: Box, since: FSEventStreamEventId) {
         var context = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(box).toOpaque(),
                                            retain: nil, release: nil, copyDescription: nil)
-        let callback: FSEventStreamCallback = { _, info, _, eventPaths, _, _ in
+        let callback: FSEventStreamCallback = { _, info, count, eventPaths, eventFlags, _ in
             guard let info else { return }
             let box = Unmanaged<Box>.fromOpaque(info).takeUnretainedValue()
-            let paths = Unmanaged<CFArray>.fromOpaque(eventPaths).takeUnretainedValue() as? [String] ?? []
+            let all = Unmanaged<CFArray>.fromOpaque(eventPaths).takeUnretainedValue() as? [String] ?? []
+            // A resumed stream ends its replay with a marker that is no change.
+            let historyDone = FSEventStreamEventFlags(kFSEventStreamEventFlagHistoryDone)
+            let paths = all.indices.filter { $0 >= count || eventFlags[$0] & historyDone == 0 }.map { all[$0] }
+            guard !paths.isEmpty || all.isEmpty else { return }
             if let changes = FolderWatcher.changes(paths, root: box.root, filter: box.filter) { box.onChanges(changes) }
         }
         let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagUseCFTypes)
-        guard let stream = FSEventStreamCreate(nil, callback, &context, [path] as CFArray,
-                                               FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.3, flags) else {
+        let startedAt = FSEventsGetCurrentEventId()
+        guard let stream = FSEventStreamCreate(nil, callback, &context, [path] as CFArray, since, 0.3, flags) else {
             ErrorLogging.record("files", "Watching \(path) failed: the file event stream could not be created")
             return
         }
+        FSEventStreamSetExclusionPaths(stream, Self.exclusions(for: path, root: box.root) as CFArray)
         lock.withLock {
-            self.box = box
             self.stream = stream
+            self.startedAt = startedAt
         }
         FSEventStreamSetDispatchQueue(stream, queue)
         if !FSEventStreamStart(stream) {
@@ -123,15 +184,19 @@ public final class FolderWatcher: FolderWatching, @unchecked Sendable {
 
     public func stop() {
         let taken: FSEventStreamRef? = lock.withLock {
-            defer { stream = nil }
+            defer { stream = nil; resumeFrom = nil }
             return stream
         }
-        guard let taken else { return }
-        FSEventStreamStop(taken)
-        FSEventStreamInvalidate(taken)
-        FSEventStreamRelease(taken)
-        // A callback already running finishes before its box goes (not from the queue itself).
+        if let taken { end(taken) }
+        lock.withLock { box = nil; watched = nil }
+    }
+
+    /// Ends `stream`. A callback already running finishes before its box can go (not from the
+    /// queue itself).
+    private func end(_ stream: FSEventStreamRef) {
+        FSEventStreamStop(stream)
+        FSEventStreamInvalidate(stream)
+        FSEventStreamRelease(stream)
         if DispatchQueue.getSpecific(key: onQueue) == nil { queue.sync {} }
-        lock.withLock { box = nil }
     }
 }

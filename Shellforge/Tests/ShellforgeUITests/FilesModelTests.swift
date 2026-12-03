@@ -15,6 +15,10 @@ private final class FakeWatcher: FolderWatching, @unchecked Sendable {
     /// Keeps its handler, so a test can fire a late event after the stop.
     func stop() { lock.withLock { stopped = true } }
     var isStopped: Bool { lock.withLock { stopped } }
+    private var paused = false
+    func pause() { lock.withLock { paused = true } }
+    func resume() { lock.withLock { paused = false } }
+    var isPaused: Bool { lock.withLock { paused } }
     /// No paths: the stream could not say what changed.
     func fire(_ changes: [String] = []) { lock.withLock { handler }?(changes) }
 }
@@ -459,6 +463,24 @@ extension FilesModelTests {
         made[demo.path]!.fire(["dist/keep.js"])
         await files.settled()
         XCTAssertEqual(lister.count(demo.path), before + 2, "the force-added file counts")
+    }
+
+    /// Hidden, every project's watcher pauses, so no build wakes the app; shown, they resume. A
+    /// project added while hidden starts paused.
+    func testWatchersPauseWhileThePanelIsHidden() async {
+        var made: [String: FakeWatcher] = [:]
+        let files = model([demo], lister: Lister()) { made[$0.path] = $0 }
+        await files.settled()
+        XCTAssertFalse(made[demo.path]!.isPaused)
+        files.setShown(false)
+        XCTAssertTrue(made[demo.path]!.isPaused)
+        let other = Project(name: "other", path: "/work/other")
+        files.update(projects: [demo, other])
+        XCTAssertTrue(made[other.path]!.isPaused, "added while hidden")
+        files.setShown(true)
+        XCTAssertFalse(made[demo.path]!.isPaused)
+        XCTAssertFalse(made[other.path]!.isPaused)
+        await files.settled()
     }
 
     /// A listing promised after the running one, when the panel hides, waits for the panel.
