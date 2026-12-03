@@ -87,3 +87,29 @@ def test_pid_lookup_parses_a_file_again_only_once_it_changes(tmp_path, monkeypat
 
     (tmp_path / "1.json").unlink()
     assert files.pid_for_session("sid-1") is None
+
+
+def test_a_known_session_is_found_without_listing_the_folder_again(tmp_path, monkeypatch):
+    """Every Claude hook asks for its pid: once found, the file that named the session is checked,
+    not every file in the folder."""
+    import pathlib
+
+    import pytest
+    write(tmp_path, 1)
+    write(tmp_path, 2)
+    files = ClaudeSessionFiles(tmp_path)
+    assert files.pid_for_session("sid-2") == 2
+    monkeypatch.setattr(pathlib.Path, "glob", lambda *a, **k: pytest.fail("the folder was listed again"))
+    assert files.pid_for_session("sid-2") == 2
+
+
+def test_a_file_that_names_another_session_now_sends_the_lookup_back_to_the_folder(tmp_path):
+    write(tmp_path, 1)
+    files = ClaudeSessionFiles(tmp_path)
+    assert files.pid_for_session("sid-1") == 1
+    write(tmp_path, 1, sessionId="after-clear")  # /clear: the same Claude, a new conversation
+    write(tmp_path, 9, sessionId="sid-1")  # and another pid now names the old one
+    assert files.pid_for_session("sid-1") == 9
+    assert files.pid_for_session("after-clear") == 1
+    (tmp_path / "9.json").unlink()
+    assert files.pid_for_session("sid-1") is None

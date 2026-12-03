@@ -245,6 +245,25 @@ def test_a_folder_matches_whichever_way_a_symlink_spells_it(tmp_path):
     assert r.by_cwd_and_agent(str(tmp_path / "elsewhere"), "claude") == []
 
 
+def test_a_folder_is_not_resolved_again_on_every_hook(tmp_path, monkeypatch):
+    """A hook placed by its directory resolved every tab's folders on the event loop: a folder seen
+    in the last minute is not resolved again."""
+    import shellforged.sessions as sessions
+    resolved = []
+    real = sessions.os.path.realpath
+    monkeypatch.setattr(sessions.os.path, "realpath", lambda p: resolved.append(p) or real(p))
+    r = SessionRegistry()
+    r.apply_snapshot([raw("s1", cmd="claude", cwd=str(tmp_path / "repo"))])
+    r.by_cwd_and_agent(str(tmp_path / "repo"), "claude")
+    first = len(resolved)
+    r.by_cwd_and_agent(str(tmp_path / "repo"), "claude")
+    assert len(resolved) == first
+    later = sessions.time.monotonic() + sessions.REAL_PATH_SECONDS
+    monkeypatch.setattr(sessions.time, "monotonic", lambda: later)
+    r.by_cwd_and_agent(str(tmp_path / "repo"), "claude")
+    assert len(resolved) > first, "a minute on, a symlink that moved is seen"
+
+
 def test_a_custom_agent_the_app_names_is_a_custom_session():
     reg = SessionRegistry()
     r = raw(cmd="node /opt/homebrew/bin/gemini")

@@ -25,6 +25,9 @@ class ClaudeSessionFiles:
         # Every session file as last parsed. A tick reads each Claude tab's file and a hook post
         # asks for a pid by session id; both go through this, so an unchanged file is not reparsed.
         self._index: dict[Path, _Entry] = {}
+        # Session id -> the pid whose file named it when last looked: every hook of a known session
+        # checks that one file rather than listing and stat'ing the whole folder.
+        self._pids: dict[str, int] = {}
 
     def read(self, pid: int) -> ClaudeSessionFile | None:
         path = self.root / f"{pid}.json"
@@ -35,11 +38,24 @@ class ClaudeSessionFiles:
         return entry[1]
 
     def pid_for_session(self, session_id: str) -> int | None:
+        """The pid of the Claude whose session file names `session_id`. Asked on every Claude hook: the
+        file that named it last time is checked first, and the folder is listed only when it no longer does."""
+        if (pid := self._pids.get(session_id)) is not None:
+            path = self.root / f"{pid}.json"
+            if (entry := self._load(path)) is not None and entry[1] is not None and entry[1].session_id == session_id:
+                self._index[path] = entry
+                return pid
         if not self.root.is_dir():
             return None
         index = {path: entry for path in self.root.glob("*.json") if (entry := self._load(path)) is not None}
         self._index = index
-        return next((f.pid for _, f in index.values() if f and f.session_id == session_id), None)
+        # Every live file's session, as the listing found it: a session no file names any more goes.
+        # The first file to name a session wins, as before this was kept.
+        self._pids = {}
+        for _, f in index.values():
+            if f:
+                self._pids.setdefault(f.session_id, f.pid)
+        return self._pids.get(session_id)
 
     def _load(self, path: Path) -> _Entry | None:
         """The file at `path`, reparsed only if it changed since the last look; None when it is gone."""

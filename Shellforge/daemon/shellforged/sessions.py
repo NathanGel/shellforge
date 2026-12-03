@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import time
 from dataclasses import dataclass, field
 
 from .models import PROJECT_TAG, TASK_TAG, RawSession, SessionAgentKind, SessionInfo, State, TokenTally, classify_session
@@ -192,11 +193,27 @@ class SessionRegistry:
         return max(sessions, key=lambda s: order.index(s.session_id))
 
 
+# How long a folder's resolved spelling is kept. A hook placed by its directory resolved every tab's
+# two folders on the event loop, a chain of lstat's each, which a hung network mount would stall: a
+# folder seen in the last minute is not resolved again.
+REAL_PATH_SECONDS = 60.0
+# How many spellings are kept at most: past it the cache starts over.
+REAL_PATHS_KEPT = 1024
+_real_paths: dict[str, tuple[float, str]] = {}
+
+
 def _real(path: str | None) -> str | None:
     """`path` with its symlinks resolved; as given when it cannot be."""
     if not path:
         return path
+    now = time.monotonic()
+    if (known := _real_paths.get(path)) is not None and now - known[0] < REAL_PATH_SECONDS:
+        return known[1]
     try:
-        return os.path.realpath(path)
+        real = os.path.realpath(path)
     except (OSError, ValueError):
-        return path
+        real = path
+    if len(_real_paths) >= REAL_PATHS_KEPT:
+        _real_paths.clear()
+    _real_paths[path] = (now, real)
+    return real
