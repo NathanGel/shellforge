@@ -254,6 +254,18 @@ import Testing
         #expect(recording.calls.isEmpty)
     }
 
+    /// A file dated past 2262 (a network volume can report one) is stamped, not a crash.
+    @Test func aFarFutureTimeIsStampedWithoutTrapping() {
+        var info = stat()
+        info.st_mtimespec.tv_sec = Int.max / 2
+        info.st_ctimespec.tv_sec = 10_000_000_000
+        info.st_mtimespec.tv_nsec = 999_999_999
+        let stamp = DiffStats.Stamp(info)
+        #expect(stamp == DiffStats.Stamp(info))
+        info.st_mtimespec.tv_nsec = 0
+        #expect(stamp != DiffStats.Stamp(info))
+    }
+
     @Test func lineCountMatchesGit() {
         #expect(DiffStats.lineCount(Data("a\nb\n".utf8)) == 2)
         #expect(DiffStats.lineCount(Data("a\nb".utf8)) == 2)

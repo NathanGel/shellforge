@@ -25,11 +25,13 @@ public final class DiffStats: Sendable {
     /// What an untracked file counted as, and the `lstat` of the file it was counted from.
     private struct Counted { var stamp: Stamp; var lines: Int? }
     /// What a rewrite of a file changes: both times to the nanosecond, the size and the inode.
-    private struct Stamp: Equatable {
+    /// The times wrap rather than trap: a file dated past 2262 (a network volume can say so) is
+    /// only compared, never read as a date.
+    struct Stamp: Equatable {
         var modified: Int, changed: Int, size: Int, inode: UInt64
         init(_ info: stat) {
-            modified = info.st_mtimespec.tv_sec * 1_000_000_000 + info.st_mtimespec.tv_nsec
-            changed = info.st_ctimespec.tv_sec * 1_000_000_000 + info.st_ctimespec.tv_nsec
+            modified = info.st_mtimespec.tv_sec &* 1_000_000_000 &+ info.st_mtimespec.tv_nsec
+            changed = info.st_ctimespec.tv_sec &* 1_000_000_000 &+ info.st_ctimespec.tv_nsec
             size = Int(info.st_size); inode = UInt64(info.st_ino)
         }
     }
