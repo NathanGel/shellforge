@@ -88,12 +88,12 @@ public struct GitRepository: Sendable {
     /// Whether `ancestor` is in `commit`'s history. git's "no" is exit 1; anything else is thrown,
     /// so it is never taken for a no.
     func isAncestor(_ ancestor: String, of commit: String) throws -> Bool {
-        try ask(["merge-base", "--is-ancestor", ancestor, commit], none: [1]) != nil
+        try ask(["merge-base", "--is-ancestor", "--end-of-options", ancestor, commit], none: [1]) != nil
     }
 
     /// How many commits `to` has that `from` lacks; nil when git could not count them.
     func count(_ from: String, _ to: String) -> Int? {
-        (try? run(["rev-list", "--count", from + ".." + to])).flatMap { Int($0) }
+        (try? run(["rev-list", "--count", "--end-of-options", from + ".." + to])).flatMap { Int($0) }
     }
 
     /// Whether there is a remote called `origin`: git's answer is exit 2 when there is none.

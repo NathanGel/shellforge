@@ -152,7 +152,7 @@ public enum TaskRemoval {
                 // base. Ask about the base ourselves: `-D` is then no less safe than `-d`, the commits
                 // demonstrably living on in the base. Not merged there, git has the last word.
                 let merged = isMerged(branch, into: base, in: projectPath, launcher: launcher)
-                try git(["branch", merged ? "-D" : "-d", branch], in: projectPath, launcher, record: false)
+                try git(["branch", merged ? "-D" : "-d", "--end-of-options", branch], in: projectPath, launcher, record: false)
             }
             return nil
         } catch let failure as GitFailure where failure.message.contains("not fully merged") {
@@ -176,7 +176,7 @@ public enum TaskRemoval {
     /// switched to, after `remove` refused it with `.notMerged`.
     public static func deleteUnmergedBranch(_ branch: String, of task: TaskItem, in project: Project, launcher: CommandLauncher) throws {
         if let refusal = refusal(toDelete: branch, base: task.baseBranch) { throw GitFailure(command: "git branch -D", message: refusal) }
-        try git(["branch", "-D", branch], in: project.path, launcher)
+        try git(["branch", "-D", "--end-of-options", branch], in: project.path, launcher)
     }
 
     /// Why `branch` is not one to delete: a damaged row naming its own base, an agent that checked
@@ -322,7 +322,8 @@ public enum TaskRemoval {
     /// Read with `-z`, so a newline anywhere in the project's path is not taken for the end of one.
     static func registered(_ worktreePath: String, in projectPath: String, launcher: CommandLauncher) throws -> Registered? {
         let wanted = resolved(worktreePath)
-        let listing = try git(["worktree", "list", "--porcelain", "-z"], in: projectPath, launcher)
+        // Asked by Shellforge ahead of a removal, and for Remove's question: an automatic read.
+        let listing = try git(["worktree", "list", "--porcelain", "-z"], in: projectPath, launcher, automatic: true)
         guard let worktree = GitRepository.worktrees(fromPorcelainZ: listing).first(where: { resolved($0.path) == wanted }) else {
             return nil
         }
@@ -333,7 +334,8 @@ public enum TaskRemoval {
     static func isMerged(_ branch: String, into base: String, in projectPath: String, launcher: CommandLauncher) -> Bool {
         guard !base.isEmpty, base != branch else { return false }
         return ["refs/heads/" + base, "refs/remotes/origin/" + base].contains { ref in
-            (try? launcher.run("git", ["-C", projectPath, "merge-base", "--is-ancestor", branch, ref]).status) == 0
+            (try? launcher.run("git", AutomaticGitRead.arguments(["merge-base", "--is-ancestor", "--end-of-options", branch, ref],
+                                                                 in: projectPath)).status) == 0
         }
     }
 
@@ -341,9 +343,11 @@ public enum TaskRemoval {
 
     /// `record: false` for a call whose failure is routine and ignored, or one its caller records
     /// in its own words: the error log gets one line per problem, not git's stderr as well.
+    /// `automatic`: a read Shellforge makes on its own, with `AutomaticGitRead`'s options.
     @discardableResult
-    private static func git(_ args: [String], in directory: String, _ launcher: CommandLauncher, record: Bool = true) throws -> String {
-        let out = try launcher.run("git", ["-C", directory] + args)
+    private static func git(_ args: [String], in directory: String, _ launcher: CommandLauncher, record: Bool = true,
+                            automatic: Bool = false) throws -> String {
+        let out = try launcher.run("git", automatic ? AutomaticGitRead.arguments(args, in: directory) : ["-C", directory] + args)
         guard out.status == 0 else {
             let command = "git " + args.joined(separator: " ")
             removalLog.notice("\(command) in \(directory) failed, status \(out.status): \(out.stderr)")

@@ -25,7 +25,9 @@ public enum BranchConventionDetector {
                 return BranchConvention(pattern: pattern, source: doc)
             }
         }
-        guard let out = try? launcher.run("git", ["-C", path, "for-each-ref", "--format=%(refname:short)", "refs/heads", "refs/remotes/origin"]),
+        // The New Task sheet asks on its own: an automatic read.
+        guard let out = try? launcher.run("git", AutomaticGitRead.arguments(["for-each-ref", "--format=%(refname:short)", "refs/heads",
+                                                                              "refs/remotes/origin"], in: path)),
               out.status == 0 else { return nil }
         let names = Set(out.stdout.split(separator: "\n").map { line -> String in
             line.hasPrefix("origin/") ? String(line.dropFirst("origin/".count)) : String(line)

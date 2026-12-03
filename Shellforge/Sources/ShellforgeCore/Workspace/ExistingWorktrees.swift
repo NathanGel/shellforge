@@ -55,7 +55,7 @@ public enum ExistingWorktrees {
         guard !modelRequired || !draft.model.isEmpty else { throw TaskWorktrees.Refusal.emptyModel }
         guard let picked = draft.existing else { throw Refusal.noneChosen }
         if Set(taken.map(resolved)).contains(resolved(picked.path)) { throw Refusal.taken(picked.branch) }
-        let listed = try GitRepository(project.path, launcher: launcher).worktrees()
+        let listed = try GitRepository(project.path, git: LauncherGit(launcher: launcher, automatic: true)).worktrees()
         guard FileManager.default.fileExists(atPath: picked.path),
               let current = listed.first(where: { resolved($0.path) == resolved(picked.path) }), !current.prunable, let branch = current.branch
         else { throw Refusal.gone(picked.branch) }

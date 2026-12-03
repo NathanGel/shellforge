@@ -10,7 +10,8 @@ public enum ProjectFolders {
     }
 
     public static func project(at folder: String, in workspace: Workspace, launcher: CommandLauncher) throws -> Project {
-        let out = try launcher.run("git", ["-C", folder, "rev-parse", "--show-toplevel"])
+        // Asked of a folder that may hold anyone's `.git`: an automatic read.
+        let out = try launcher.run("git", AutomaticGitRead.arguments(["rev-parse", "--show-toplevel"], in: folder))
         guard out.status == 0 else { throw Refusal.notARepository(out.stderr.trimmingCharacters(in: .whitespacesAndNewlines)) }
         let top = URL(fileURLWithPath: out.stdout.trimmingCharacters(in: .whitespacesAndNewlines)).resolvingSymlinksInPath().path
         if workspace.projects.contains(where: { URL(fileURLWithPath: $0.path).resolvingSymlinksInPath().path == top }) {

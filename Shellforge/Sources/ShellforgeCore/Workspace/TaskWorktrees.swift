@@ -49,7 +49,8 @@ public enum TaskWorktrees {
         }
         try refuseSymlinks(slug: name, project: project)
         try exclude(".worktrees/", gitDir: git(["rev-parse", "--git-common-dir"]), project: project)
-        _ = try git(["worktree", "add", "-q", "-b", name, "\(root)/\(name)", base])
+        // `--`: the base, from `HEAD` or the caller, is never read as an option.
+        _ = try git(["worktree", "add", "-q", "-b", name, "--", "\(root)/\(name)", base])
         return TaskItem(projectId: project.id, title: title, branch: name, worktreePath: "\(root)/\(name)", baseBranch: base)
     }
 
@@ -115,7 +116,7 @@ public enum TaskWorktrees {
         do {
             // As long as a review's add: the repository's checkout hook runs inside it, and a first
             // `uv sync` or `npm install` can take minutes.
-            let out = try launcher.run("git", ["-C", project.path, "worktree", "add", "-q", "-b", draft.branch, path, start],
+            let out = try launcher.run("git", ["-C", project.path, "worktree", "add", "-q", "-b", draft.branch, "--", path, start],
                                        timeout: 300, cancellation: cancellation)
             try checkCancelled()
             guard !out.timedOut, out.status == 0 else {

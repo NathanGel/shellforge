@@ -198,7 +198,8 @@ public final class DiffStats: Sendable {
     private func findMergeBase(_ worktree: String, base: String) throws -> String? {
         var found: [String] = []
         for ref in [base, "origin/" + base] {
-            if let commit = try ask(["merge-base", ref, "HEAD"], in: worktree), !commit.isEmpty { found.append(commit) }
+            // `base` is the task's, which no option check has seen.
+            if let commit = try ask(["merge-base", "--end-of-options", ref, "HEAD"], in: worktree), !commit.isEmpty { found.append(commit) }
         }
         guard let first = found.first else { return nil }
         guard found.count == 2, found[0] != found[1] else { return first }

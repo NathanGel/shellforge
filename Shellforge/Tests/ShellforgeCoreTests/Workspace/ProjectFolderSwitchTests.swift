@@ -14,6 +14,15 @@ import Testing
         try repo.git("switch", "-q", "main")
     }
 
+    /// A branch in the repository's refs named like an option is switched to, never read as one:
+    /// `--detach` would leave the folder on no branch.
+    @Test func aBranchNamedLikeAnOptionIsSwitchedTo() throws {
+        let repo = try GitRepoFixture()
+        try repo.git("update-ref", "refs/heads/--detach", "HEAD")
+        #expect(try ProjectFolderSwitch.perform("--detach", in: repo.project, create: false, stash: nil, launcher: repo.launcher) == .switched)
+        #expect(try current(repo) == "--detach")
+    }
+
     // -- check ---------------------------------------------------------------------------
 
     @Test func aLocalBranchHasNoObstacle() throws {

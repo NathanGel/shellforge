@@ -17,8 +17,9 @@ public enum ProjectFolderSwitch {
         case blockedByChanges
     }
 
+    /// Asked by the sheet before anything is switched: its reads are automatic ones.
     public static func check(_ branch: String, in project: Project, launcher: CommandLauncher) throws -> Obstacle? {
-        let repo = GitRepository(project.path, launcher: launcher)
+        let repo = GitRepository(project.path, git: LauncherGit(launcher: launcher, automatic: true))
         let here = ExistingWorktrees.resolved(project.path)
         if let other = try repo.worktrees().first(where: { $0.branch == branch && ExistingWorktrees.resolved($0.path) != here }) {
             return .elsewhere(path: other.path)
@@ -43,9 +44,11 @@ public enum ProjectFolderSwitch {
         if create {
             switchArgs = ["switch", "-q", "-c", branch]
         } else if let track, try !hasLocal(branch, in: repo) {
-            switchArgs = ["switch", "-q", "-c", branch, "--track", track]
+            // `-c` takes its value whatever it starts with; the rest follow `--end-of-options`,
+            // so a branch from a list of the repository's refs is never read as an option.
+            switchArgs = ["switch", "-q", "-c", branch, "--track", "--end-of-options", track]
         } else {
-            switchArgs = ["switch", "-q", branch]
+            switchArgs = ["switch", "-q", "--end-of-options", branch]
         }
         // The stash this switch made, by its commit: `stash push` exits 0 having saved nothing when
         // the only change is one it cannot stash (a dirty submodule), and `stash@{0}` is then an

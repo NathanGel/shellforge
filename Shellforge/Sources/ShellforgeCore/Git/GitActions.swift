@@ -157,7 +157,9 @@ public enum GitActions {
             throw GitFailure(message: "Commit on a branch before pushing.")
         }
         if status.upstream == nil {
-            try run(["push", "-u", "origin", name], in: repo, action: "push", launcher: launcher, remote: true)
+            // The name comes from `.git/HEAD`, which can say anything: a full ref after
+            // `--end-of-options` is never an option (`--receive-pack=…`) nor a forced refspec (`+main`).
+            try run(["push", "-u", "--end-of-options", "origin", "refs/heads/" + name], in: repo, action: "push", launcher: launcher, remote: true)
         } else {
             try run(["push"], in: repo, action: "push", launcher: launcher, remote: true)
         }

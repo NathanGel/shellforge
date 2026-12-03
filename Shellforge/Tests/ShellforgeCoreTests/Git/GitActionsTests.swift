@@ -400,6 +400,23 @@ final class GitActionsTests: XCTestCase {
         XCTAssertEqual(try status(repo).upstream, "origin/feature/login-page")
     }
 
+    /// A `.git/HEAD` naming a branch that looks like an option is pushed as that branch, never
+    /// read as `--receive-pack`, which would run its command.
+    func testABranchNamedLikeAnOptionIsPushedAsABranch() throws {
+        let repo = try GitRepoFixture()
+        let origin = URL(fileURLWithPath: repo.path).deletingLastPathComponent().appendingPathComponent("origin.git").path
+        try repo.git(["init", "-q", "--bare", origin], in: repo.path)
+        try repo.git("remote", "add", "origin", origin)
+        // Read as an option, git would run this command for the remote end, and fail.
+        let name = "--receive-pack=shellforge-no-such-command"
+        try repo.git("update-ref", "refs/heads/" + name, "HEAD")
+        try "ref: refs/heads/\(name)\n".write(toFile: repo.path + "/.git/HEAD", atomically: true, encoding: .utf8)
+        let s = try status(repo)
+        XCTAssertEqual(s.head, .branch(name))
+        XCTAssertNil(failure { try GitActions.push(in: repo.path, status: s, launcher: repo.launcher) })
+        XCTAssertEqual(try repo.git(["for-each-ref", "--format=%(refname)"], in: origin), "refs/heads/" + name)
+    }
+
     func testARejectedPushSaysPullFirst() throws {
         let repo = try GitRepoFixture()
         let origin = try withOrigin(repo)
