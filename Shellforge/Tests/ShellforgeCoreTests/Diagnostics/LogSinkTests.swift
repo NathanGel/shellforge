@@ -86,4 +86,12 @@ import Testing
         TaskRemoval.log("after \(marker)")
         #expect(heard.lines(with: marker).isEmpty)
     }
+
+    /// The unified log is readable by any admin, and stored: a token git's stderr echoes is blanked
+    /// there too, while the rest of the line stays as it was.
+    @Test func theUnifiedLogLineHasNoSecrets() {
+        let line = PackageLogger.unifiedLogLine("fatal: https://sam:ghp_examplePlaceholder1@github.com/acme/web.git?private_token=abc123 failed\nnext")
+        #expect(line == "fatal: https://…@github.com/acme/web.git?private_token=‹redacted› failed\nnext")
+        #expect(PackageLogger.unifiedLogLine("push to glpat-examplePlaceholder") == "push to ‹redacted›")
+    }
 }

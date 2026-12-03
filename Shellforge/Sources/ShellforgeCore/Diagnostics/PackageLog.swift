@@ -32,7 +32,7 @@ public enum LogSink {
 }
 
 /// The package's one way to log: an os `Logger` line, every value public as the package always
-/// wrote them, and the same text to `LogSink`. Debug, info and notice lines go to the sink's
+/// wrote them but with its secrets blanked, and the same text to `LogSink`. Debug, info and notice lines go to the sink's
 /// `.debug`; errors and faults to its `.release`, at most once per `releaseSpacing` for the same
 /// text, the repeats to `.debug`: a helper that is down fails the same way every few seconds, and
 /// the host's release log keeps only its last few megabytes.
@@ -61,6 +61,9 @@ public struct PackageLogger: Sendable {
         logger = Logger(subsystem: "io.github.nathangel.shellforge", category: category)
     }
 
+    /// What the unified log gets of a line.
+    static func unifiedLogLine(_ text: String) -> String { ErrorLog.withoutSecrets(text) }
+
     public func debug(_ message: @autoclosure () -> String) { log(level: .debug, message()) }
     public func info(_ message: @autoclosure () -> String) { log(level: .info, message()) }
     public func notice(_ message: @autoclosure () -> String) { log(level: .default, message()) }
@@ -68,7 +71,9 @@ public struct PackageLogger: Sendable {
 
     public func log(level: OSLogType, _ message: @autoclosure () -> String) {
         let text = message()
-        logger.log(level: level, "\(text, privacy: .public)")
+        // Public, so a sysdiagnose reads it, but with the tokens git's stderr can echo blanked first.
+        // Logger evaluates the interpolation only for a level that is on.
+        logger.log(level: level, "\(Self.unifiedLogLine(text), privacy: .public)")
         let isError = level == .error || level == .fault
         LogSink.send(isError && Self.releases(text) ? .release : .debug, text)
     }

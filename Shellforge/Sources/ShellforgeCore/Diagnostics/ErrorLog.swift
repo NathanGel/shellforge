@@ -133,15 +133,21 @@ public final class ErrorLog: Sendable {
     /// token blanked: a `token=`, `access_token=` or `private_token=` value, or a bare GitHub
     /// (`ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_`, `github_pat_`) or GitLab (`glpat-`) one — git's stderr can echo one.
     /// At most `maxMessageLength` characters, the last of them “…” when it was cut.
+    /// `message` with a URL's `user:password@` left out and every token `cleaned` blanks blanked,
+    /// and nothing else changed: what the unified log, which any admin can read, gets.
+    static func withoutSecrets(_ message: String) -> String {
+        var text = message.replacingOccurrences(of: #"(\w+://)[^/\s@]+@"#, with: "$1…@", options: .regularExpression)
+        // `token=` also ends `access_token=` and `private_token=`.
+        text = text.replacingOccurrences(of: ##"(?i)(token=)[^&\s'"#]+"##, with: "$1" + redacted, options: .regularExpression)
+        return text.replacingOccurrences(of: #"(?<![A-Za-z0-9_])(?:gh[posur]_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+|glpat-[A-Za-z0-9_-]+)"#,
+                                         with: redacted, options: .regularExpression)
+    }
+
     static func cleaned(_ message: String, home: String = NSHomeDirectory()) -> String {
         var text = message.trimmingCharacters(in: .whitespacesAndNewlines)
         text = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
             .replacingOccurrences(of: "\n", with: " ⏎ ")
-        text = text.replacingOccurrences(of: #"(\w+://)[^/\s@]+@"#, with: "$1…@", options: .regularExpression)
-        // `token=` also ends `access_token=` and `private_token=`.
-        text = text.replacingOccurrences(of: ##"(?i)(token=)[^&\s'"#]+"##, with: "$1" + redacted, options: .regularExpression)
-        text = text.replacingOccurrences(of: #"(?<![A-Za-z0-9_])(?:gh[posur]_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+|glpat-[A-Za-z0-9_-]+)"#,
-                                         with: redacted, options: .regularExpression)
+        text = withoutSecrets(text)
         if !home.isEmpty, home != "/" {
             // The home folder itself, not a longer name that only starts like it.
             let pattern = NSRegularExpression.escapedPattern(for: home) + #"(?![^/\s'"`)\],;:])"#
