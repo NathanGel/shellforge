@@ -15,11 +15,13 @@ public enum BranchConventionDetector {
     static let docs = ["AGENTS.md", "CLAUDE.md"]
     /// The fewest branches of one shape that make a convention, and the share of them it needs.
     static let minimumBranches = 5, majority = 0.6
+    /// The most of a doc that is read: an agent doc is a few kilobytes.
+    static let docByteLimit = 256 * 1024
 
     /// The docs first, then the branches. Runs git: call it off the main actor.
     public static func detect(in path: String, launcher: CommandLauncher) -> BranchConvention? {
         for doc in docs {
-            if let text = try? String(contentsOfFile: path + "/" + doc, encoding: .utf8), let pattern = fromDocs(text) {
+            if let text = docText(path + "/" + doc), let pattern = fromDocs(text) {
                 return BranchConvention(pattern: pattern, source: doc)
             }
         }
@@ -29,6 +31,19 @@ public enum BranchConventionDetector {
             line.hasPrefix("origin/") ? String(line.dropFirst("origin/".count)) : String(line)
         }).subtracting(["origin", "HEAD"])
         return fromBranches(Array(names)).map { BranchConvention(pattern: $0, source: "existing branches") }
+    }
+
+    /// A doc's text, from the first `docByteLimit` bytes. A cloned repository chooses what its
+    /// `AGENTS.md` is: a link to `/dev/zero` or a pipe must not be read forever or waited on, so
+    /// only a regular file is read, through a link (`AGENTS.md` → `CLAUDE.md` is common) or not.
+    static func docText(_ path: String) -> String? {
+        let descriptor = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { return nil }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              let data = try? file.read(upToCount: docByteLimit) else { return nil }
+        return String(decoding: data, as: UTF8.self)
     }
 
     /// The first backticked example on a line about branches that maps to a pattern.

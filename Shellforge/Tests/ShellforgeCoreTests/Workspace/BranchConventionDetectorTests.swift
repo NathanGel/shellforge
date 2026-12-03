@@ -50,4 +50,26 @@ import Testing
         #expect(BranchConventionDetector.detect(in: repo.path, launcher: repo.launcher)
                 == BranchConvention(pattern: "{KEY}", source: "AGENTS.md"))
     }
+
+    /// A cloned repository chooses what its docs are: a pipe or a device is skipped, never waited
+    /// on or read without end, while a link to a regular file is read as it always was.
+    @Test func onlyARegularFileIsReadAsADoc() throws {
+        let repo = try GitRepoFixture()
+        try "Name branches like `feature/ABC-123-short-slug`.\n".write(toFile: repo.path + "/CLAUDE.md", atomically: true, encoding: .utf8)
+        #expect(mkfifo(repo.path + "/AGENTS.md", 0o600) == 0)
+        #expect(BranchConventionDetector.docText(repo.path + "/AGENTS.md") == nil)
+        #expect(BranchConventionDetector.detect(in: repo.path, launcher: repo.launcher)?.source == "CLAUDE.md")
+
+        try FileManager.default.removeItem(atPath: repo.path + "/AGENTS.md")
+        try FileManager.default.createSymbolicLink(atPath: repo.path + "/AGENTS.md", withDestinationPath: "/dev/zero")
+        #expect(BranchConventionDetector.docText(repo.path + "/AGENTS.md") == nil)
+
+        try FileManager.default.removeItem(atPath: repo.path + "/AGENTS.md")
+        try FileManager.default.createSymbolicLink(atPath: repo.path + "/AGENTS.md", withDestinationPath: "CLAUDE.md")
+        #expect(BranchConventionDetector.detect(in: repo.path, launcher: repo.launcher)?.source == "AGENTS.md")
+
+        let long = String(repeating: "x", count: BranchConventionDetector.docByteLimit * 2)
+        try long.write(toFile: repo.path + "/CLAUDE.md", atomically: true, encoding: .utf8)
+        #expect(BranchConventionDetector.docText(repo.path + "/CLAUDE.md")?.utf8.count == BranchConventionDetector.docByteLimit)
+    }
 }
