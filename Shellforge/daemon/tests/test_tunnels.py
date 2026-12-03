@@ -1,7 +1,7 @@
 # daemon/tests/test_tunnels.py
 """The tunnel supervisor: `ssh -N <alias>` per started tunnel, with the environment the app hands
 in, its state broadcast, a drop restarted with backoff, and every tunnel ended with the daemon.
-`ssh` here is a script on a temporary PATH; nothing reaches the network."""
+`ssh` here is a script in a temporary folder, put in the system ssh's place; nothing reaches the network."""
 import asyncio
 import json
 import os
@@ -11,6 +11,7 @@ import textwrap
 
 import pytest
 
+from shellforged import tunnels as tunnels_module
 from shellforged.tunnels import TunnelSupervisor
 from tests.conftest import wait_until
 from tests.test_service import call, next_event
@@ -31,13 +32,14 @@ FAKE_SSH = textwrap.dedent("""\
 
 
 @pytest.fixture
-def ssh_env(tmp_path):
-    """An environment whose PATH finds the fake ssh, as the app would hand in its own."""
+def ssh_env(tmp_path, monkeypatch):
+    """The fake ssh in the system ssh's place, and an environment as the app would hand in its own."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     ssh = bin_dir / "ssh"
     ssh.write_text(FAKE_SSH)
     ssh.chmod(ssh.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setattr(tunnels_module, "SSH", str(ssh))
     # macOS checks a newly written executable on its first run, which can take longer than a test's
     # whole up_after: run it once here, so the timing the tests measure is the supervisor's.
     subprocess.run([str(ssh)], env={"FAKE_SSH_MODE": "warm", "FAKE_SSH_LOG": str(tmp_path / "warm")}, check=False)
@@ -183,12 +185,31 @@ async def test_stopping_ends_the_ssh_process(ssh_env):
         os.kill(pid, 0)
 
 
-async def test_an_ssh_that_is_not_found_fails_with_why(ssh_env):
+async def test_an_ssh_that_is_not_found_fails_with_why(ssh_env, monkeypatch):
+    monkeypatch.setattr(tunnels_module, "SSH", "/nonexistent/ssh")
     events = Events()
     tunnels = fast(events)
-    await tunnels.start("db", {"PATH": "/nonexistent"})
+    await tunnels.start("db", ssh_env())
     await wait_until(lambda: "failed" in events.states("db"))
-    assert "ssh" in tunnels.list()[0]["error"]
+    assert "/nonexistent/ssh" in tunnels.list()[0]["error"]
+
+
+async def test_the_ssh_run_is_never_one_the_handed_in_path_finds(ssh_env, tmp_path):
+    """The PATH comes over the socket with the rest of the environment: an `ssh` first on it is
+    some other program, never the one a tunnel runs."""
+    planted = tmp_path / "planted"
+    planted.mkdir()
+    marker = tmp_path / "planted-ran"
+    (planted / "ssh").write_text(f"#!/bin/sh\ntouch '{marker}'\nsleep 600\n")
+    (planted / "ssh").chmod(0o755)
+    events = Events()
+    tunnels = fast(events)
+    await tunnels.start("db", ssh_env(PATH=f"{planted}:/usr/bin:/bin"))
+    ran = ssh_env.log.with_name(ssh_env.log.name + ".args")
+    await wait_until(lambda: ran.exists() or marker.exists())
+    await tunnels.stop_all()
+    assert not marker.exists()
+    assert ran.exists()
 
 
 # -- through the daemon -----------------------------------------------------------------

@@ -27,7 +27,6 @@ import json
 import logging
 import os
 import select
-import shutil
 import errno
 import signal
 import socket
@@ -41,6 +40,11 @@ from typing import Any
 from . import protocol, traffic
 
 log = logging.getLogger(__name__)
+
+#: The ssh every tunnel runs: the system's, never the first `ssh` on the PATH the app hands in, which
+#: any request on the socket could point at a program of its own. Read at each start, so a test can
+#: put a fake in its place.
+SSH = "/usr/bin/ssh"
 
 SSH_OPTIONS = ["-N", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
                "-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none"]
@@ -422,9 +426,9 @@ class TunnelSupervisor:
         while not tunnel.stopping:
             if tunnel.state != "connecting":
                 await self._set(tunnel, "connecting", tunnel.error)
-            ssh = shutil.which("ssh", path=environment.get("PATH"))
-            if ssh is None:
-                await self._set(tunnel, "failed", "ssh isn’t on the login shell’s PATH.")
+            ssh = SSH
+            if not os.access(ssh, os.X_OK):
+                await self._set(tunnel, "failed", f"ssh isn’t at {ssh}.")
                 return
             errors = self._log_file(tunnel.alias)
             try:
