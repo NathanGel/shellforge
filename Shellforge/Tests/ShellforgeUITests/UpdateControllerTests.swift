@@ -173,6 +173,27 @@ private final class FakeSource: ReleaseSource, @unchecked Sendable {
         #expect(FileManager.default.fileExists(atPath: locked.path), "the cleanup really did stop partway")
     }
 
+    /// `Updates/` holds the replaced app, thousands of files: deleting it at launch must not hold up
+    /// the main thread, and the result is still taken before it goes.
+    @Test func theLeftoversAreDeletedOffTheMainThread() async throws {
+        let prompter = ScriptedPrompter([Self.ok]), log = Log()
+        try FileManager.default.createDirectory(at: updates, withIntermediateDirectories: true)
+        try Data("3\n".utf8).write(to: updates.appendingPathComponent("result"))
+        let onMain = Locked<[Bool]>([])
+        let updater = UpdateController(
+            prompter: prompter, currentVersion: "0.2.0", bundleURL: URL(fileURLWithPath: "/Applications/Shellforge.app"), updatesDirectory: updates,
+            makeSource: { throw UpdateError.devBuild }, checkReplaceable: {}, stage: { _, _ in URL(fileURLWithPath: "/") },
+            install: { log.installed.append($0) }, terminate: {}, showProgress: { _ in {} },
+            clearUpdates: { url in
+                onMain.withLock { $0.append(Thread.isMainThread) }
+                UpdateInstaller.removeLeftovers(in: url)
+            })
+        await updater.finishPreviousUpdate()
+        #expect(onMain.withLock { $0 } == [false])
+        #expect(prompter.asked.count == 1, "the failure is still reported")
+        #expect(!FileManager.default.fileExists(atPath: updates.path))
+    }
+
     @Test func aSuccessfulOrAbsentInstallSaysNothing() async throws {
         let prompter = ScriptedPrompter([]), log = Log()
         await controller(prompter, log: log).finishPreviousUpdate()

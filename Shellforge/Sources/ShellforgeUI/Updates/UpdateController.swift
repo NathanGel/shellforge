@@ -20,6 +20,8 @@ public final class UpdateController {
     private let install: (URL) throws -> Void
     private let terminate: () -> Void
     private let showProgress: (String) -> () -> Void
+    /// Deletes `Updates/` — the replaced app, thousands of files — off the main thread.
+    private let clearUpdates: @Sendable (URL) -> Void
 
     /// True from the menu choice until its last alert closes; the menu item is disabled meanwhile.
     /// Once the install helper is armed it stays true: if the quit is cancelled, that helper still
@@ -32,12 +34,14 @@ public final class UpdateController {
          stage: @escaping @Sendable (URL, ReleaseVersion) throws -> URL,
          install: @escaping (URL) throws -> Void,
          terminate: @escaping () -> Void,
-         showProgress: @escaping (String) -> () -> Void) {
+         showProgress: @escaping (String) -> () -> Void,
+         clearUpdates: @escaping @Sendable (URL) -> Void = UpdateInstaller.removeLeftovers(in:)) {
         self.prompter = prompter; self.currentVersion = currentVersion; self.channel = channel
         self.bundleURL = bundleURL
         self.updatesDirectory = updatesDirectory; self.makeSource = makeSource; self.checkReplaceable = checkReplaceable
         self.stage = stage
         self.install = install; self.terminate = terminate; self.showProgress = showProgress
+        self.clearUpdates = clearUpdates
     }
 
     public func checkForUpdates() async {
@@ -98,10 +102,12 @@ public final class UpdateController {
 
     /// On launch: say why the last update didn't install, if it didn't, then clear `Updates/` —
     /// the replaced app, the helper and its result are only needed until the next version runs.
-    /// The result is taken before the alert is up, so the alert cannot come twice.
+    /// The result is taken before the alert is up, so the alert cannot come twice. The folder is
+    /// deleted off the main thread: at launch, a whole app bundle's files would hold up the windows.
     public func finishPreviousUpdate() async {
         let status = UpdateInstaller.takePreviousResult(in: updatesDirectory)
-        UpdateInstaller.removeLeftovers(in: updatesDirectory)
+        let clearUpdates = self.clearUpdates, updatesDirectory = self.updatesDirectory
+        await BackgroundWork.run(on: .global(qos: .utility)) { clearUpdates(updatesDirectory) }
         if let status, status != 0 {
             ErrorLogging.record("updates", "The last update didn’t install: the helper exited with status \(status)")
             _ = await prompter.ask(AlertPrompt(message: Self.message(for: UpdateError.installAborted(status))))
