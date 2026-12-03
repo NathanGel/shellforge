@@ -10,6 +10,14 @@ import Testing
         #expect(CoreWLANWiFi.parsePreferred(output) == ["Ooststraat 106", "Laurens D’Hondt - iPhone", " café  ", "FFXGK79V0F0X (2)"])
     }
 
+    /// networksetup's password is an argument any account's `ps` shows: a network macOS already
+    /// keeps the password of is tried without it first.
+    @Test func networksetupGetsThePasswordOnlyWhenItMust() {
+        #expect(CoreWLANWiFi.networksetupAttempts(network: "Example Hotspot", password: "placeholder", known: true) == [nil, "placeholder"])
+        #expect(CoreWLANWiFi.networksetupAttempts(network: "Example Hotspot", password: "placeholder", known: false) == ["placeholder"])
+        #expect(CoreWLANWiFi.networksetupAttempts(network: "Example Hotspot", password: nil, known: true) == [nil])
+    }
+
     @Test func anErrorOrNoNetworksParsesToNone() {
         #expect(CoreWLANWiFi.parsePreferred("en9 is not a Wi-Fi interface.\n").isEmpty)
         #expect(CoreWLANWiFi.parsePreferred("Preferred networks on en0:\n").isEmpty)

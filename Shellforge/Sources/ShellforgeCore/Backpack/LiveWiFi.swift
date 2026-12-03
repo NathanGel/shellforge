@@ -60,15 +60,29 @@ public struct CoreWLANWiFi: WiFiControl {
 
     /// CoreWLAN first, then `networksetup`, which the spike saw join an iPhone hotspot when given
     /// its password. Either way, joined means the interface reports the network within `joinWait`.
-    /// `networksetup` takes the password as an argument, visible to this user's `ps` for the moment
-    /// it runs; it is only reached when CoreWLAN fails.
+    /// `networksetup` takes the password only as an argument, which any account's `ps` shows while it
+    /// runs, and has no way to read it from stdin; it is only reached when CoreWLAN fails, which it
+    /// does for a locked iPhone's hotspot, hidden from scans. A network the Mac already knows is
+    /// joined without the password first, with the one macOS keeps.
     public func join(_ network: String, password: String?) -> Bool {
         guard let interface else { return false }
         if let target = scan(network).first,
            BackpackLog.attempt("Joining \(network) through CoreWLAN", level: .info, { try interface.associate(to: target, password: password) }) != nil,
            waitUntilJoined(network) { return true }
-        guard let name = interface.interfaceName,
-              let output = BackpackLog.attempt("Joining \(network) through networksetup", {
+        guard let name = interface.interfaceName else { return false }
+        return Self.networksetupAttempts(network: network, password: password, known: knownNetworks().contains(network))
+            .contains { joinWithNetworksetup(interface: name, network: network, password: $0) }
+    }
+
+    /// The passwords `networksetup` is tried with, in order: none first for a network macOS already
+    /// keeps the password of, so the password reaches an argument list only when that fails.
+    static func networksetupAttempts(network: String, password: String?, known: Bool) -> [String?] {
+        guard let password else { return [nil] }
+        return known ? [nil, password] : [password]
+    }
+
+    private func joinWithNetworksetup(interface name: String, network: String, password: String?) -> Bool {
+        guard let output = BackpackLog.attempt("Joining \(network) through networksetup", {
                   try BackpackProcess.run(URL(fileURLWithPath: "/usr/sbin/networksetup"),
                                         ["-setairportnetwork", name, network] + (password.map { [$0] } ?? []), timeout: 30)
               }),
