@@ -45,8 +45,13 @@ ditto "$DERIVED/Build/Products/Deployment/iTerm2.app" "$APP"
 find "$APP/Contents/Resources/daemon" -name __pycache__ -type d -prune -exec rm -rf {} +
 PLIST="$APP/Contents/Info.plist"
 if [[ -n "${SHELLFORGE_VERSION:-}" ]]; then
+    # Digits and dots only: PlistBuddy parses its command line itself, so anything else could
+    # change what it does.
+    BUILD_NUMBER="${SHELLFORGE_BUILD:-1}"
+    [[ "$SHELLFORGE_VERSION" =~ '^[0-9]+\.[0-9]+\.[0-9]+$' ]] || die "SHELLFORGE_VERSION is not major.minor.patch: $SHELLFORGE_VERSION"
+    [[ "$BUILD_NUMBER" =~ '^[0-9]+$' ]] || die "SHELLFORGE_BUILD is not a number: $BUILD_NUMBER"
     /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $SHELLFORGE_VERSION" "$PLIST"
-    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${SHELLFORGE_BUILD:-1}" "$PLIST"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$PLIST"
 fi
 # Stamped here, not left to plists/iTerm2.plist: that file is a local, gitignored copy of
 # dev-iTerm2.plist, and an old copy lacks the feed — a release without it could never update.
@@ -57,15 +62,8 @@ if [[ "${SHELLFORGE_RELEASE:-}" != 1 ]]; then
     /usr/libexec/PlistBuddy -c 'Add :ShellforgeDevBuild bool true' "$PLIST"
 fi
 
-# iTerm2's entitlements, less the two that name Apple's iTerm2 team, which no other certificate has.
-ENTITLEMENTS="$OUT/Shellforge.entitlements"
-cp "$ROOT/iTerm2.entitlements" "$ENTITLEMENTS"
-/usr/libexec/PlistBuddy -c 'Delete :com.apple.security.application-groups' "$ENTITLEMENTS" 2>/dev/null || true
-/usr/libexec/PlistBuddy -c 'Delete :keychain-access-groups' "$ENTITLEMENTS" 2>/dev/null || true
-# The nested code first, then the app itself with its entitlements.
-codesign --force --deep --sign "$SIGN_IDENTITY" "$APP" 2>/dev/null
-codesign --force --sign "$SIGN_IDENTITY" --entitlements "$ENTITLEMENTS" "$APP"
-codesign --verify --deep --strict "$APP" || die "the signed app does not verify"
+# With the hardened runtime and iTerm2's entitlements: see sign-app.sh.
+"$ROOT/Shellforge/scripts/sign-app.sh" "$APP" "$SIGN_IDENTITY"
 
 [[ -d "$APP/Contents/Resources/daemon/shellforged" ]] || die "the bundle has no helper"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST")" == io.github.nathangel.shellforge ]] || die "wrong bundle id"
