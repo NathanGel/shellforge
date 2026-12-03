@@ -53,10 +53,31 @@ public enum OpenIn {
     static func open(_ item: Item) {
         let url = URL(fileURLWithPath: item.folder, isDirectory: item.isDirectory)
         switch item.app {
-        case .finder: NSWorkspace.shared.open(url)
+        case .finder: showInFinder(item.folder)
         case .vsCode:
             guard let app = vsCode else { return }
             NSWorkspace.shared.open([url], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
+        }
+    }
+}
+
+extension OpenIn {
+    /// How Finder shows `path`: a plain folder opened, anything else (a file, or a package such as
+    /// `Tool.app`) selected in its folder. Never `NSWorkspace.open`, which launches a package: a
+    /// cloned repository's `Tool.app` carries no quarantine, so nothing would stop it running.
+    enum FinderShow: Equatable { case folder, selected }
+
+    static func finderShow(at path: String) -> FinderShow {
+        var isDirectory: ObjCBool = false
+        let isFolder = FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
+        return isFolder && !NSWorkspace.shared.isFilePackage(atPath: path) ? .folder : .selected
+    }
+
+    @MainActor
+    static func showInFinder(_ path: String) {
+        switch finderShow(at: path) {
+        case .folder: NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path)
+        case .selected: NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
         }
     }
 }

@@ -107,6 +107,15 @@ final class ShellforgeHostTest: XCTestCase {
         }
     }
 
+    /// A folder's path is only a path: iTerm2 evaluates a tab's custom folder as an interpolated
+    /// string that may call functions, so a folder named `\(…)` must not be run.
+    func testAFolderPathIsNeverEvaluated() {
+        for directory in [#"/tmp/x\(iterm2.run_coprocess(commandLine: "true"))"#, #"/tmp/a\b"#, "/tmp/$$HOME$$", "/tmp/plain"] {
+            let profile = iTermShellforgeSidebar.taskTabProfile(base: [:], directory: directory)
+            XCTAssertEqual(titleITerm2Shows(profile[KEY_WORKING_DIRECTORY] as? String ?? ""), directory, directory)
+        }
+    }
+
     /// A task's title and prompt reach iTerm2 only as the tab's initial text and a variable, which
     /// it never scans for `$$…$$`: the profile's name, command and folder, which it does, hold
     /// neither, so a task named or prompted with `$$x$$` asks for no parameter.

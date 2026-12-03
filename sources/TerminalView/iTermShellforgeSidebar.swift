@@ -247,7 +247,9 @@ final class iTermShellforgeSidebar: NSObject {
         }
         profile[KEY_CUSTOM_COMMAND] = "No"  // Localization unneeded
         profile[KEY_CUSTOM_DIRECTORY] = kProfilePreferenceInitialDirectoryCustomValue
-        profile[KEY_WORKING_DIRECTORY] = directory
+        // iTerm2 reads a custom folder as an interpolated string, able to call functions: a folder
+        // named `\(…)` would run what it names. Escaped, it is only a path.
+        profile[KEY_WORKING_DIRECTORY] = literalName(directory)
         return profile
     }
 
@@ -287,10 +289,10 @@ final class iTermShellforgeSidebar: NSObject {
         }.joined(separator: " ").replacingOccurrences(of: "\\", with: "\\\\")
     }
 
-    /// `name` as a profile's name that shows as it is: iTerm2 reads `$$NAME$$` in it as a parameter
-    /// to ask for, and `$$$$` as `$$`; and the name becomes the tab's title format, an interpolated
-    /// string, where `\(…)` is a variable and `\\` a backslash. A file, host or terminal name can
-    /// hold either.
+    /// `name` as a profile's name, or a path as its custom folder, that iTerm2 takes as it is: it
+    /// reads `$$NAME$$` in either as a parameter to ask for, and `$$$$` as `$$`; and it evaluates
+    /// both as interpolated strings, where `\(…)` is an expression and `\\` a backslash. A file,
+    /// host, terminal or folder name can hold either.
     nonisolated static func literalName(_ name: String) -> String {
         name.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "$$", with: "$$$$")
     }

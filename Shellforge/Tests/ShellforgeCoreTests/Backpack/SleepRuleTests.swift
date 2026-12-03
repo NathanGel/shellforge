@@ -29,6 +29,9 @@ import Testing
         #expect(visudo.lowerBound < install.lowerBound)
         #expect(command.contains("/etc/sudoers.d/shellforge"))
         #expect(command.contains("/bin/rm -f \"$t\""))
+        // Made where only root writes, never in the person's own temporary folder, and with a dot
+        // in its name, which sudo never reads as a rule.
+        #expect(command.hasPrefix("t=$(/usr/bin/mktemp /etc/sudoers.d/.shellforge.XXXXXX) && "))
         #expect(SleepRule.removeCommand == "/bin/rm -f /etc/sudoers.d/shellforge")
     }
 

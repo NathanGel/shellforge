@@ -17,6 +17,13 @@ it and refuses to release a version that has none.
   while it spins, and it stops whenever it can’t be seen: behind another panel, with the sidebar
   hidden, or in a covered, minimised or hidden window. The Working filter chip’s mark no longer
   spins at all, so a Mac with no agent working can let its display idle.
+- **Safer with repositories you didn’t write.** A folder whose name looks like an iTerm2
+  expression, such as one with `\(…)` in it, could run that expression when Shellforge opened a tab
+  in it; it’s now only a name. Open in Finder shows a `.app` folder in Finder instead of launching
+  it. A model name with a backslash, from a repository’s agent config, is refused rather than typed,
+  since fish reads a backslash as an escape inside quotes. And turning on lid-closed sleep for
+  backpack mode prepares its rule where only an administrator can write, so nothing else can swap
+  it before it’s installed.
 - **iTerm2 brought up to date** with its latest development version (502 changes), including its
   security fixes for terminal reports and title reports a program could fill with commands,
   oversized Kitty, sixel and inline images, and malformed messages on the scripting API socket;

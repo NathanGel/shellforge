@@ -183,6 +183,16 @@ import Testing
         #expect(AgentCommand.UnsafeWord(field: "model", reason: .control).localizedDescription.hasPrefix("The model holds a control character"))
     }
 
+    /// A built-in agent's line is typed with no `shellforge-run` in front, into a login shell that
+    /// can be fish, where `\'` ends a single quote: a model from a repository's config that holds a
+    /// backslash is refused, not typed.
+    @Test func aBackslashInABuiltInsModelIsRefused() {
+        #expect(throws: AgentCommand.UnsafeWord(field: "model", reason: .backslash)) {
+            try AgentLaunch.make(agent: AgentPresets.claude, model: #"x\'; touch /tmp/pwn #"#, reasoning: nil, prompt: nil,
+                                 worktreePath: wt, launcher: launcher, secrets: MemorySecretStore(), runner: runner)
+        }
+    }
+
     @Test func aBackslashInAWrappedWordIsRefused() {
         #expect(throws: AgentCommand.UnsafeWord(field: "arguments", reason: .backslash)) { try make(gemini([["--x", "a\\"]])) }
         #expect(throws: AgentCommand.UnsafeWord(field: "command", reason: .backslash)) { try make(gemini(command: "C:\\gemini")) }

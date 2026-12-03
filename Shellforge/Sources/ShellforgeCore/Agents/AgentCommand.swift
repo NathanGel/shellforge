@@ -81,7 +81,9 @@ public enum AgentCommand {
     }
 
     static func plan(agent: AgentDefinition, model: String, reasoning: String?, prompt: String?, prefix: String?) throws -> Plan {
-        let backslash = prefix != nil
+        // Every line goes to the account's login shell, which can be fish: a backslash in any word
+        // can end its quote there, whether or not the line goes behind `shellforge-run`.
+        let backslash = true
         try refuseUnsafe(agent.command, field: "command", backslash: backslash)
         for word in agent.arguments.joined() { try refuseUnsafe(word, field: "arguments", backslash: backslash) }
         // From catalogues the app does not write: typed, so ASCII only.

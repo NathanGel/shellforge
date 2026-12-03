@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import ShellforgeCore
@@ -35,5 +36,19 @@ import Testing
         #expect(OpenIn.vsCodeItem(file: "/demo/src/app.ts", vsCodeInstalled: true)
             == OpenIn.Item(title: "Open in VS Code", app: .vsCode, folder: "/demo/src/app.ts", isDirectory: false))
         #expect(OpenIn.vsCodeItem(file: "/demo/src/app.ts", vsCodeInstalled: false) == nil)
+    }
+
+    /// Open in Finder never opens a package, which would launch it: a cloned repository's
+    /// `Tool.app` folder is selected in Finder, as a file is, while a plain folder is opened.
+    @Test func openInFinderNeverLaunchesAnApp() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("open-in-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let app = root.appendingPathComponent("Tool.app/Contents/MacOS")
+        try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
+        let file = root.appendingPathComponent("notes.md")
+        try Data().write(to: file)
+        #expect(OpenIn.finderShow(at: root.path) == .folder)
+        #expect(OpenIn.finderShow(at: root.appendingPathComponent("Tool.app").path) == .selected)
+        #expect(OpenIn.finderShow(at: file.path) == .selected)
     }
 }
