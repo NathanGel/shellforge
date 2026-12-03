@@ -37,7 +37,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from . import protocol, traffic
+from . import log_cap, protocol, traffic
 
 log = logging.getLogger(__name__)
 
@@ -70,6 +70,11 @@ def needs_input(line: str) -> bool:
     return "Permission denied" in line and "(publickey)" not in line
 
 POLL = 0.05
+
+# An ssh's stderr log is cut to its last TUNNEL_LOG_KEEP bytes once over this (`trim_logs`): only
+# its last line is ever read (LAST_LINE_BYTES).
+TUNNEL_LOG_CAP = 1 << 20
+TUNNEL_LOG_KEEP = 64 << 10
 
 
 async def wait_for_exit(pid: int, every: float = 1.0) -> None:
@@ -229,6 +234,7 @@ class TunnelSupervisor:
         # ssh's stderr files: beside the ledger, or -- with none, as in tests -- a temporary folder
         # made at the first start.
         self._logs: Path | None = ledger.parent / "tunnel-logs" if ledger else None
+        self._logs_checked = float("-inf")
 
     def list(self) -> list[dict[str, Any]]:
         return [t.to_json() for t in self._tunnels.values()]
@@ -434,7 +440,9 @@ class TunnelSupervisor:
                 return
             errors = self._log_file(tunnel.alias)
             try:
-                with open(errors, "wb") as stderr:
+                # Emptied for each run, and opened to append: `trim_logs` can cut it in place while ssh
+                # keeps writing.
+                with os.fdopen(os.open(errors, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND, 0o666), "wb") as stderr:
                     # `--` ends ssh's options: the alias is its destination whatever it starts
                     # with. Nothing follows it, so no command after it is read as an option either.
                     popen = subprocess.Popen([ssh, *SSH_OPTIONS, "--", tunnel.alias], env=environment, stdin=subprocess.DEVNULL,
@@ -484,7 +492,23 @@ class TunnelSupervisor:
         except OSError:
             # Something else holds the name beside the ledger: errors still need a home.
             self._logs = Path(tempfile.mkdtemp(prefix="shellforge-tunnels-"))
-        return self._logs / f"{hashlib.sha256(alias.encode()).hexdigest()[:16]}.log"
+        return self._logs / self._log_name(alias)
+
+    def trim_logs(self) -> None:
+        """Cuts the stderr log of each ssh this daemon started to its last lines once it is over
+        TUNNEL_LOG_CAP: a run that stays up for weeks keeps appending to it. Looked at no more than
+        every log_cap.CHECK_SECONDS. An adopted ssh's log is left alone: a daemon from before logs were
+        opened to append may have started it, and a cut would leave a hole where its next line goes."""
+        if (now := time.monotonic()) - self._logs_checked < log_cap.CHECK_SECONDS or self._logs is None:
+            return
+        self._logs_checked = now
+        for tunnel in self._tunnels.values():
+            if tunnel.child is not None and tunnel.child.popen is not None:
+                log_cap.trim_path(self._logs / self._log_name(tunnel.alias), TUNNEL_LOG_CAP, TUNNEL_LOG_KEEP)
+
+    @staticmethod
+    def _log_name(alias: str) -> str:
+        return f"{hashlib.sha256(alias.encode()).hexdigest()[:16]}.log"
 
     @staticmethod
     def _last_line(path: Path) -> str | None:

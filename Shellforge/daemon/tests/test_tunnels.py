@@ -538,3 +538,20 @@ async def test_an_alias_is_never_read_as_an_option(ssh_env):
     args = open(str(ssh_env.log) + ".args").read().rstrip("\n")
     assert args.endswith(" -- -oProxyCommand=touch pwned")
     await tunnels.stop_all()
+
+
+async def test_a_long_runs_ssh_log_is_cut_to_its_last_lines(ssh_env):
+    """A tunnel up for weeks kept appending ssh's stderr to its log: past its cap the log keeps only
+    its end, which is all `_last_line` reads."""
+    from shellforged.tunnels import TUNNEL_LOG_CAP, TUNNEL_LOG_KEEP
+    events = Events()
+    tunnels = fast(events)
+    await tunnels.start("db", ssh_env())
+    await wait_until(lambda: "up" in events.states("db"))
+    errors = tunnels._log_file("db")
+    with errors.open("ab") as stream:
+        stream.write(b"channel 3: open failed: connect failed\n" * (TUNNEL_LOG_CAP // 30))
+    tunnels.trim_logs()
+    assert errors.stat().st_size <= TUNNEL_LOG_KEEP
+    assert tunnels._last_line(errors) == "channel 3: open failed: connect failed"
+    await tunnels.stop_all()

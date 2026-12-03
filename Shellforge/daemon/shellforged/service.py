@@ -136,6 +136,8 @@ class Service:
         # Whether the Codex caches may hold anything to prune: a tick with no Codex tab skips the
         # rollout read once a read has pruned them to nothing.
         self._codex_cached = True
+        # The same for the Claude transcripts' cache: the last tab's conversation must not stay in it.
+        self._claude_cached = True
         self.subagent_transcripts = SubagentTranscripts()
         self.claude_tallies = ClaudeTranscriptTallies()
         # The Codex thread each tab ran at the last tick, by session: a tab that moves to a thread with
@@ -214,6 +216,8 @@ class Service:
                 await self.tick()
             except Exception:  # noqa: BLE001
                 log.exception("tick failed")
+            with _logged("capping the tunnels' logs"):
+                self.tunnels.trim_logs()
             self._sleeping_for = self.poll_interval()
             # A hook, or another tick that finds an agent at work, while this one sleeps the idle 10 s
             # ends that sleep (`_poll_sooner_if_due`).
@@ -624,9 +628,8 @@ class Service:
         grows to hundreds of megabytes and its first read starts at 0, so it is read on a worker thread, which keeps
         what it read for the next tick even when this one stops waiting."""
         transcripts = {s.session_id: s.transcript for s in self.registry.all() if s.transcript}
-        if not transcripts:
-            # Nothing to read. The cache is pruned by the next read that has transcripts, on the
-            # worker thread: pruning here could race a read an earlier tick left running.
+        if not transcripts and not self._claude_cached:
+            # Nothing to read, and a read has already pruned the cache to nothing.
             return []
         tallies = self.claude_tallies
 
@@ -641,7 +644,11 @@ class Service:
             return found
 
         none: dict[str, TokenTally | None] = {}
+        # With no transcript left this only prunes, on the worker thread like every read: pruning on
+        # the loop could race a read an earlier tick left running.
         found = await self._off_loop(CLAUDE_READ, read, none)
+        if found is not none:  # the read ran, and pruned the cache to these conversations
+            self._claude_cached = bool(transcripts)
         changed: list[str] = []
         for session_id, transcript in transcripts.items():
             # The tab may have moved on while the read ran (/clear, /resume), its tokens already reset:

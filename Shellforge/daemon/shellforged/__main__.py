@@ -14,6 +14,7 @@ from typing import Any
 
 from . import __version__, protocol
 from .rpc_server import AlreadyRunning
+from .log_cap import CappedStreamHandler
 from .log_repeats import RepeatFilter
 
 #: Exit status for "another daemon already owns the socket". Kept distinct from the
@@ -228,7 +229,8 @@ def main(argv: list[str] | None = None) -> int:
     if ns.command == "run":
         # A failure on every 2 s tick is one line every five minutes, not thousands a day. On the
         # helper's own handler only: basicConfig installs it only when nothing else has one.
-        handler = logging.StreamHandler()
+        # Capped: the app opens shellforged.log once per launch, and a helper up for weeks would fill it.
+        handler = CappedStreamHandler()
         handler.addFilter(RepeatFilter())
         logging.basicConfig(level=ns.log_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s", handlers=[handler])
         try:
