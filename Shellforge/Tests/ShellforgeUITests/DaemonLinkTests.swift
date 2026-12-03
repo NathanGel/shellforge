@@ -91,6 +91,20 @@ import os
         #expect(link.status == .helperFailing("exited with status 1"))
     }
 
+    /// A helper that stopped leaves nothing to connect to: the connection stops retrying until the
+    /// supervisor says one listens again, and then starts afresh.
+    @Test func aFailedHelperStopsTheConnectionUntilOneListensAgain() async throws {
+        let server = server()
+        let link = DaemonLink(socketPath: server.path, daemonDir: nil, findPython: { nil }, reports: { [] })
+        defer { link.shutdown(); server.stop() }
+        link.supervisorChanged(.listening(pid: 1))
+        #expect(await eventually { link.status == .connected })
+        link.supervisorChanged(.failed(attempt: 1, message: "exited with status 1"))
+        #expect(!link.isConnecting)
+        link.supervisorChanged(.listening(pid: 2))
+        #expect(link.isConnecting)
+    }
+
     @Test func aListeningDaemonIsConnectedAndItsSnapshotFillsTheStore() async throws {
         let server = server(sessions: [Self.session])
         let link = DaemonLink(socketPath: server.path, daemonDir: nil, findPython: { nil }, reports: { [] })

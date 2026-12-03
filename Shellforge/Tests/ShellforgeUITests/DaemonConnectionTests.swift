@@ -171,7 +171,46 @@ with c:
     private func retries(steadyAfter: Duration, unreadableConnections: Int = .max,
                          until done: (_ states: [HelperStatus]) -> Bool = { _ in false })
         async throws -> (attempts: [Int], states: [HelperStatus]) {
-        let server = try await PythonSocketServer.start(script: """
+        let server = try await unreadableServer(unreadableConnections)
+        defer { server.stop() }
+        var states: [HelperStatus] = []
+        let attempts = Attempts()
+        let connection = DaemonConnection(socketPath: server.path, onClient: { _ in },
+                                          onStatus: { if states.last != $0 { states.append($0) } }, onEvent: { _ in },
+                                          backoff: { attempts.record($0); return 0.01 }, steadyAfter: steadyAfter)
+        connection.start()
+        defer { connection.stop() }
+        await eventually { attempts.all.count >= 3 || done(states) }
+        return (attempts.all, states)
+    }
+
+    /// A helper this app cannot speak to stays so: after a few connections in a row end as a
+    /// mismatch the loop stops, rather than reconnecting every ten seconds for good, and the status
+    /// stays said. `start()`, as for a helper the supervisor reports anew, begins again.
+    @Test func aHelperThatKeepsEndingAsAMismatchIsGivenUpOnUntilStartedAgain() async throws {
+        let server = try await unreadableServer(.max)
+        defer { server.stop() }
+        var states: [HelperStatus] = []
+        let attempts = Attempts()
+        let connection = DaemonConnection(socketPath: server.path, onClient: { _ in },
+                                          onStatus: { if states.last != $0 { states.append($0) } }, onEvent: { _ in },
+                                          backoff: { attempts.record($0); return 0.01 }, steadyAfter: .seconds(5),
+                                          mismatchesBeforeGivingUp: 3)
+        defer { connection.stop() }
+        connection.start()
+        #expect(await eventually { !connection.isRunning })
+        #expect(attempts.all == [0, 1], "two waits between three connections, then none")
+        #expect(states.last == .helperMismatch)
+        connection.start()
+        #expect(connection.isRunning)
+        #expect(await eventually { !connection.isRunning })
+        #expect(attempts.all == [0, 1, 0, 1], "started again, it tries afresh")
+    }
+
+    /// The fake helper of `retries`: it answers each connection's snapshot, then on the first
+    /// `unreadableConnections` of them sends a `session.changed` this app cannot read.
+    private func unreadableServer(_ unreadableConnections: Int) async throws -> PythonSocketServer {
+        try await PythonSocketServer.start(script: """
 import json,socket,sys
 s=socket.socket(socket.AF_UNIX)
 s.bind(sys.argv[1]);s.listen()
@@ -189,16 +228,6 @@ while True:
    if count<=unreadable: c.sendall((json.dumps({'event':'session.changed','payload':{'sessionId':'s1'}})+'\\n').encode())
   f.close()
 """, arguments: [String(min(unreadableConnections, Int(Int32.max)))])
-        defer { server.stop() }
-        var states: [HelperStatus] = []
-        let attempts = Attempts()
-        let connection = DaemonConnection(socketPath: server.path, onClient: { _ in },
-                                          onStatus: { if states.last != $0 { states.append($0) } }, onEvent: { _ in },
-                                          backoff: { attempts.record($0); return 0.01 }, steadyAfter: steadyAfter)
-        connection.start()
-        defer { connection.stop() }
-        await eventually { attempts.all.count >= 3 || done(states) }
-        return (attempts.all, states)
     }
 
     /// A helper that stays down is retried every few seconds; the error log hears of the first

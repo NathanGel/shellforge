@@ -26,15 +26,22 @@ final class DaemonConnection {
     private var client: DaemonClient?
     /// Whether a connection's peer may be handed a secret (`DaemonClient.trustsPeer`).
     private let trustsPeer: @Sendable (pid_t) -> Bool
+    /// How many connections in a row may end as a mismatch before the loop stops retrying: a helper
+    /// this app cannot speak to stays so, and only another helper on the socket (`start()` again,
+    /// when the supervisor reports one) changes that. A few, so one that sent something unreadable
+    /// once and then holds is still met again.
+    private let mismatchesBeforeGivingUp: Int
 
     init(socketPath: String, onClient: @escaping @MainActor (DaemonClient?) -> Void,
          onStatus: @escaping @MainActor (HelperStatus) -> Void, onEvent: @escaping @MainActor (DaemonEvent) -> Void,
          backoff: @escaping @Sendable (_ attempt: Int) -> TimeInterval = { Backoff.delay(attempt: $0) },
          steadyAfter: Duration = .seconds(5), refusalGrace: Duration = .zero,
          now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
-         trustsPeer: @escaping @Sendable (pid_t) -> Bool = HelperTrust.isLaunchedHelper) {
+         trustsPeer: @escaping @Sendable (pid_t) -> Bool = HelperTrust.isLaunchedHelper,
+         mismatchesBeforeGivingUp: Int = 5) {
         self.socketPath = socketPath
         self.trustsPeer = trustsPeer
+        self.mismatchesBeforeGivingUp = mismatchesBeforeGivingUp
         self.onClient = onClient
         self.onStatus = onStatus
         self.onEvent = onEvent
@@ -48,11 +55,20 @@ final class DaemonConnection {
     static let adoptedRefusalGrace: Duration = .seconds(10)
 
     /// The retry loop holds this connection for as long as it runs, so releasing the connection
-    /// does not end it: `stop()` does.
+    /// does not end it: `stop()` does, or a helper that keeps ending as a mismatch, after which
+    /// `start()` begins again.
     func start() {
         guard lifetime == nil else { return }
-        lifetime = Task { await self.run() }
+        lifetime = Task {
+            await self.run()
+            // Given up on, not stopped: the next `start()` begins again. A stopped loop's `lifetime`
+            // is already nil, or another loop's that `start()` has begun since.
+            if !Task.isCancelled { self.lifetime = nil }
+        }
     }
+
+    /// Whether the retry loop is running; false once stopped or given up on.
+    var isRunning: Bool { lifetime != nil }
 
     /// Ends the retry loop and the client it has. Every owner calls it; nothing else will.
     func stop() {
@@ -69,6 +85,8 @@ final class DaemonConnection {
         // connection the same way, moments after its snapshot said "Connected", so what that one
         // says waits until it has held.
         var mismatched = false
+        // How many connections in a row have ended as a mismatch without holding first.
+        var mismatches = 0
         // Whether the next failure to connect goes in the error log: the first ever, and the first
         // after a connection that held. The retries after it, every few seconds while the helper
         // is down, would write thousands of lines a day about one problem.
@@ -123,7 +141,8 @@ final class DaemonConnection {
                 if !Task.isCancelled {
                     // A helper we cannot fully understand — a stale protocol version, or a snapshot
                     // with a shape this app's `Decodable`s reject — is not the same as one that is
-                    // merely unreachable; retrying at it forever would never fix either.
+                    // merely unreachable; retrying at it forever would never fix either, so a few
+                    // in a row end the loop (`mismatchesBeforeGivingUp`).
                     if let error = error as? DaemonError, error.isMismatch {
                         let refusal = error.code == .unknownMethod || error.code == .unauthorized
                         ended(refusal && now() - began < refusalGrace ? .helperUnreachable : .helperMismatch)
@@ -138,9 +157,17 @@ final class DaemonConnection {
             // A connection that held is a helper that works, and its end starts the backoff over.
             // One that ended moments after its snapshot will end so again: each retry waits longer,
             // rather than reconnecting to it once a second.
-            if let attached, ContinuousClock.now - attached >= steadyAfter {
+            let held = attached.map { ContinuousClock.now - $0 >= steadyAfter } ?? false
+            if held {
                 attempt = 0
                 recordsConnectFailure = true
+            }
+            // A helper this app cannot speak to stays so: after a few in a row, the status stays
+            // "another version" and nothing more is tried until `start()` is called again.
+            mismatches = mismatched && !held ? mismatches + 1 : 0
+            if mismatches >= mismatchesBeforeGivingUp {
+                ErrorLogging.record("daemon", "Stopped reconnecting to a helper this app can’t speak to, after \(mismatches) tries")
+                break
             }
             do { try await Task.sleep(for: .seconds(backoff(attempt))) }
             catch { break }

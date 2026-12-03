@@ -215,6 +215,9 @@ public final class DaemonLink: ObservableObject {
         }
     }
 
+    /// Whether the connection's retry loop is running: a test reads it.
+    var isConnecting: Bool { connection?.isRunning == true }
+
     func supervisorChanged(_ state: DaemonSupervisor.State) {
         switch state {
         case .listening, .adopted:
@@ -227,8 +230,12 @@ public final class DaemonLink: ObservableObject {
                     trustsPeer: trustsHelper)
             }
             connection?.start()
-        // One failure is a restart in progress; from the second on the helper is stuck.
-        case .failed(let attempt, let message): if attempt >= 2 { status = .helperFailing(message) }
+        // One failure is a restart in progress; from the second on the helper is stuck. Either way
+        // there is no helper to connect to until the supervisor says one listens again, which
+        // starts the connection afresh.
+        case .failed(let attempt, let message):
+            connection?.stop()
+            if attempt >= 2 { status = .helperFailing(message) }
         case .starting, .running, .stopped: break
         }
     }
