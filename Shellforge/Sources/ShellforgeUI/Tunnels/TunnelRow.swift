@@ -220,3 +220,14 @@ private struct DetailHelp: ViewModifier {
         if let row, let detail = TunnelRowView.detail(row, now: Date()) { content.help(detail) } else { content }
     }
 }
+
+/// A tunnel's row on screen, which shows its traffic: the helper counts it only while one is
+/// (`SidebarModel.watchTraffic`). Not `active`, the row has no tunnel and registers nothing.
+struct TrafficWatching: ViewModifier {
+    let model: SidebarModel
+    var active = true
+
+    func body(content: Content) -> some View {
+        if active { content.modifier(PanelViewing(register: { [model] in model.watchTraffic() })) } else { content }
+    }
+}

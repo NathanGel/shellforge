@@ -144,6 +144,7 @@ struct SSHPanel: View {
         let projectId: UUID? = if case .project(let id) = section.kind { id } else { nil }
         let tunnel = entry.isTunnel ? projectId.flatMap { id in model.tunnelRows(of: id).first { $0.alias == entry.alias } } : nil
         return SSHHostRow(entry: entry, tunnel: tunnel, projectId: projectId, model: model)
+            .modifier(TrafficWatching(model: model, active: tunnel != nil))
             .background(ViewMark(name: Self.rowMark(section: section.id, alias: entry.alias)))
     }
 

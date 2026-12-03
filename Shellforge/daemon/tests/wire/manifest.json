@@ -87,6 +87,9 @@
       "tunnels.stop": [
         "reply.tunnels.stop.json"
       ],
+      "tunnels.watchTraffic": [
+        "reply.tunnels.watchTraffic.json"
+      ],
       "usage.get": [
         "reply.usage.get.json"
       ],
@@ -127,6 +130,7 @@
     "tunnels.list",
     "tunnels.start",
     "tunnels.stop",
+    "tunnels.watchTraffic",
     "usage.get",
     "window.activate",
     "window.close",

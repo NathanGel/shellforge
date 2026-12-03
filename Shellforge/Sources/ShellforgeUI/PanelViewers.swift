@@ -43,7 +43,7 @@ final class PanelViewers {
 
 /// One window's showing of a panel. Released once: by `release()`, or when it goes (the window's
 /// view closed without saying it disappeared).
-final class PanelViewer: @unchecked Sendable {
+public final class PanelViewer: @unchecked Sendable {
     private let lock = NSLock()
     private var onRelease: (@MainActor @Sendable () -> Void)?
 

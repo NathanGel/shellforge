@@ -187,6 +187,7 @@ async def emitted(make_service, monkeypatch) -> dict[str, str]:
         replies["tunnels.stop"] = await app.call("tunnels.stop", {"alias": "db-staging"})
         # Held by a tab whose port nothing listens on yet: watched, then stopped.
         replies["tunnels.hold"] = await app.call("tunnels.hold", {"alias": "db-staging", "port": 1})
+        replies["tunnels.watchTraffic"] = await app.call("tunnels.watchTraffic", {"on": False})
         await app.call("tunnels.stop", {"alias": "db-staging"})
 
         mark = app.mark()

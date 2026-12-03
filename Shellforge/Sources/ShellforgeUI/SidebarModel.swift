@@ -91,6 +91,9 @@ public protocol SessionFeed: AnyObject {
     func startTunnel(alias: String, keepRunning: Bool)
     func stopTunnel(alias: String)
     func holdTunnel(alias: String, port: Int, bind: String?)
+    /// A window shows a tunnel's traffic until the viewer returned is released, or goes: the helper
+    /// counts it only while one does.
+    func watchTraffic() -> PanelViewer
 }
 
 /// The sidebar's state for one window: the shared workspace, this window's tabs, and which task is

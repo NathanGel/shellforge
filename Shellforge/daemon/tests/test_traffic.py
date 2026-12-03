@@ -40,6 +40,7 @@ async def test_a_broken_nettop_leaves_bytes_unknown(ssh_env):
 
     events = Events()
     tunnels = TunnelSupervisor(events.broadcast, up_after=0.2, traffic_every=0.1, sample=lambda pids: traffic.sample(pids, run=broken))
+    tunnels.watch_traffic(True)
     await tunnels.start("db", ssh_env())
     await wait_until(lambda: "up" in events.states("db"))
     await asyncio.sleep(0.4)
@@ -62,6 +63,7 @@ async def test_up_tunnels_get_their_bytes(ssh_env):
 
     events = Events()
     tunnels = TunnelSupervisor(events.broadcast, up_after=0.2, traffic_every=0.1, sample=fake)
+    tunnels.watch_traffic(True)
     await tunnels.start("db", ssh_env())
     await wait_until(lambda: any(e.get("bytesIn") for e in events.seen), timeout=3)
     first = next(e for e in events.seen if e.get("bytesIn"))
@@ -74,3 +76,47 @@ async def test_nettop_is_given_the_time_it_takes():
     """`nettop -L 1` takes about five seconds before it prints, every time (measured 5.02 s on
     macOS 27): a timeout under that leaves every sample unknown."""
     assert await traffic.run_nettop(["/bin/sh", "-c", "sleep 5.2; echo ',bytes_in,bytes_out,'"]) == ",bytes_in,bytes_out,\n"
+
+
+async def test_nothing_is_sampled_while_the_app_does_not_show_the_traffic(ssh_env):
+    """A tunnel up all day with nobody looking ran nettop every ten seconds: now only while the app
+    says its tunnels are on screen."""
+    samples = []
+
+    async def fake(pids):
+        samples.append(pids)
+        return {pid: (10, 20) for pid in pids}
+
+    events = Events()
+    tunnels = TunnelSupervisor(events.broadcast, up_after=0.2, traffic_every=0.05, sample=fake)
+    await tunnels.start("db", ssh_env())
+    await wait_until(lambda: "up" in events.states("db"))
+    await asyncio.sleep(0.3)
+    assert samples == [], "no nettop while nobody looks"
+
+    tunnels.watch_traffic(True)
+    await wait_until(lambda: tunnels.list()[0]["bytesIn"] == 10, timeout=2)
+
+    tunnels.watch_traffic(False)
+    await wait_until(lambda: tunnels._sampler is None or tunnels._sampler.done(), timeout=2)
+    before = len(samples)
+    await asyncio.sleep(0.3)
+    assert len(samples) == before, "sampling ends when the app stops showing the traffic"
+    await tunnels.stop_all()
+
+
+async def test_shown_again_the_traffic_is_sampled_at_once(ssh_env):
+    samples = []
+
+    async def fake(pids):
+        samples.append(pids)
+        return {}
+
+    events = Events()
+    # A wait between samples longer than the test: only a sample taken at once can arrive.
+    tunnels = TunnelSupervisor(events.broadcast, up_after=0.2, traffic_every=60, sample=fake)
+    await tunnels.start("db", ssh_env())
+    await wait_until(lambda: "up" in events.states("db"))
+    tunnels.watch_traffic(True)
+    await wait_until(lambda: samples, timeout=2)
+    await tunnels.stop_all()

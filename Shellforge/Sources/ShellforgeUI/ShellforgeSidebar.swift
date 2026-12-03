@@ -693,6 +693,7 @@ struct SidebarView: View {
             TunnelRowView(row: tunnel, start: { model.startTunnel(tunnel.alias) }, stop: { model.stopTunnel(tunnel.alias) },
                           answerInTab: { model.answerInTab(tunnel.alias, in: tunnel.projectId) },
                           canRearrange: canRearrange, rearrange: model.beginRearrange, compact: true)
+                .modifier(TrafficWatching(model: model))
                 .listRowSeparator(.hidden)
         case .task(let node, let selected):
             TaskRowView(node: node, selected: selected, agents: model.avatars(forTask: node.id),

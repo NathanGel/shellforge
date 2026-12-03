@@ -209,6 +209,7 @@ async def test_the_sampler_ends_with_only_a_held_tunnel_up(ssh_env):
     """A tab's forward has no ssh of the supervisor's to count: nothing to sample, so no wakeups."""
     events = Events()
     tunnels = held(events, traffic_every=0.05)
+    tunnels.watch_traffic(True)
     await tunnels.start("db", ssh_env("fail", FAKE_SSH_LINE="Host key verification failed."))
     await wait_until(lambda: "failed" in events.states("db"))
     port = free_port()

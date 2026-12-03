@@ -836,6 +836,8 @@ extension iTermShellforgeSidebar {
         })
         files.setVisible(shown.contains(.files))
         git.setVisible(shown.contains(.git))
+        // Tunnels' rows, with their traffic, are in Sessions and the SSH panel.
+        link.setTrafficVisible(shown.contains(.sessions) || shown.contains(.ssh))
     }
 
     /// Every session in every window, split panes included; the selected one of the selected tab

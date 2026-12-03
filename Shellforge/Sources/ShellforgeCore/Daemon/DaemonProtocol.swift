@@ -31,6 +31,8 @@ public enum DaemonMethod: String, CaseIterable, Sendable {
     /// Not sent by the app, which has every tunnel from the snapshot and `tunnel.changed`.
     case tunnelsList = "tunnels.list"
     case tunnelsHold = "tunnels.hold"
+    /// Whether a window shows the tunnels' traffic: the helper runs `nettop` for it only while one does.
+    case tunnelsWatchTraffic = "tunnels.watchTraffic"
     /// An agent's environment and secrets for one launch in one tab, which `shellforge-run` there
     /// takes once, within a minute.
     case agentsArmLaunch = "agents.armLaunch"

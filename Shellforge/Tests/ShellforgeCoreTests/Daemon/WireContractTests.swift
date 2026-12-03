@@ -86,7 +86,7 @@ import Testing
             case .agentsArmLaunch: #expect(try read(DaemonClient.OkResult.self).ok == field("ok") as? Bool)
             // shellforge-run's: the environment the runner execs the agent with.
             case .agentsTakeLaunch: #expect(try field("environment") as? [String: String] == ["GEMINI_API_KEY": "placeholder"])
-            case .tunnelsStart, .tunnelsStop, .tunnelsHold: #expect(try read(DaemonClient.OkResult.self).ok == field("ok") as? Bool)
+            case .tunnelsStart, .tunnelsStop, .tunnelsHold, .tunnelsWatchTraffic: #expect(try read(DaemonClient.OkResult.self).ok == field("ok") as? Bool)
             // ctl's: read as the model the app keeps each tunnel in.
             case .tunnelsList: try Self.expectSame(read([TunnelInfo].self), #require(result["result"]))
             }

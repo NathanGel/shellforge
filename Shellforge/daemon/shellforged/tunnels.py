@@ -219,6 +219,8 @@ class TunnelSupervisor:
         self.traffic_every, self.sample = traffic_every, sample
         self.probe_every, self.hold_timeout = probe_every, hold_timeout
         self._sampler: asyncio.Task[None] | None = None
+        # Whether the app shows the tunnels' traffic now (`watch_traffic`): nettop runs only then.
+        self._watching = False
         self._tunnels: dict[str, _Tunnel] = {}
         # Ledger entries ps could not answer for: kept as they were, for the next daemon to try.
         self._unknown: list[dict[str, Any]] = []
@@ -563,16 +565,32 @@ class TunnelSupervisor:
 
     # -- traffic -----------------------------------------------------------------------------
 
-    def _start_sampler(self) -> None:
-        if self._sampler is None or self._sampler.done():
-            self._sampler = asyncio.get_running_loop().create_task(self._sample_forever())
+    def watch_traffic(self, on: bool) -> None:
+        """The app shows the tunnels' traffic (`on`), or no longer does. nettop counts only while it
+        does: a tunnel up all day with nobody looking spawned one every ten seconds. Shown again, the
+        counts are sampled at once rather than after a wait."""
+        self._watching = on
+        if on:
+            self._start_sampler(at_once=True)
 
-    async def _sample_forever(self) -> None:
-        """`traffic_every` seconds after the last sample -- which itself takes nettop about five --
-        the up tunnels' bytes; a change is broadcast. A sample that
-        fails is skipped -- the counts stay as they were -- and the loop goes on."""
+    def _start_sampler(self, at_once: bool = False) -> None:
+        if not self._watching or self._closed:
+            return
+        if self._sampler is None or self._sampler.done():
+            first = 0.0 if at_once else self.traffic_every
+            self._sampler = asyncio.get_running_loop().create_task(self._sample_forever(first))
+
+    async def _sample_forever(self, first: float) -> None:
+        """`first` seconds, then `traffic_every` seconds after each sample -- which itself takes nettop
+        about five -- the up tunnels' bytes; a change is broadcast. A sample that fails is skipped --
+        the counts stay as they were -- and the loop goes on, until nothing is up or the app stops
+        watching."""
+        delay = first
         while not self._closed:
-            await asyncio.sleep(self.traffic_every)
+            await asyncio.sleep(delay)
+            delay = self.traffic_every
+            if not self._watching:
+                return
             up = [t for t in self._tunnels.values() if t.state == "up" and t.child is not None]
             if not up:
                 # Nothing of the supervisor's to count — none up, or only a tab's forward: ended

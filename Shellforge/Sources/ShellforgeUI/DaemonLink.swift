@@ -37,6 +37,12 @@ public final class DaemonLink: ObservableObject {
     private var sending = false
     /// The attached client when it turned out not to take lists (`sessions.update` unknown to it).
     private weak var refused: DaemonClient?
+    /// The windows that show a tunnel's traffic now — its row in Sessions or the SSH panel — while a
+    /// sidebar can be seen: the helper runs `nettop` for it only then (`tunnels.watchTraffic`).
+    private lazy var trafficViewers = PanelViewers { [weak self] _ in self?.trafficMayHaveChanged() }
+    /// What the attached helper was last told of the traffic being shown; nil when nothing yet.
+    private var trafficSent: Bool?
+    private var trafficSending = false
 
     /// `support` is the helper's folder, socket and port: the app's own (`ShellforgePaths.current`)
     /// unless given; `socketPath`, a test's socket in place of the folder's.
@@ -142,6 +148,27 @@ public final class DaemonLink: ObservableObject {
     public func stopTunnel(alias: String) {
         guard let client else { return }
         tunnelCall("stop", alias, client) { _ = try await client.stopTunnel(alias: alias) }
+    }
+
+    /// A window shows a tunnel's traffic until the viewer is released, or goes.
+    public func watchTraffic() -> PanelViewer { trafficViewers.register() }
+
+    /// The host's word: whether a sidebar that can be seen shows Sessions or SSH, where tunnels are.
+    public func setTrafficVisible(_ visible: Bool) { trafficViewers.setVisible(visible) }
+
+    /// Tells the attached helper whether the traffic is shown, when that differs from what it was
+    /// last told. One call is in flight at a time; a change made meanwhile goes when it returns. An
+    /// older helper doesn't know the call and samples as it always did: its refusal is no error.
+    private func trafficMayHaveChanged() {
+        let shown = trafficViewers.count > 0 && trafficViewers.visible
+        guard let client, !trafficSending, trafficSent != shown else { return }
+        trafficSending = true
+        Task {
+            _ = try? await client.watchTraffic(shown)
+            trafficSending = false
+            if self.client === client { trafficSent = shown }
+            trafficMayHaveChanged()
+        }
     }
 
     /// Arms `agentId`'s launch in the tab `session` with `environment`, secrets included, for the
@@ -252,7 +279,8 @@ public final class DaemonLink: ObservableObject {
     private func attached(_ client: DaemonClient?) {
         self.client = client
         lastSent = nil
-        if client == nil { store = SessionStore() } else { reportsMayHaveChanged() }
+        trafficSent = nil
+        if client == nil { store = SessionStore() } else { reportsMayHaveChanged(); trafficMayHaveChanged() }
     }
 }
 

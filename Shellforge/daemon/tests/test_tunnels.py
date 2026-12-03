@@ -414,6 +414,7 @@ async def test_the_sampler_stops_with_the_last_up_tunnel(ssh_env):
 
     events = Events()
     tunnels = fast(events, traffic_every=0.05, sample=sample)
+    tunnels.watch_traffic(True)
     await tunnels.start("db", ssh_env())
     await wait_until(lambda: samples)
     await tunnels.stop("db")

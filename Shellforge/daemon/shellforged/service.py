@@ -249,6 +249,7 @@ class Service:
         r("tunnels.stop", self._h_tunnels_stop)
         r("tunnels.list", self._h_tunnels_list)
         r("tunnels.hold", self._h_tunnels_hold)
+        r("tunnels.watchTraffic", self._h_tunnels_watch_traffic)
         r("agents.armLaunch", self._h_arm_launch)
         # shellforge-run's, from the agent's tab: the one method any connection may call, since the
         # tab's own process proves itself by its terminal (`_take_allowed`). Every other is the app's.
@@ -314,6 +315,12 @@ class Service:
             raise RpcError(protocol.BAD_PARAMS, "port must be a TCP port")
         bind = optional_param(p, "bind", str)
         await self.tunnels.hold(alias, port, bind)
+        return {"ok": True}
+
+    async def _h_tunnels_watch_traffic(self, p: Any) -> dict[str, Any]:
+        """`{on}`: whether the app shows the tunnels' traffic now. Their bytes are counted only while it does."""
+        on = param(p, "on", bool)
+        self.tunnels.watch_traffic(on)
         return {"ok": True}
 
     # Neither of these logs its params, and no error they raise names a value: the environment holds

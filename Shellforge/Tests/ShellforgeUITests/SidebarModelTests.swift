@@ -163,6 +163,11 @@ import Testing
     func holdTunnel(alias: String, port: Int, bind: String?) {
         tunnelCalls.append("hold \(alias) \(port)" + (bind.map { " at \($0)" } ?? ""))
     }
+    var trafficViewers = 0
+    func watchTraffic() -> PanelViewer {
+        trafficViewers += 1
+        return PanelViewer { [weak self] in self?.trafficViewers -= 1 }
+    }
 
     /// The daemon saying, at once, each session's state and agent, each in a tab of its own.
     func sayAll(_ sessions: [(state: SessionState, session: String, task: UUID, agent: SessionAgent)]) {

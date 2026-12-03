@@ -226,6 +226,9 @@ extension SidebarModel {
 
     public func stopTunnel(_ alias: String) { feed?.stopTunnel(alias: alias) }
 
+    /// A tunnel's row is on screen, with its traffic, until the viewer is released or goes.
+    func watchTraffic() -> PanelViewer { feed?.watchTraffic() ?? PanelViewer {} }
+
     /// ssh needed an answer the supervisor cannot give: the tunnel runs in a tab of its own in the
     /// project's folder, where the user answers, and the helper watches its first port until that
     /// tab's ssh ends.

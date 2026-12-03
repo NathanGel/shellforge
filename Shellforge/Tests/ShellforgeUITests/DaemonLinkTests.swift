@@ -186,6 +186,32 @@ import os
         #expect(sent("tunnels.stop")?["alias"] as? String == "db")
     }
 
+    /// The helper runs `nettop` for a tunnel's traffic only while a window shows a tunnel's row and
+    /// a sidebar can be seen: the link says each change, once, and says it again to a new helper.
+    @Test func theTrafficIsWatchedOnlyWhileARowShowsIt() async throws {
+        let server = server()
+        let link = DaemonLink(socketPath: server.path, daemonDir: nil, findPython: { nil }, reports: { [] })
+        defer { link.shutdown(); server.stop() }
+        link.supervisorChanged(.listening(pid: 1))
+        #expect(await eventually { link.status == .connected })
+        func watches() -> [Bool] {
+            server.received.filter { $0["method"] as? String == "tunnels.watchTraffic" }.compactMap {
+                ($0["params"] as? [String: Any])?["on"] as? Bool
+            }
+        }
+        #expect(await eventually { watches() == [false] }, "an attached helper is told at once: nothing shown yet")
+        let first = link.watchTraffic()
+        #expect(await eventually { watches() == [false, true] })
+        let second = link.watchTraffic()
+        link.setTrafficVisible(false)
+        #expect(await eventually { watches() == [false, true, false] })
+        link.setTrafficVisible(true)
+        #expect(await eventually { watches() == [false, true, false, true] })
+        first.release()
+        second.release()
+        #expect(await eventually { watches() == [false, true, false, true, false] })
+    }
+
     /// A daemon refusing tunnel calls: the refusal is said, not dropped.
     private func tunnelRefusingServer() -> FakeSocketServer {
         let server = FakeSocketServer(path: "/tmp/sf-link-\(UUID().uuidString.prefix(8)).sock")

@@ -513,6 +513,7 @@ public final class DaemonClient: Sendable {
     struct TunnelStartParams: Encodable { var alias: String, environment: [String: String], keepRunning: Bool }
     struct TunnelParams: Encodable { var alias: String }
     struct TunnelHoldParams: Encodable { var alias: String, port: Int, bind: String? }
+    struct WatchTrafficParams: Encodable { var on: Bool }
     struct OkResult: Decodable { var ok: Bool }
     struct ArmLaunchParams: Encodable { var sessionId: String, agentId: String, environment: [String: String] }
 
@@ -559,6 +560,11 @@ public final class DaemonClient: Sendable {
 
     public func stopTunnel(alias: String) async throws {
         _ = try await request(.tunnelsStop, params: TunnelParams(alias: alias), as: OkResult.self)
+    }
+
+    /// Whether the app shows the tunnels' traffic now: the daemon counts their bytes only while it does.
+    public func watchTraffic(_ on: Bool) async throws {
+        _ = try await request(.tunnelsWatchTraffic, params: WatchTrafficParams(on: on), as: OkResult.self)
     }
 
     /// Arms `agentId`'s launch in the tab `session` (its iTerm2 session id) with `environment`, secrets
