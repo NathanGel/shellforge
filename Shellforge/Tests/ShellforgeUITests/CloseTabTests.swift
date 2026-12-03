@@ -139,6 +139,20 @@ import Testing
         #expect(model.closeTitle(ofTab: "t1") == "Close Tab")
     }
 
+    /// Every row asks for its menu title while SwiftUI draws it: the answer comes from the tabs as
+    /// last drawn, not from a walk of the window's tabs and their panes.
+    @Test func theMenuTitleReadsNoTabs() throws {
+        let (model, host, project, task) = try model()
+        host.tabs = [split("t1", 1, task: task, project: project, panes: 2),
+                     TabSnapshot(id: "o1", tabId: 2, title: "zsh", taskId: nil, projectId: nil)]
+        host.selectedTabId = "t1"
+        host.onChange?()
+        host.tabReads = 0
+        #expect(model.closeTitle(ofTask: task) == "Close Pane")
+        #expect(model.closeTitle(ofTab: "t1") == "Close Pane" && model.closeTitle(ofTab: "o1") == "Close Tab")
+        #expect(host.tabReads == 0)
+    }
+
     /// Another task's tab is in front: the task row brings its own tab forward before closing a
     /// pane of it, so the pane closed is one the user sees.
     @Test func theTaskRowShowsItsTabBeforeClosingAPane() throws {

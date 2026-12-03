@@ -34,26 +34,38 @@ extension SidebarModel {
         closeTab(tab.id)
     }
 
-    /// "Close Pane" for a split tab, "Close Tab" otherwise.
+    /// "Close Pane" for a split tab, "Close Tab" otherwise. Read from the tabs as last drawn, never
+    /// from the window: every row asks while SwiftUI draws it, and the window's tabs are read
+    /// pane by pane. A split or a closed pane refreshes the tree, and the title with it.
     public func closeTitle(ofTab id: String) -> String {
-        (liveTab(id)?.paneCount ?? 1) > 1 ? "Close Pane" : "Close Tab"
+        (drawnTabs.first { $0.id == id }?.paneCount ?? 1) > 1 ? "Close Pane" : "Close Tab"
+    }
+
+    /// Every tab the last refresh drew, in any row.
+    private var drawnTabs: [TabSnapshot] {
+        tree.projects.flatMap { $0.tasks.flatMap(\.tabs) + $0.terminals.flatMap(\.tabs) } + tree.otherTabs + tree.panelTabs
     }
 
     /// The window's tab now, for a row drawn at the last refresh.
     private func liveTab(_ row: String) -> TabSnapshot? {
-        let drawn = tree.projects.flatMap { $0.tasks.flatMap(\.tabs) + $0.terminals.flatMap(\.tabs) } + tree.otherTabs + tree.panelTabs
-        let tabId = drawn.first { $0.id == row }?.tabId
-        return host.tabs.first { $0.id == row } ?? tabId.flatMap { id in host.tabs.first { $0.tabId == id } }
+        let tabs = host.tabs
+        let tabId = drawnTabs.first { $0.id == row }?.tabId
+        return tabs.first { $0.id == row } ?? tabId.flatMap { id in tabs.first { $0.tabId == id } }
     }
 
+    /// As `closeTitle(ofTab:)`, for the task's tab that `closeCurrentTab(ofTask:)` would close,
+    /// by the selected tab as last drawn.
     public func closeTitle(ofTask id: UUID) -> String {
-        currentTab(ofTask: id).map { closeTitle(ofTab: $0.id) } ?? "Close Tab"
+        guard let task = tree.projects.lazy.flatMap(\.tasks).first(where: { $0.id == id }) else { return "Close Tab" }
+        let tab = task.tabs.first { $0.id == drawnTabId } ?? task.tabs.first
+        return tab.map { closeTitle(ofTab: $0.id) } ?? "Close Tab"
     }
 
     /// By tab id, read from the window now: focusing another pane renames the tab's session.
     private func currentTab(ofTask id: UUID) -> TabSnapshot? {
         guard let task = tree.projects.lazy.flatMap(\.tasks).first(where: { $0.id == id }) else { return nil }
-        let current = host.tabs.first { $0.id == host.selectedTabId }?.tabId
+        let selected = host.selectedTabId
+        let current = host.tabs.first { $0.id == selected }?.tabId
         return task.tabs.first(where: { $0.tabId == current }) ?? task.tabs.first
     }
 }

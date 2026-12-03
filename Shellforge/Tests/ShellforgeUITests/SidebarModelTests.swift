@@ -7,7 +7,14 @@ import Testing
 
 /// Stands in for one iTerm2 window: a list of tabs, the selected one, and the calls made.
 @MainActor final class FakeTerminalHost: TerminalHost {
-    var tabs: [TabSnapshot] = []
+    /// The real host walks iTerm2's tabs and reads each pane's variables on every read, so
+    /// `tabReads` counts them.
+    var tabs: [TabSnapshot] {
+        get { tabReads += 1; return storedTabs }
+        set { storedTabs = newValue }
+    }
+    private var storedTabs: [TabSnapshot] = []
+    var tabReads = 0
     var selectedTabId: String?
     var onChange: (@MainActor () -> Void)?
     var opened: [(directory: String, taskId: UUID, projectId: UUID, title: String, command: String?, environment: [String: String],
