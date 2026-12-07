@@ -7,7 +7,7 @@ a patch fixes, a minor adds features, a major changes a saved setup.
 Each version's section is also its GitHub release notes: `Shellforge/scripts/release.sh` publishes
 it and refuses to release a version that has none.
 
-## 1.3.0 — unreleased
+## 1.3.0 — 2026-12-07
 
 A release of improvements: a lighter load on the battery, safer handling of repositories and
 agents you didn’t write, and iTerm2 brought up to date.
